@@ -5377,34 +5377,16 @@ body.resizing-columns {
   z-index: 18;
 }
 
-.slash-command-menu-title {
-  align-items: center;
-  border-bottom: 1px solid #35353a;
-  display: flex;
-  justify-content: space-between;
-  margin: 0 4px 4px;
-  padding: 7px 5px 9px;
-}
-
-.slash-command-menu-title strong {
-  color: #e1e1e4;
-  font-size: 11px;
-}
-
-.slash-command-menu-title span {
-  color: #77777e;
-  font-size: 9px;
-}
-
 .slash-command-menu > button {
   align-items: center;
   background: transparent;
   border: 0;
   border-radius: 4px;
-  color: #bdbdc3;
+  color: var(--light-text, #d3d3d8);
   cursor: pointer;
   display: flex;
-  font-size: 11px;
+  gap: 9px;
+  font-size: 13px;
   justify-content: space-between;
   min-height: 31px;
   padding: 0 9px;
@@ -5418,9 +5400,21 @@ body.resizing-columns {
   color: #f2eef9;
 }
 
+.slash-command-menu > button span,
+.slash-command-menu > button small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.slash-command-menu > button small {
+  color: var(--light-text-muted, #afacb9);
+  font-size: 11px;
+  text-align: right;
+  max-width: 62%;
+}
 .slash-command-menu kbd {
-  background: #1c1c1e;
-  border: 1px solid #3d3b42;
+  background: var(--light-panel, #1c1c1e);
+  border: 1px solid var(--light-border, #3d3b42);
   border-radius: 3px;
   color: #8e8e96;
   font-family: inherit;
@@ -8842,6 +8836,7 @@ body[data-theme="light"].resizing-columns .column-resizer::after {
 .obsidian-shell.theme-light .slash-command-menu > button:hover,
 .obsidian-shell.theme-light .slash-command-menu > button.active {
   background: #eee8f5;
+  color: #422968;
 }
 
 .obsidian-shell.theme-light .mini-graph-panel {

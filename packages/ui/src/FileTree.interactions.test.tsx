@@ -20,6 +20,20 @@ function key(key: string) {
 }
 
 describe("FileTree interactions", () => {
+  it("labels identical sibling titles with their filenames, not unrelated titles in other folders", () => {
+    const group = ["A/One.md", "A/Two.md", "B/Only.md"].map((path) => parseNote({ path, content: "# 复习笔记\n#学习" }));
+    const onSelect = vi.fn();
+    const { rerender } = render(<FileTree notes={group} currentPath="" onSelect={onSelect} />);
+    const second = screen.getByRole("treeitem", { name: /Two\.md/ });
+    expect(second.textContent).toContain("#学习");
+    expect(screen.getByRole("treeitem", { name: /One\.md/ })).toBeTruthy();
+    expect(screen.queryByRole("treeitem", { name: /Only\.md/ })).toBeNull();
+    fireEvent.click(second);
+    expect(onSelect).toHaveBeenCalledWith("A/Two.md");
+    rerender(<FileTree notes={group.slice(1)} currentPath="A/Two.md" onSelect={onSelect} />);
+    expect(second.textContent).not.toContain("Two.md");
+  });
+
   it("moves one tab stop in visible order, including nested parents, Home and End", () => {
     const onSelect = vi.fn();
     render(<FileTree notes={notes} currentPath="" onSelect={onSelect} />);

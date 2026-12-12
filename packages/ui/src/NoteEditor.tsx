@@ -9,6 +9,7 @@ import {
 } from "@knowledge-agent/core";
 import {
   useCallback,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -21,6 +22,8 @@ import { MiniStarGraph } from "./MiniStarGraph";
 import { NoteTagCloud, type NoteTagCloudProps } from "./NoteTagCloud";
 import { ArticleProfileCard } from "./ArticleProfileCard";
 import { useLocalization } from "./localization";
+import { EditorCompletionMenu } from "./EditorCompletionMenu";
+import { noteLinkCompletion } from "./noteLinkCompletion";
 import { editorLineContext, markdownEnter } from "./noteEditorEnter";
 import { editorText, lineEndingAt, restoreEditorText, type LineEndingHistory } from "./noteEditorText";
 import {
@@ -140,8 +143,9 @@ export function NoteEditor({
   const [graphOpen, setGraphOpen] = useState(true);
   const [caret, setCaret] = useState(-1);
   const [composing, setComposing] = useState(false);
-  const [slashIndex, setSlashIndex] = useState(0);
-  const [dismissedSlash, setDismissedSlash] = useState("");
+  const menuId = useId();
+  const [choiceIndex, setChoiceIndex] = useState(0);
+  const [dismissed, setDismissed] = useState("");
   const metrics = useMemo(() => measureNoteContent(note?.content ?? ""), [note?.content]);
   const value = useMemo(
     () => mode === "edit" && !readOnly && note ? editorText(note.content) : "",
@@ -151,12 +155,22 @@ export function NoteEditor({
     () => !composing && caret >= 0 ? findSlashCommand(value, caret) : undefined,
     [caret, composing, value]
   );
-  const slashKey = slashMatch ? `${slashMatch.start}:${slashMatch.query}` : "";
+  const linkMatch = useMemo(
+    () => index && note && !composing && caret >= 0 && !slashMatch
+      ? noteLinkCompletion(value, caret, note.path, index) : undefined,
+    [value, index, note?.path, composing, caret, slashMatch]
+  );
   const matchingSlashCommands = useMemo(
     () => filterSlashCommands(slashMatch?.query ?? ""),
     [slashMatch?.query]
   );
-  const showSlashMenu = Boolean(slashMatch && slashKey !== dismissedSlash && matchingSlashCommands.length > 0);
+  const menuKey = slashMatch ? "slash:" + slashMatch.start + ":" + slashMatch.query
+    : linkMatch ? "link:" + linkMatch.start + ":" + caret : "";
+  const options = linkMatch?.choices ?? (slashMatch
+    ? matchingSlashCommands.map((command) => ({ label: t(command.label), detail: command.hint }))
+    : []);
+  const showMenu = Boolean(menuKey && menuKey !== dismissed && options.length);
+  const selected = Math.min(choiceIndex, options.length - 1);
 
   // Ref detachment runs before the browser drops the old layout. Reading
   // scrollTop later in a parent effect cleanup returns zero in Chromium.
@@ -193,7 +207,7 @@ export function NoteEditor({
     const saved = positions?.get(path);
     setCaret(-1);
     setComposing(false);
-    setDismissedSlash("");
+    setDismissed("");
     if (input) {
       const active = document.activeElement;
       if (!active || active === document.body || viewer.contains(active)) input.focus({ preventScroll: true });
@@ -213,7 +227,10 @@ export function NoteEditor({
 
   function updateCaret(element: HTMLTextAreaElement) {
     const position = element.selectionStart === element.selectionEnd ? element.selectionStart : -1;
-    if (position !== caret) setDismissedSlash("");
+    if (position !== caret) {
+      setDismissed("");
+      setChoiceIndex(0);
+    }
     setCaret(position);
   }
 
@@ -224,8 +241,8 @@ export function NoteEditor({
     if (history) lineEndings.current.set(element, history);
     onChange(content);
     updateCaret(element);
-    setDismissedSlash("");
-    setSlashIndex(0);
+    setDismissed("");
+    setChoiceIndex(0);
   }
 
   function replaceText(element: HTMLTextAreaElement, start: number, end: number, text: string, offset = text.length) {
@@ -263,11 +280,20 @@ export function NoteEditor({
     replaceText(element, slashMatch.start + slashMatch.indent.length, slashMatch.end, insertion.text, insertion.selectionStart);
   }
 
+  function acceptCompletion(i: number) {
+    const field = textareaRef.current;
+    if (!field || field.selectionStart !== caret || field.selectionEnd !== caret || field.value !== value) return;
+    if (linkMatch) {
+      const choice = linkMatch.choices[i];
+      if (choice) replaceText(field, linkMatch.start, linkMatch.end, choice.text);
+    } else if (matchingSlashCommands[i]) runSlashCommand(matchingSlashCommands[i].id);
+  }
+
   function handleEditorKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     const element = event.currentTarget;
     if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.keyCode === 229 ||
       event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || element.selectionStart !== element.selectionEnd) return;
-    if (!showSlashMenu || slashMatch?.end !== element.selectionStart) {
+    if (!showMenu || caret !== element.selectionStart) {
       if (event.key !== "Enter") return;
       const edit = markdownEnter(value, element.selectionStart);
       if (edit) {
@@ -278,22 +304,22 @@ export function NoteEditor({
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setSlashIndex((current) => (current + 1) % matchingSlashCommands.length);
+      setChoiceIndex((selected + 1) % options.length);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      setSlashIndex((current) => (current - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+      setChoiceIndex((selected - 1 + options.length) % options.length);
       return;
     }
     if (event.key === "Enter" || event.key === "Tab") {
       event.preventDefault();
-      runSlashCommand(matchingSlashCommands[Math.min(slashIndex, matchingSlashCommands.length - 1)].id);
+      acceptCompletion(selected);
       return;
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      setDismissedSlash(slashKey);
+      setDismissed(menuKey);
     }
   }
 
@@ -363,6 +389,10 @@ export function NoteEditor({
         <div className="markdown-editor-shell">
           <textarea
             aria-label={t("Markdown 编辑器")}
+            aria-controls={showMenu ? menuId : undefined}
+            aria-autocomplete="list"
+            aria-activedescendant={showMenu ? menuId + "-" + selected : undefined}
+            onBlur={() => setCaret(-1)}
             className="markdown-input"
             onBeforeInput={(event) => handleLeadingBom(event, event.data)}
             onChange={(event) => handleEditorChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
@@ -376,29 +406,17 @@ export function NoteEditor({
             ref={attachEditor}
             value={value}
           />
-          {showSlashMenu ? (
-            <div className="slash-command-menu" aria-label={t("斜杠命令")} role="listbox">
-              <div className="slash-command-menu-title">
-                <strong>{t("插入内容")}</strong>
-                <span>{t("↑↓ 选择 · Enter 插入 · Esc 关闭")}</span>
-              </div>
-              {matchingSlashCommands.map((command, index) => (
-                <button
-                  aria-selected={index === slashIndex}
-                  className={index === slashIndex ? "active" : ""}
-                  key={command.id}
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    runSlashCommand(command.id);
-                  }}
-                  role="option"
-                  type="button"
-                >
-                  <span>{t(command.label)}</span>
-                  <kbd>{command.hint}</kbd>
-                </button>
-              ))}
-            </div>
+          {showMenu ? (
+            <EditorCompletionMenu
+              inputRef={textareaRef}
+              id={menuId}
+              label={linkMatch ? t("笔记链接") : t("斜杠命令")}
+              active={selected}
+              options={options}
+              caret={caret}
+              links={Boolean(linkMatch)}
+              onSelect={acceptCompletion}
+            />
           ) : null}
         </div>
       ) : (

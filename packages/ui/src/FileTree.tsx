@@ -3,6 +3,7 @@ import {
   type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type RefObject
 } from "react";
 import { articleProfileFromNote, type ParsedNote } from "@knowledge-agent/core";
+import { useLocalization } from "./localization";
 import "./fileTree.css";
 
 export interface FileTreeProps {
@@ -49,6 +50,7 @@ interface TreeViewProps {
 }
 
 const TreeView = memo(function TreeView({ tree, currentPath, callbacks }: TreeViewProps) {
+  const { t } = useLocalization();
   const [collapsedFolders, setCollapsedFolders] = useState(() => new Set<string>());
   const container = useRef<HTMLDivElement>(null);
   const tabStop = useRef<HTMLButtonElement | null>(null);
@@ -112,6 +114,7 @@ const TreeView = memo(function TreeView({ tree, currentPath, callbacks }: TreeVi
         <button
           aria-expanded={!collapsed}
           aria-level={depth + 1}
+          aria-label={t("{folder}，{count} 篇笔记", { folder: folder.name, count: folder.noteCount })}
           aria-owns={groupId}
           className={`tree-folder-row ${folderWeightClass(folder, depth)}`}
           onContextMenu={(event) => callbacks.current.onFolderContextMenu?.(folder, event)}
@@ -139,22 +142,25 @@ const TreeView = memo(function TreeView({ tree, currentPath, callbacks }: TreeVi
         >
           <div className="tree-folder-children">
             {folder.folders.map((child) => renderFolder(child, depth + 1))}
-            {folder.notes.map((note) => renderNote(note, depth + 1))}
+            {renderNotes(folder.notes, depth + 1)}
           </div>
         </div>
       </section>
     );
   }
 
-  function renderNote(note: ParsedNote, depth: number) {
-    return (
-      <NoteRow key={note.path} note={note} depth={depth} active={note.path === currentPath} callbacks={callbacks} />
-    );
+  function renderNotes(notes: ParsedNote[], depth: number) {
+    // Siblings are already sorted by title. No separate full-tree lookup is needed.
+    return notes.map((note, i) => {
+      const duplicate = notes[i - 1]?.title === note.title || notes[i + 1]?.title === note.title;
+      return <NoteRow key={note.path} note={note} depth={depth} active={note.path === currentPath}
+        duplicate={duplicate} callbacks={callbacks} />;
+    });
   }
 
   return (
     <div
-      aria-label="Vault files"
+      aria-label={t("知识库文件")}
       className="file-tree"
       onFocus={(event) => {
         if (event.target instanceof HTMLButtonElement) setTabStop(event.target);
@@ -171,7 +177,7 @@ const TreeView = memo(function TreeView({ tree, currentPath, callbacks }: TreeVi
       role="tree"
     >
       {tree.folders.map((folder) => renderFolder(folder, 0))}
-      {tree.notes.map((note) => renderNote(note, 0))}
+      {renderNotes(tree.notes, 0)}
     </div>
   );
 });
@@ -180,12 +186,15 @@ interface NoteRowProps {
   note: ParsedNote;
   depth: number;
   active: boolean;
+  duplicate: boolean;
   callbacks: RefObject<FileTreeProps>;
 }
 
-const NoteRow = memo(function NoteRow({ note, depth, active, callbacks }: NoteRowProps) {
+const NoteRow = memo(function NoteRow({ note, depth, active, duplicate, callbacks }: NoteRowProps) {
   const profile = articleProfileFromNote(note);
   const classification = [profile.documentType, profile.category].filter(Boolean).join(" · ");
+  const secondary = [duplicate ? note.path.split("/").at(-1) : "",
+    classification || (note.tags.length ? "#" + note.tags[0] : "")].filter(Boolean).join(" · ");
   const title = note.path.includes(note.title) ? "" : note.title;
   return (
     <button
@@ -202,9 +211,7 @@ const NoteRow = memo(function NoteRow({ note, depth, active, callbacks }: NoteRo
       type="button"
     >
       <span>{note.title}</span>
-      {classification || note.tags.length > 0 ? (
-        <small>{classification || `#${note.tags[0]}`}</small>
-      ) : null}
+      {secondary ? <small>{secondary}</small> : null}
     </button>
   );
 });
