@@ -140,6 +140,36 @@ describe("desktop persistence boundaries", () => {
     }
   });
 
+  it("explains exclusions beyond the sidebar and limits search to manifest metadata", async () => {
+    const disk = vault("first vault", "Not in this report");
+    for (let i = 0; i < 62; i++) {
+      disk.safetyManifest.excluded.push({ path: "ignore/p" + i + ".md", allowed: false, reason: i === 61 ? ".kbignore" : "unreadable" });
+    }
+    const { write } = await openEditor({ loadInitialVault: () => disk });
+    const trigger = screen.getByRole("button", { name: "查看文件清单" });
+    fireEvent.click(trigger);
+    const report = screen.getByRole("dialog", { name: "文件清单" });
+    expect(report.textContent).not.toContain("ignore/p61.md");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(report.textContent).toContain("ignore/p61.md");
+    const filter = screen.getByRole("searchbox", { name: "筛选路径或原因" });
+    fireEvent.change(filter, { target: { value: ".KBIGNORE" } });
+    expect(report.textContent).toContain("ignore/p61.md");
+    expect(report.textContent).not.toContain("ignore/p1.md");
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "允许 1" }));
+    expect(report.textContent).toContain("A.md");
+    expect(report.textContent).not.toContain("Not in this report");
+    expect(report.textContent).not.toContain("ignore/");
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(screen.queryByTitle("Inbox/Untitled.md")).toBeNull();
+    fireEvent.keyDown(filter, { key: "Escape", isComposing: true });
+    expect(report.isConnected).toBe(true);
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "文件清单" })).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("can preview a standalone draft without the desktop watcher", () => {
     render(<DraftChangesPanel canWrite={false} changes={[{ kind: "created", path: "A.md", after: "draft" }]}
       onClose={vi.fn()} onWrite={vi.fn()} safety={buildSafetyManifest(["A.md"])} writing={false} />);

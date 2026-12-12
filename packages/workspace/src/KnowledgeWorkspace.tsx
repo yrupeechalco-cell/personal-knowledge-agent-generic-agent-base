@@ -105,6 +105,7 @@ import {
 } from "react";
 import { prepareMove, type ReviewedMove } from "./movePlan";
 import { MoveReview } from "./MoveReview";
+import { ScanReport } from "./ScanReport";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
 import { checkDeleteReview, deletionSnapshot } from "./deleteReview";
@@ -607,6 +608,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const canvasReadOnly = snapshotOnly || isCanvasReadOnlySource(sourceKind) || canvasLoadState !== "ready";
   const [tagExtractingPath, setTagExtractingPath] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const [writingChanges, setWritingChanges] = useState(false);
   const [autoSaving, setAutoSaving] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
@@ -1035,7 +1037,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
       if (document.querySelector(".desktop-update-layer")) return;
-      if (event.isComposing || graphDeleteTarget || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
+      if (event.isComposing || scanOpen || graphDeleteTarget || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
       if (event.key === "Escape" && drawer && !launcherOpen && !storageOpen && !treeContextMenu && !changesOpen) {
         setDrawer(null);
         return;
@@ -1798,6 +1800,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     setNoteClipboard(null);
     setMovePlan(null);
     setChangesOpen(false);
+    setScanOpen(false);
     setRecentNotePaths([]);
     const nextIndex = buildVaultIndex(vault.files, { includeExcludedPaths: vault.sourceKind === "structure" });
     indexCache.current = { source: sourceRevision.current, files: vault.files, index: nextIndex };
@@ -4487,7 +4490,14 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
         <section className="vault-panel compact-panel safety-card">
           <div className="section-heading">
             <h2>{t("安全状态")}</h2>
-            <span>{isReadOnlyContent ? t("只读") : sourceSafety.excluded.length === 0 ? "OK" : t("已排除")}</span>
+            {sourceKind === "empty" || isReadOnlyStructure ? (
+              <span>{isReadOnlyStructure ? t("只读") : t("未连接")}</span>
+            ) : (
+              <button className="scan-trigger" aria-label={t("查看文件清单")} title={t("查看文件清单")}
+                type="button" onClick={() => setScanOpen(true)}>
+                {isReadOnlyContent ? t("只读") : sourceSafety.excluded.length ? t("已排除") : t("文件清单")}<ChevronRight size={13} />
+              </button>
+            )}
           </div>
           <p>
             <ShieldCheck size={13} />
@@ -4541,6 +4551,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
         />
       ) : null}
 
+      {scanOpen && <ScanReport manifest={sourceSafety} onClose={() => setScanOpen(false)} />}
       {movePlan && (
         <MoveReview
           plan={movePlan}
