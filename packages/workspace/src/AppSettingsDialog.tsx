@@ -337,31 +337,38 @@ export function AppSettingsDialog(props: AppSettingsDialogProps) {
 
           {props.activeSection === "agent" ? (
             <SettingsSection
-              description={t("统一配置模型、笔记 Agent 模式和本机 API 连接。")}
+              description={props.modelOptions.length > 1
+                ? t("不同服务的聊天和附件相互独立。")
+                : t("仅使用本地笔记工具，不调用在线模型。")}
               title={t("智能体")}
             >
-              <SettingRow description={t("选择当前 Agent 调用的模型。")} label={t("模型")}>
+              {props.modelOptions.length > 1 && <SettingRow description={t("选择当前 Agent 调用的模型。")} label={t("模型")}>
                 <select
-                  disabled={props.modelOptions.length === 0}
+                  aria-label={t("模型")}
+                  disabled={props.modelCredentialBusy}
                   onChange={(event) => props.onModelChange(event.target.value)}
                   value={props.selectedModel}
                 >
                   {props.modelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </select>
-              </SettingRow>
-              <SettingRow
+              </SettingRow>}
+              {props.modelProvider !== "offline" && <SettingRow
                 description={props.agentModeOptions.find((option) => option.value === props.selectedAgentMode)?.description}
                 label={t("智能体模式")}
               >
                 <select
-                  disabled={props.agentModeOptions.length === 0}
+                  disabled={props.modelCredentialBusy || props.agentModeOptions.length === 0}
                   onChange={(event) => props.onAgentModeChange(event.target.value)}
                   value={props.selectedAgentMode}
                 >
                   {props.agentModeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </select>
-              </SettingRow>
-              {props.modelProvider === "codex" ? (
+              </SettingRow>}
+              {props.modelProvider === "offline" ? (
+                <SettingRow label={t("模型连接")}>
+                  <div className="settings-inline-status valid"><span />{t("本地离线模式")}</div>
+                </SettingRow>
+              ) : props.modelProvider === "codex" ? (
                 <SettingRow description={props.modelConnectionDescription} label={t("模型连接")}>
                   <div className={`settings-inline-status ${props.modelConfigured ? "valid" : "invalid"}`}>
                     <span />

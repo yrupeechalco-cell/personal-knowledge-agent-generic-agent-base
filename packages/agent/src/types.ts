@@ -29,6 +29,7 @@ export interface AgentAttachment {
 }
 
 export interface AgentContext {
+  locale?: "zh-CN" | "en";
   currentPath: string;
   files: NoteFile[];
   index: VaultIndex;

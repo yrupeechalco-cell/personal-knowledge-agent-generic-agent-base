@@ -19,7 +19,7 @@ function cancelledSelection() {
   return new DOMException("已取消选择本地文件。", "AbortError");
 }
 
-async function chooseFiles(win: Window, input: HTMLInputElement): Promise<File[]> {
+export async function chooseFiles(win: Window, input: HTMLInputElement): Promise<File[]> {
   const listeners = new AbortController();
   const { signal } = listeners;
   let timer: number | undefined;
@@ -43,7 +43,7 @@ async function chooseFiles(win: Window, input: HTMLInputElement): Promise<File[]
   }
 }
 
-function readText(win: Window, file: File): Promise<string> {
+export function readText(win: Window, file: File): Promise<string> {
   if (typeof file.text === "function") return file.text();
   return new Promise((resolve, reject) => {
     const reader = new (win as typeof window).FileReader();

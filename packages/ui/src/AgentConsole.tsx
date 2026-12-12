@@ -135,9 +135,9 @@ export function AgentConsole({
 }: AgentConsoleProps) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const { runtime, t } = useLocalization();
-  const limits = attachmentTextLimits(attachments);
   const visibleModelLabel = localizedModelLabel(modelLabel, t);
   const offline = /^offline(?::offline)?$/i.test(modelLabel);
+  const limits = offline ? attachments.map((item) => item.content.length) : attachmentTextLimits(attachments);
   const codex = /^codex:/i.test(modelLabel);
   const ready = !offline && modelConfigured && (codex || modelCredentialStatus === "valid");
   const connection = offline ? "本地离线模式"

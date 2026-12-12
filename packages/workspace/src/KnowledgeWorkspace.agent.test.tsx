@@ -190,6 +190,77 @@ describe("independent agent conversations", () => {
     expect(names).not.toContain("9.txt");
   });
 
+  it("keeps saved offline mode when desktop model providers exist, including attachment requests", async () => {
+    const { turn } = await openAgent({
+      loadModelSettings: () => ({ provider: "offline", model: "offline", agentMode: "daily", deepSeekApiKeyConfigured: true })
+    });
+    expect(screen.getByText("本地离线模式")).toBeTruthy();
+    fireEvent.click(button("添加 Agent 附件"));
+    await screen.findByRole("button", { name: "移除附件 selected.txt" });
+    send("总结附件");
+    await screen.findByText(/a unique attachment/);
+    expect(turn).not.toHaveBeenCalled();
+    fireEvent.click(button("Agent 设置"));
+    expect(screen.queryByText("本机密钥已保存")).toBeNull();
+    expect(screen.queryByText("轮换密钥")).toBeNull();
+  });
+
+  it("does not share a previously local attachment on the first online send", async () => {
+    const { turn } = await openAgent({
+      loadModelSettings: () => ({ provider: "offline", model: "offline", agentMode: "daily", deepSeekApiKeyConfigured: true })
+    });
+    fireEvent.click(button("添加 Agent 附件"));
+    await screen.findByRole("button", { name: "移除附件 selected.txt" });
+    fireEvent.click(button("Agent 设置"));
+    const control = screen.getAllByRole("combobox").find((select) =>
+      select.querySelector("option[value='offline']"))!;
+    fireEvent.change(control, { target: { value: "deepseek-v4-pro" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+    send("只看原文");
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    expect(turn.mock.calls[0][0].system).not.toContain("a unique attachment");
+    expect(turn.mock.calls[0][0].attachments).toEqual([]);
+    fireEvent.click(button("Agent 设置"));
+    const onlineControl = screen.getAllByRole("combobox").find((select) =>
+      select.querySelector("option[value='offline']"))!;
+    fireEvent.change(onlineControl, { target: { value: "offline" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(button("移除附件 selected.txt")).toBeTruthy();
+    expect(screen.queryByText("completed")).toBeNull();
+  });
+
+  it("routes late online replies to their source provider and keeps them out of local history", async () => {
+    const { turn } = await openAgent();
+    const first = pending();
+    turn.mockImplementationOnce(() => first.promise);
+    send("仅在线对话");
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    const switchTo = (model: string) => {
+      fireEvent.click(button("Agent 设置"));
+      const select = screen.getByLabelText("模型");
+      fireEvent.change(select, { target: { value: model } });
+      fireEvent.keyDown(window, { key: "Escape" });
+    };
+    switchTo("offline");
+    fireEvent.change(chat(), { target: { value: "离线草稿" } });
+    await act(async () => first.finish({ content: "迟到的回答", toolCalls: [] }));
+    expect(screen.queryByText("迟到的回答")).toBeNull();
+    expect(chat().value).toBe("离线草稿");
+    switchTo("deepseek-v4-pro");
+    expect(screen.getByText("迟到的回答")).toBeTruthy();
+    expect(chat().value).toBe("");
+  });
+
+  it("does not send online when loading the saved provider fails", async () => {
+    const { turn } = await openAgent({
+      loadModelSettings: async () => { throw new Error("unreadable settings"); }
+    });
+    await screen.findByText("本地离线模式");
+    send("总结当前笔记");
+    await screen.findByText(/摘要：/);
+    expect(turn).not.toHaveBeenCalled();
+  });
+
   it("keeps tool follow-ups bound to the originating session, effort and attachments", async () => {
     const { turn } = await openAgent();
     const first = pending();

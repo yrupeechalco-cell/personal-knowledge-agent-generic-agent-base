@@ -3,6 +3,8 @@ import {
   type AgentAttachmentSelection,
   type KnowledgeWorkspaceAdapter
 } from "@knowledge-agent/workspace";
+import { safetyDecisionForPath } from "@knowledge-agent/core";
+import { chooseFiles, readText } from "./localFilePicker";
 import { LanguageProvider } from "@knowledge-agent/ui";
 import { OFFICIAL_DEMO_REPOSITORY } from "./githubVaultSource";
 import { createWebVaultAdapter } from "./vaultSources";
@@ -17,13 +19,32 @@ const webWorkspaceAdapter: KnowledgeWorkspaceAdapter = {
   }
 };
 
-async function selectBrowserAgentAttachments(): Promise<AgentAttachmentSelection> {
-  const files = await chooseBrowserFiles();
+const TEXT_EXTENSIONS = new Set([
+  "md", "txt", "json", "csv", "tsv", "html", "xml", "yaml", "yml", "toml", "log", "js", "jsx", "ts",
+  "tsx", "py", "rs", "go", "java", "c", "h", "cpp", "hpp", "cs", "sql", "tex", "rtf"
+]);
+
+export async function selectBrowserAgentAttachments(): Promise<AgentAttachmentSelection> {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.multiple = true;
+  input.accept = [...TEXT_EXTENSIONS].map((ext) => "." + ext).join(",");
+  let files: File[];
+  try {
+    files = await chooseFiles(window, input);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") return { attachments: [], issues: [] };
+    throw error;
+  }
   const attachments: AgentAttachmentSelection["attachments"] = [];
   const issues: string[] = [];
   for (const [index, file] of files.slice(0, 8).entries()) {
     const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (!isBrowserTextAttachment(extension)) {
+    if (!safetyDecisionForPath(file.name).allowed) {
+      issues.push(`${file.name}: 安全规则已阻止读取`);
+      continue;
+    }
+    if (!TEXT_EXTENSIONS.has(extension)) {
       issues.push(
         `${file.name}: 浏览器端当前只提取文本文件；Word 和图片 OCR 请使用 Windows 桌面 App`
       );
@@ -33,12 +54,19 @@ async function selectBrowserAgentAttachments(): Promise<AgentAttachmentSelection
       issues.push(`${file.name}: 文件超过 2 MB，未读取`);
       continue;
     }
-    const text = await file.text();
+    let text: string;
+    try {
+      text = await readText(window, file);
+    } catch {
+      issues.push(`${file.name}: 无法读取此文件`);
+      continue;
+    }
     if (!text.trim()) {
       issues.push(`${file.name}: 文件没有可发送给 Agent 的文字内容`);
       continue;
     }
-    const content = [...text].slice(0, 12_000).join("");
+    // At most two UTF-16 units per code point; avoid expanding large files into a full array.
+    const content = [...text.slice(0, 24_000)].slice(0, 12_000).join("");
     attachments.push({
       id: `browser-attachment-${Date.now()}-${index}`,
       name: file.name,
@@ -51,88 +79,6 @@ async function selectBrowserAgentAttachments(): Promise<AgentAttachmentSelection
   }
   if (files.length > 8) issues.push("一次最多读取 8 个附件，其余文件未加入");
   return { attachments, issues };
-}
-
-function chooseBrowserFiles(): Promise<File[]> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      window.removeEventListener("focus", handleFocus);
-      resolve(Array.from(input.files ?? []));
-    };
-    const handleFocus = () => {
-      window.setTimeout(finish, 250);
-    };
-    input.type = "file";
-    input.multiple = true;
-    input.accept = [
-      ".md",
-      ".txt",
-      ".json",
-      ".csv",
-      ".tsv",
-      ".html",
-      ".xml",
-      ".yaml",
-      ".yml",
-      ".toml",
-      ".log",
-      ".js",
-      ".jsx",
-      ".ts",
-      ".tsx",
-      ".py",
-      ".rs",
-      ".go",
-      ".java",
-      ".c",
-      ".h",
-      ".cpp",
-      ".hpp",
-      ".cs",
-      ".sql",
-      ".tex",
-      ".rtf"
-    ].join(",");
-    input.addEventListener("change", finish, { once: true });
-    window.addEventListener("focus", handleFocus, { once: true });
-    input.click();
-  });
-}
-
-function isBrowserTextAttachment(extension: string): boolean {
-  return new Set([
-    "md",
-    "txt",
-    "json",
-    "csv",
-    "tsv",
-    "html",
-    "xml",
-    "yaml",
-    "yml",
-    "toml",
-    "log",
-    "js",
-    "jsx",
-    "ts",
-    "tsx",
-    "py",
-    "rs",
-    "go",
-    "java",
-    "c",
-    "h",
-    "cpp",
-    "hpp",
-    "cs",
-    "sql",
-    "tex",
-    "rtf"
-  ]).has(extension);
 }
 
 export function KnowledgeAgentWebApp() {

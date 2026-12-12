@@ -103,7 +103,12 @@ import { prepareMove, type ReviewedMove } from "./movePlan";
 import { MoveReview } from "./MoveReview";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
-import { agentMutationApprovalFor, reportedUsage, requestedTarget, type SessionUsage } from "./agentRequestModel";
+import { agentMutationApprovalFor, reportedUsage, requestedTarget } from "./agentRequestModel";
+import {
+  createAgentConversationSession, removeAgentConversationSession, updateConversationById,
+  useAgentConversations, type AgentConversationSession, type AgentSessionSnapshot
+} from "./agentConversations";
+export { removeAgentConversationSession, updateConversationById } from "./agentConversations";
 export { agentMutationApprovalFor } from "./agentRequestModel";
 import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, retainPendingEdits, useLiveValue } from "./workspacePersistence";
 import { SlidesView } from "./SlidesView";
@@ -444,64 +449,6 @@ interface ExplorerModel {
   totalNotes: number;
 }
 
-interface AgentSessionSnapshot {
-  usage?: SessionUsage;
-  id: string;
-  title: string;
-  messages: AgentMessage[];
-  diffs: AgentDiff[];
-  prompt: string;
-  pinnedPaths: string[];
-  attachments: AgentAttachment[];
-  savedAt: string;
-}
-
-interface AgentConversationSession {
-  usage?: SessionUsage;
-  id: string;
-  label: string;
-  messages: AgentMessage[];
-  diffs: AgentDiff[];
-  prompt: string;
-  pinnedPaths: string[];
-  attachments: AgentAttachment[];
-  createdAt: string;
-}
-
-function createAgentConversationSession(label: string): AgentConversationSession {
-  return {
-    id: `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    label,
-    messages: [],
-    diffs: [],
-    prompt: "",
-    pinnedPaths: [],
-    attachments: [],
-    createdAt: new Date().toISOString()
-  };
-}
-
-export function updateConversationById<T extends { id: string }>(items: T[], id: string, updater: (item: T) => T): T[] {
-  return items.map((item) => (item.id === id ? updater(item) : item));
-}
-
-export function removeAgentConversationSession<T extends { id: string; label: string }>(
-  sessions: T[],
-  sessionId: string,
-  activeSessionId: string
-): { sessions: T[]; nextActiveSessionId: string | null } {
-  const removedIndex = sessions.findIndex((session) => session.id === sessionId);
-  if (removedIndex < 0) return { sessions, nextActiveSessionId: activeSessionId || sessions[0]?.id || null };
-  const remaining = sessions
-    .filter((session) => session.id !== sessionId)
-    .map((session, index) => ({ ...session, label: String(index + 1) }));
-  const nextActiveSessionId =
-    activeSessionId === sessionId
-      ? remaining[Math.min(removedIndex, remaining.length - 1)]?.id ?? null
-      : activeSessionId || remaining[0]?.id || null;
-  return { sessions: remaining, nextActiveSessionId };
-}
-
 export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAdapter }) {
   const { locale, runtime, setLocale, t } = useLocalization();
   const initialVault = useMemo(() => createEmptyVault(), []);
@@ -532,10 +479,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [workspaceTabs, setWorkspaceTabs] = useState<WorkspaceTab[]>([{ id: GRAPH_TAB_ID, mode: "graph" }]);
   const [activeTabId, setActiveTabId] = useState(GRAPH_TAB_ID);
-  const [agentSessions, setAgentSessions] = useState<AgentConversationSession[]>(() => [createAgentConversationSession("1")]);
-  const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
-  const [agentSessionHistory, setAgentSessionHistory] = useState<AgentSessionSnapshot[]>([]);
-  const [agentSessionNumber, setAgentSessionNumber] = useState(1);
   const [trashEntries, setTrashEntries] = useState<TrashEntry[]>([]);
   const [trashPreview, setTrashPreview] = useState<TrashEntryPreview | null>(null);
   const [trashPreviewLoadingId, setTrashPreviewLoadingId] = useState<string | null>(null);
@@ -667,6 +610,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const selectedAgentMode = normalizeAgentMode(modelSettings.agentMode);
   const selectedAgentModel = normalizeAgentModel(modelSettings.model, Boolean(adapter.runModel));
   const selectedAgentProvider = providerForAgentModel(selectedAgentModel);
+  const {
+    agentSessions, setAgentSessions, activeAgentSessionId, setActiveAgentSessionId,
+    agentSessionHistory, setAgentSessionHistory, resetConversations, relocatePinned
+  } = useAgentConversations(selectedAgentProvider);
   const canSendImages = selectedAgentProvider === "codex" && Boolean(codexStatus?.models.some(
     (model) => `codex:${model.id}` === selectedAgentModel && model.supportsImages
   ));
@@ -675,9 +622,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     label: `Codex · ${model.label}`,
     description: model.description
   }));
+  const localTools = { value: "offline", label: "本地工具", description: "仅使用本地笔记工具，不调用在线模型。" };
   const agentModelOptions = adapter.runModel
-    ? [...AGENT_MODEL_OPTIONS, ...codexModelOptions]
-    : [{ value: "offline", label: "本地工具", description: "仅使用本地笔记工具，不调用在线模型。" }];
+    ? [localTools, ...AGENT_MODEL_OPTIONS, ...codexModelOptions]
+    : [localTools];
   if (
     adapter.runModel &&
     selectedAgentProvider === "codex" &&
@@ -1177,7 +1125,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
     let cancelled = false;
-    Promise.resolve(adapter.loadModelSettings())
+    Promise.resolve().then(() => adapter.loadModelSettings!())
       .then((settings) => {
         if (!cancelled) {
           setModelSettings(normalizeModelSettings(settings, Boolean(adapter.runModel)));
@@ -1185,7 +1133,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         }
       })
       .catch(() => {
-        if (!cancelled) setModelSettingsLoaded(true);
+        if (cancelled) return;
+        setModelSettings((prev) => ({ ...prev, provider: "offline", model: "offline" }));
+        setModelSettingsLoaded(true);
+        setStatus(t("未能读取模型设置，已切换为本地工具。"));
       });
     return () => {
       cancelled = true;
@@ -1713,11 +1664,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setWorkspaceTabs([initialTab]);
     setActiveTabId(initialTab.id);
     if (!options?.preserveAgentSessions) {
-      const initialAgentSession = createAgentConversationSession("1");
-      setAgentSessions([initialAgentSession]);
-      setActiveAgentSessionId(initialAgentSession.id);
-      setAgentSessionHistory([]);
-      setAgentSessionNumber(1);
+      resetConversations();
       setRunningAgentSessionIds(new Set());
     }
     if (vault.sourceKind !== "desktop") setTrashEntries([]);
@@ -2135,6 +2082,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   async function persistModelSettings(settings: ModelConnectionSettings) {
     if (!adapter.saveModelSettings) return;
+    setModelCredentialBusy(true);
     try {
       const saved = await adapter.saveModelSettings({
         provider: settings.provider,
@@ -2144,7 +2092,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setModelSettings(normalizeModelSettings(saved, Boolean(adapter.runModel)));
       setStatus(`Agent 设置已更新：${settings.model} / ${agentModeLabel(settings.agentMode)}`);
     } catch (error) {
-      setStatus(error instanceof Error ? `Agent 设置保存失败：${error.message}` : "Agent 设置保存失败。");
+      setStatus(t("模型设置本次有效，但未保存：{reason}", { reason: errorMessage(error) }));
+    } finally {
+      setModelCredentialBusy(false);
     }
   }
 
@@ -2322,11 +2272,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("最多同时保留 8 个子 Agent；请先刷新或整理现有会话。");
       return;
     }
-    const nextNumber = agentSessionNumber + 1;
+    const nextNumber = agentSessions.length + 1;
     const nextSession = createAgentConversationSession(String(nextNumber));
     setAgentSessions((current) => [...current, nextSession]);
     setActiveAgentSessionId(nextSession.id);
-    setAgentSessionNumber(nextNumber);
     setStatus(`已新建子 Agent ${nextSession.label}。底部编号左键进入会话，右键删除会话。`);
   }
 
@@ -2335,7 +2284,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("当前子 Agent 仍在执行任务，完成后才能刷新这段会话。");
       return;
     }
-    saveAgentSnapshot(`Agent ${activeAgentSession?.label ?? agentSessionNumber}`);
+    saveAgentSnapshot(`Agent ${activeAgentSession?.label ?? agentSessions.length}`);
     clearAgentWorkspace();
     setStatus(`已刷新子 Agent ${activeAgentSession?.label ?? ""} 的当前聊天；快照已保存到最近记录。`);
   }
@@ -2380,7 +2329,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const replacement = createAgentConversationSession("1");
       setAgentSessions([replacement]);
       setActiveAgentSessionId(replacement.id);
-      setAgentSessionNumber(1);
       setStatus("最后一个子 Agent 会话已清空，并创建了新的会话 1。");
       return;
     }
@@ -2388,7 +2336,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const result = removeAgentConversationSession(agentSessions, sessionId, activeAgentSessionKey);
     setAgentSessions(result.sessions);
     setActiveAgentSessionId(result.nextActiveSessionId);
-    setAgentSessionNumber(result.sessions.length);
     setStatus(`已删除子 Agent ${target.label}；剩余会话已重新编号。`);
   }
 
@@ -2397,8 +2344,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("只读磁盘结构模式不会读取文件正文，也不会把目录或附件发送给 Agent。");
       return;
     }
-    if (!adapter.selectAgentAttachments || selectedAgentProvider === "offline") {
-      setStatus(t("选择附件需要桌面端的在线模型。"));
+    if (!adapter.selectAgentAttachments) {
+      setStatus(t("当前运行端不支持选择本地附件。"));
       return;
     }
     const sessionId = activeAgentSessionKey;
@@ -2465,15 +2412,15 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("只读磁盘结构模式已禁用 Agent，确保不读取正文、不生成草稿，也不修改本地文件。");
       return;
     }
+    if (!modelSettingsLoaded) {
+      setStatus(t("正在载入模型设置，请稍后再试。"));
+      return;
+    }
     if (prompt.trim() === "") return;
     const sessionId = activeAgentSessionKey;
     if (!sessionId || runningAgentSessionIds.has(sessionId) || agentAttachmentBusySessionId === sessionId) return;
     if (!canSendImages && agentAttachments.some((item) => item.kind === "image")) {
       setStatus(t("请切换到支持图片的 Codex 模型，或移除原图后再发送。"));
-      return;
-    }
-    if (selectedAgentProvider === "offline" && agentAttachments.length) {
-      setStatus(t("离线工具无法处理附件，请切换到在线模型或移除附件。"));
       return;
     }
     const input = prompt;
@@ -2533,6 +2480,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         index,
         messages,
         pinnedPaths: agentPinnedPaths,
+        locale,
         attachments: agentAttachments
       });
       if (revision !== sourceRevision.current) return;
@@ -3526,7 +3474,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const relocate = (path: string) => normalized.get(normalizePath(path).toLowerCase()) ?? path;
     setCurrentPath(relocate);
     setRecentNotePaths((paths) => paths.map(relocate));
-    setAgentSessions((sessions) => sessions.map((session) => ({ ...session, pinnedPaths: session.pinnedPaths.map(relocate) })));
+    relocatePinned(relocate);
     if (bookmarkStore.key === bookmarkKey) {
       const paths = bookmarkStore.paths.map(relocate);
       setBookmarkStore({ key: bookmarkKey, paths });
@@ -3953,7 +3901,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         locale={locale}
         modelConfigured={selectedModelConfigured}
         modelConnectionDescription={codexConnectionDescription(codexStatus, locale)}
-        modelCredentialBusy={modelCredentialBusy}
+        modelCredentialBusy={modelCredentialBusy || !modelSettingsLoaded || savingAgentKey}
         modelCredentialStatus={modelSettings.deepSeekApiKeyStatus ?? "unchecked"}
         modelOptions={localizedAgentModelOptions}
         modelProvider={selectedAgentProvider}
@@ -4466,9 +4414,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         readOnly={isReadOnlyStructure}
         messages={messages}
         canRestoreSession={agentSessionHistory.length > 0}
-        contextUploadLabel={canSendImages
-          ? t("选择文件或原图（发送时交给 Codex）")
-          : t("选择文件或提取图片文字（仅 OCR）")}
+        contextUploadLabel={selectedAgentProvider === "offline"
+          ? t("选择附件，仅在本机处理")
+          : canSendImages ? t("选择文件或原图（发送时交给 Codex）") : t("选择文件或提取图片文字（仅 OCR）")}
         contextUsage={agentContextUsage}
         modelConfigured={selectedModelConfigured}
         modelCredentialBusy={modelCredentialBusy}
@@ -4505,7 +4453,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         onRun={runAgent}
         onSelectSession={selectAgentSession}
         onToggleSettings={() => openAppSettings("agent")}
-        onUploadContext={adapter.selectAgentAttachments && selectedAgentProvider !== "offline" ? () => void selectFilesForAgent() : undefined}
+        onUploadContext={adapter.selectAgentAttachments ? () => void selectFilesForAgent() : undefined}
         reasoningEffort={reasoningEffort}
         running={running}
         selectedAgentMode={selectedAgentMode}
@@ -5696,7 +5644,7 @@ function parseRequestedCount(input: string): number | null {
 }
 
 function normalizeAgentModel(model: string, canRunModel: boolean): string {
-  if (!canRunModel) return "offline";
+  if (!canRunModel || model === "offline") return "offline";
   if (/^codex:[a-zA-Z0-9._-]+$/.test(model)) return model;
   return AGENT_MODEL_OPTIONS.some((option) => option.value === model) ? model : "deepseek-v4-pro";
 }

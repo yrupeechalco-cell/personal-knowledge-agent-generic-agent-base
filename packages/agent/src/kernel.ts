@@ -1,5 +1,6 @@
 import { buildSafetyManifest, getNote } from "@knowledge-agent/core";
 import { classifyEdit, permissionRank } from "./permissions";
+import { offlineAttachmentAnswer } from "./offlineAttachments";
 import { OfflineModelProvider } from "./provider";
 import { builtInTools } from "./tools";
 import type {
@@ -30,7 +31,9 @@ export class NoteAgentKernel {
     const diffs: AgentDiff[] = [];
     let content = "";
 
-    if (shouldRunLocalShortcut(this.provider, normalized, "summarize")) {
+    if (this.provider instanceof OfflineModelProvider && context.attachments?.length) {
+      content = offlineAttachmentAnswer(normalized, context.attachments, context.locale ?? "zh-CN");
+    } else if (shouldRunLocalShortcut(this.provider, normalized, "summarize")) {
       content = await this.callTool("summarize_note", "", context, toolCalls);
     } else if (shouldRunLocalShortcut(this.provider, normalized, "links")) {
       content = await this.callTool("suggest_links", "", context, toolCalls);
