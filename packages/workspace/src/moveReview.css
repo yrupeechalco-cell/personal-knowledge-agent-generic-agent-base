@@ -1,0 +1,66 @@
+.move-review {
+  --move-line: #414047;
+  --move-surface: #1e1e20;
+  --move-dim: #bbb9c4;
+  width: min(590px, calc(100% - 24px));
+  max-width: none;
+  max-height: min(740px, calc(100dvh - 36px));
+  background: #28282b;
+  color: #eae8ee;
+  border: 1px solid var(--move-line);
+  border-radius: 8px;
+  padding: 0;
+  box-shadow: 0 20px 52px rgb(0 0 0 / 24%);
+  overflow: hidden;
+  font-size: 13px;
+}
+.theme-light .move-review {
+  --move-line: #e0dfe6;
+  --move-surface: #f7f7fa;
+  --move-dim: #696876;
+  background: #fff;
+  color: #2b2933;
+}
+.move-review[open] { display: flex; flex-direction: column; }
+.move-review::backdrop { background: rgb(14 12 22 / 45%); }
+.move-review header, .move-review footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+}
+.move-review header { border-bottom: 1px solid var(--move-line); }
+.move-review footer { justify-content: flex-end; border-top: 1px solid var(--move-line); }
+.move-review h2 { flex: 1; font-size: 16px; margin: 0; }
+.move-review h3 { font-size: 13px; font-weight: 500; color: var(--move-dim); margin: 16px 0 8px; }
+.move-review-body { padding: 0 18px 10px; overflow: auto; overflow-wrap: anywhere; }
+.move-review section { margin: 12px 0; }
+.move-review ul, .move-review pre {
+  border: 1px solid var(--move-line);
+  background: var(--move-surface);
+  border-radius: 5px;
+  padding: 10px 12px;
+  line-height: 1.6;
+  font-size: 12px;
+  margin: 6px 0 14px;
+  white-space: pre-wrap;
+}
+.move-review li { display: grid; align-items: center; grid-template-columns: 1fr 14px 1fr; gap: 8px; }
+.move-review li + li { padding-top: 6px; }
+.move-review li span { color: var(--move-dim); }
+.move-review header button, .move-review footer button {
+  border-radius: 5px;
+  border: 1px solid var(--move-line);
+  background: transparent;
+  color: inherit;
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.move-review header button { display: grid; place-items: center; padding: 0 7px; border-color: transparent; }
+.move-review button:hover { background: var(--move-surface); }
+.move-review footer .move-confirm { background: #7350ae; border-color: #7350ae; color: white; }
+.move-review footer .move-confirm:hover { background: #633c9d; }
+.move-review button:disabled { cursor: wait; opacity: .6; }

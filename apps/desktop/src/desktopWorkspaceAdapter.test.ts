@@ -140,6 +140,12 @@ describe("desktop workspace startup", () => {
     });
     expect(result?.files?.map((file) => file.path)).toEqual(["new/topic.md"]);
     expect(result?.message).toContain("原子事务");
+
+    const edits = [{ path: "Index.md", before: "[[new/topic]]", after: "[[topic]]" }];
+    await adapter.moveNotes?.([{ from: "new/topic.md", to: "topic.md" }], edits);
+    expect(invokeMock).toHaveBeenCalledWith("move_notes_atomic", {
+      root: "F:\\Knowledge", moves: [{ from: "new/topic.md", to: "topic.md" }], edits
+    });
   });
 
   it("loads the real local Codex connection status", async () => {

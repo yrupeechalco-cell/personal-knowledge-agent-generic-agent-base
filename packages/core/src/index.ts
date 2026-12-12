@@ -1,4 +1,5 @@
 export * from "./indexer";
+export * from "./linkMoves";
 export * from "./parser";
 export * from "./path";
 export * from "./safety";

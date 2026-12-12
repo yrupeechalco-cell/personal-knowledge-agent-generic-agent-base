@@ -98,6 +98,8 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent
 } from "react";
+import { prepareMove, type ReviewedMove } from "./movePlan";
+import { MoveReview } from "./MoveReview";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
 import { agentMutationApprovalFor, reportedUsage, requestedTarget, type SessionUsage } from "./agentRequestModel";
@@ -348,7 +350,7 @@ export interface KnowledgeWorkspaceAdapter {
   watchVault?(onChange: (vault: LoadedVault, changedPaths: string[]) => void): Promise<() => void> | (() => void);
   readActiveVault?(): Promise<LoadedVault>;
   writeChanges?(changes: DraftChange[]): Promise<WriteChangesResult>;
-  moveNotes?(moves: PathMove[]): Promise<WriteChangesResult>;
+  moveNotes?(moves: PathMove[], edits?: ReviewedMove["edits"]): Promise<WriteChangesResult>;
   listTrashEntries?(): Promise<TrashEntry[]> | TrashEntry[];
   previewTrashEntry?(id: string): Promise<TrashEntryPreview> | TrashEntryPreview;
   restoreTrashEntry?(id: string): Promise<WriteChangesResult> | WriteChangesResult;
@@ -418,6 +420,7 @@ type TreeContextMenu =
 
 interface NoteClipboard {
   mode: ClipboardMode;
+  folder?: string;
   paths: string[];
 }
 
@@ -632,6 +635,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenu | null>(null);
   const [graphDeleteTarget, setGraphDeleteTarget] = useState<PendingGraphDelete | null>(null);
   const [selectedGraphPaths, setSelectedGraphPaths] = useState<string[]>([]);
+  const [movePlan, setMovePlan] = useState<ReviewedMove | null>(null);
+  const [moving, setMoving, movingRef] = useLiveValue(false);
   const [noteClipboard, setNoteClipboard] = useState<NoteClipboard | null>(null);
   const [leftWidth, setLeftWidth] = useState(248);
   const [agentWidth, setAgentWidth] = useState(380);
@@ -1028,7 +1033,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
-      if (event.isComposing || appSettingsOpen || switchingRef.current) return;
+      if (event.isComposing || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
       if (event.key === "Escape" && drawer && !launcherOpen && !storageOpen && !treeContextMenu && !changesOpen) {
         setDrawer(null);
         return;
@@ -1677,6 +1682,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setTagExtractingPath(null);
     setAgentAttachmentBusySessionId(null);
     setNoteClipboard(null);
+    setMovePlan(null);
     setChangesOpen(false);
     setRecentNotePaths([]);
     const nextIndex = buildVaultIndex(vault.files, { includeExcludedPaths: vault.sourceKind === "structure" });
@@ -1941,73 +1947,67 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     void renameFolderInSession(target.folder.path);
   }
 
-  async function renameNoteInSession(path: string) {
-    const oldPath = normalizePath(path);
-    const input = window.prompt("重命名文档路径", oldPath);
-    if (!input) return;
-    const nextPath = ensureMarkdownPath(normalizePath(input));
-    if (nextPath.toLowerCase() === oldPath.toLowerCase()) return;
-    if (files.some((file) => normalizePath(file.path).toLowerCase() === nextPath.toLowerCase())) {
-      setStatus(`重命名失败：${nextPath} 已存在。`);
-      return;
-    }
-    if (sourceKindRef.current === "desktop" && adapter.moveNotes) {
-      setStatus(`正在原子重命名：${oldPath} -> ${nextPath}`);
-      try {
-        const moves = [{ from: oldPath, to: nextPath }];
-        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
-        replacePathInTabs(oldPath, nextPath);
-        setTreeContextMenu(null);
-        setStatus(result.message);
-      } catch (error) {
-        setStatus(error instanceof Error ? `重命名失败：${error.message}` : "重命名失败，原文档保持不变。");
-      }
-      return;
-    }
-    setFiles((current) => current.map((file) => (normalizePath(file.path).toLowerCase() === oldPath.toLowerCase() ? { ...file, path: nextPath } : file)));
-    replacePathInTabs(oldPath, nextPath);
+  function requestMove(moves: PathMove[], fromClipboard = false) {
     setTreeContextMenu(null);
-    markDirty(nextPath);
-    setStatus(`已重命名为：${nextPath}。写回本地前会在改动面板确认。`);
+    if (movingRef.current || switchingRef.current || isReadOnlyContent) return;
+    const changed = moves.filter(({ from, to }) => from !== to);
+    if (!changed.length) return;
+    try {
+      const plan = prepareMove(filesRef.current, changed, fromClipboard);
+      if (plan.edits.length || changed.length > 1) setMovePlan(plan);
+      else void applyMove(plan);
+    } catch (error) {
+      setStatus(runtime(errorMessage(error)));
+    }
   }
 
-  async function renameFolderInSession(path: string) {
-    const oldFolder = normalizePath(path).replace(/\/+$/g, "");
-    const input = window.prompt("重命名文件夹路径", oldFolder);
+  async function applyMove(plan: ReviewedMove) {
+    if (movingRef.current || switchingRef.current || isReadOnlyContent) return;
+    const checkVersion = () => {
+      if (plan.before !== filesRef.current) throw new Error(t("文档已变化，请重新操作。"));
+    };
+    setMoving(true);
+    try {
+      checkVersion();
+      if (sourceKindRef.current === "desktop" && adapter.moveNotes) {
+        await commitVaultOperation(() => {
+          checkVersion();
+          return adapter.moveNotes!(plan.moves, plan.edits);
+        }, plan.moves);
+      } else {
+        setFiles(plan.files);
+      }
+      const replacements = new Map(plan.moves.map(({ from, to }) => [from, to]));
+      replaceManyPathsInTabs(replacements);
+      if (plan.fromClipboard) {
+        setNoteClipboard(null);
+        openNoteTab(plan.moves[0].to);
+      }
+      setStatus(t("已移动 {count} 篇文档，更新 {edits} 篇文档中的引用。", { count: plan.moves.length, edits: plan.edits.length }));
+    } catch (error) {
+      setStatus(t("移动失败：{reason}", { reason: runtime(errorMessage(error)) }));
+    } finally {
+      setMoving(false);
+      setMovePlan(null);
+    }
+  }
+
+  function renameNoteInSession(path: string) {
+    const input = window.prompt(t("重命名文档路径"), path)?.trim();
+    if (input) requestMove([{ from: path, to: /^(?:[/\\]|[a-z]:)/i.test(input) ? input : ensureMarkdownPath(input) }]);
+  }
+
+  function renameFolderInSession(path: string) {
+    const input = window.prompt(t("重命名文件夹路径"), path)?.trim();
     if (!input) return;
-    const nextFolder = normalizePath(input).replace(/\/+$/g, "");
-    if (!nextFolder || nextFolder.toLowerCase() === oldFolder.toLowerCase()) return;
-    const moving = files.filter((file) => isPathInsideFolder(file.path, oldFolder));
-    const existing = new Set(files.map((file) => normalizePath(file.path).toLowerCase()));
-    for (const file of moving) {
-      existing.delete(normalizePath(file.path).toLowerCase());
-    }
-    const replacements = new Map<string, string>();
-    for (const file of moving) {
-      const nextPath = `${nextFolder}/${normalizePath(file.path).slice(oldFolder.length + 1)}`;
-      if (existing.has(nextPath.toLowerCase())) {
-        setStatus(`重命名失败：${nextPath} 已存在。`);
-        return;
-      }
-      replacements.set(normalizePath(file.path), nextPath);
-    }
-    if (sourceKindRef.current === "desktop" && adapter.moveNotes) {
-      const moves = [...replacements.entries()].map(([from, to]) => ({ from, to }));
-      setStatus(`正在原子移动 ${moves.length} 篇文档…`);
-      try {
-        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
-        replaceManyPathsInTabs(replacements);
-        setTreeContextMenu(null);
-        setStatus(result.message);
-      } catch (error) {
-        setStatus(error instanceof Error ? `文件夹重命名失败：${error.message}` : "文件夹重命名失败，原文档保持不变。");
-      }
+    const nextFolder = input.replace(/\\/g, "/").replace(/\/+$/g, "");
+    if (!nextFolder || isPathInsideFolder(nextFolder, path) && nextFolder.toLowerCase() !== path.toLowerCase()) {
+      setTreeContextMenu(null);
+      setStatus(t("不能将文件夹移到自身或其子目录。"));
       return;
     }
-    setFiles((current) => current.map((file) => ({ ...file, path: replacements.get(normalizePath(file.path)) ?? file.path })));
-    replaceManyPathsInTabs(replacements);
-    setTreeContextMenu(null);
-    setStatus(`已重命名文件夹：${oldFolder} -> ${nextFolder}。写回本地前会在改动面板确认。`);
+    requestMove(files.filter((file) => isPathInsideFolder(file.path, path))
+      .map((file) => ({ from: file.path, to: nextFolder + file.path.slice(path.length) })));
   }
 
   function copyContextTarget(target: TreeContextMenu, mode: ClipboardMode) {
@@ -2016,7 +2016,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("没有可复制的文档。");
       return;
     }
-    setNoteClipboard({ mode, paths });
+    setNoteClipboard({ mode, paths, folder: target.type === "folder" ? target.folder.path : undefined });
     setTreeContextMenu(null);
     setStatus(`${mode === "copy" ? "已复制" : "已剪切"} ${paths.length} 篇文档。右键目标位置可以粘贴。`);
   }
@@ -2037,42 +2037,28 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
 
-    const replacements = new Map<string, string>();
-    const existingFiles = noteClipboard.mode === "cut" ? files.filter((file) => !clipboardFiles.includes(file)) : files;
-    let nextFiles = [...existingFiles];
-    for (const file of clipboardFiles) {
-      const desired = `${targetFolder ? `${targetFolder}/` : ""}${leafName(file.path)}.md`;
-      const nextPath = uniqueNotePath(nextFiles, desired);
-      replacements.set(normalizePath(file.path), nextPath);
-      nextFiles = [...nextFiles, { ...file, path: nextPath, modifiedAt: new Date().toISOString() }];
-    }
-
-    if (noteClipboard.mode === "cut" && sourceKindRef.current === "desktop" && adapter.moveNotes) {
-      const moves = [...replacements.entries()].map(([from, to]) => ({ from, to }));
-      setStatus(`正在原子移动 ${moves.length} 篇文档…`);
-      try {
-        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
-        replaceManyPathsInTabs(replacements);
-        setNoteClipboard(null);
-        setTreeContextMenu(null);
-        const firstPath = [...replacements.values()][0];
-        if (firstPath) openNoteTab(firstPath);
-        setStatus(result.message);
-      } catch (error) {
-        setStatus(error instanceof Error ? `移动失败：${error.message}` : "移动失败，原文档保持不变。");
-      }
+    const { folder, mode } = noteClipboard;
+    setTreeContextMenu(null);
+    if (folder && isPathInsideFolder(targetFolder, folder)) {
+      setStatus(t("不能将文件夹移到自身或其子目录。"));
       return;
     }
-
-    setFiles(nextFiles);
-    if (noteClipboard.mode === "cut") {
-      replaceManyPathsInTabs(replacements);
-      setNoteClipboard(null);
+    if (folder && mode === "cut" && folderPathOf(folder) === targetFolder) return;
+    const prefix = targetFolder ? targetFolder + "/" : "";
+    const nextFolder = folder ? uniqueGeneratedFolder(files, prefix + folder.split("/").pop()) : "";
+    const moves = clipboardFiles.map((file) => {
+      const desired = folder ? nextFolder + file.path.slice(folder.length) : prefix + file.path.split("/").pop();
+      const to = folder || (mode === "cut" && desired === file.path) ? desired : uniqueNotePath(files, desired);
+      return { from: file.path, to };
+    });
+    if (mode === "cut") {
+      requestMove(moves, true);
+      return;
     }
-    setTreeContextMenu(null);
-    const firstPath = [...replacements.values()][0];
-    if (firstPath) openNoteTab(firstPath);
-    setStatus(`已${noteClipboard.mode === "copy" ? "复制" : "移动"} ${clipboardFiles.length} 篇文档到：${targetFolder || "根目录"}。`);
+    const copies = clipboardFiles.map((file, i) => ({ ...file, path: moves[i].to, modifiedAt: new Date().toISOString() }));
+    setFiles((current) => [...current, ...copies]);
+    openNoteTab(moves[0].to);
+    setStatus(t("已复制 {count} 篇文档。", { count: copies.length }));
   }
 
   function deleteContextTarget(target: TreeContextMenu) {
@@ -3519,7 +3505,22 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const nextPath = normalized.get(key);
       return nextPath ? tabIdForPath(nextPath) : id;
     });
-    setCurrentPath((path) => normalized.get(normalizePath(path).toLowerCase()) ?? path);
+    const relocate = (path: string) => normalized.get(normalizePath(path).toLowerCase()) ?? path;
+    setCurrentPath(relocate);
+    setRecentNotePaths((paths) => paths.map(relocate));
+    setAgentSessions((sessions) => sessions.map((session) => ({ ...session, pinnedPaths: session.pinnedPaths.map(relocate) })));
+    if (bookmarkStore.key === bookmarkKey) {
+      const paths = bookmarkStore.paths.map(relocate);
+      setBookmarkStore({ key: bookmarkKey, paths });
+      try { window.localStorage.setItem(bookmarkKey, JSON.stringify(paths)); } catch { /* Session only. */ }
+    }
+    const canvas = canvasDocumentRef.current;
+    if (canvas.cards.some((card) => card.notePath && relocate(card.notePath) !== card.notePath)) {
+      updateCanvasDocument({
+        ...canvas,
+        cards: canvas.cards.map((card) => card.notePath ? { ...card, notePath: relocate(card.notePath) } : card)
+      });
+    }
   }
 
   function removeDeletedNotesFromUi(paths: string[]) {
@@ -4175,6 +4176,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         />
       ) : null}
 
+      {movePlan && (
+        <MoveReview
+          plan={movePlan}
+          busy={moving}
+          onCancel={() => setMovePlan(null)}
+          onConfirm={() => void applyMove(movePlan)}
+        />
+      )}
       {graphDeleteTarget ? (
         <GraphDeleteConfirmDialog
           target={graphDeleteTarget}

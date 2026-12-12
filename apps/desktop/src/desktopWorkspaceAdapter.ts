@@ -184,12 +184,12 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
       }
       return writeChangesToVault(activeVaultPath, changes);
     },
-    async moveNotes(moves: PathMove[]) {
+    async moveNotes(moves: PathMove[], edits = []) {
       if (!activeVaultPath) {
         throw new Error("还没有选择本地 vault，不能移动文档。");
       }
       const root = activeVaultPath;
-      await invoke("move_notes_atomic", { root, moves });
+      await invoke("move_notes_atomic", { root, moves, ...(edits.length ? { edits } : {}) });
       const reloaded = await loadVault(root);
       const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
       return {

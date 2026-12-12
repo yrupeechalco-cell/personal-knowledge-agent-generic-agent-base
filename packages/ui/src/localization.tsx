@@ -6,6 +6,23 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "检查移动与引用": "Review move and links",
+  "确认移动": "Move notes",
+  "移动并更新引用": "Move and update links",
+  "移动 {count} 篇文档": "Move notes ({count})",
+  "同步更新 {count} 篇文档中的引用": "Update links in {count} notes",
+  "正在移动…": "Moving…",
+  "文档已变化，请重新操作。": "Documents have changed. Please review this move again.",
+  "请输入知识库内的有效文档路径。": "Enter a valid path inside the knowledge base.",
+  "目标位置已有同名文档。": "A note with this name already exists at the destination.",
+  "安全规则不允许移动到该路径。": "Safety rules block this destination.",
+  "无法安全更新所有引用，未移动文档。": "Not all links could be preserved. No notes were moved.",
+  "移动失败：{reason}": "Move failed: {reason}",
+  "重命名文档路径": "Rename note path",
+  "重命名文件夹路径": "Rename folder path",
+  "不能将文件夹移到自身或其子目录。": "A folder cannot be moved into itself or one of its subfolders.",
+  "已移动 {count} 篇文档，更新 {edits} 篇文档中的引用。": "Moved {count} notes and updated references in {edits} notes.",
+  "已复制 {count} 篇文档。": "Copied {count} notes.",
   "未解析": "Unresolved",
   "GitHub 仓库地址格式不正确。": "Invalid GitHub repository URL.",
   "当前只支持 github.com 的公开仓库。": "Only public repositories on github.com are supported.",

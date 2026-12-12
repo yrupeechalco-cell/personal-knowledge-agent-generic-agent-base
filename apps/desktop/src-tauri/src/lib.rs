@@ -3,7 +3,7 @@ use quick_xml::{events::Event as XmlEvent, Reader as XmlReader};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env, fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -16,6 +16,9 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 mod canvas_storage;
 mod codex_bridge;
+mod note_move;
+#[cfg(test)]
+mod note_move_tests;
 mod note_write;
 #[cfg(test)]
 mod note_write_tests;
@@ -572,11 +575,15 @@ fn save_note(
 }
 
 #[tauri::command]
-fn move_notes_atomic(root: String, moves: Vec<PathMove>) -> Result<(), String> {
+fn move_notes_atomic(
+    root: String,
+    moves: Vec<PathMove>,
+    edits: Option<Vec<note_move::LinkEdit>>,
+) -> Result<(), String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
-    move_notes_atomic_in_root(&root_path, moves)
+    note_move::apply(&root_path, moves, edits.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1924,133 +1931,9 @@ fn linked_targets(index: usize, count: usize) -> Vec<usize> {
     targets
 }
 
+#[cfg(test)]
 fn move_notes_atomic_in_root(root: &Path, moves: Vec<PathMove>) -> Result<(), String> {
-    if moves.is_empty() {
-        return Ok(());
-    }
-
-    let mut sources = HashSet::new();
-    let mut destinations = HashSet::new();
-    let mut validated = Vec::with_capacity(moves.len());
-    for path_move in moves {
-        let from = path_move.from.replace('\\', "/");
-        let to = path_move.to.replace('\\', "/");
-        ensure_allowed_path(&from)?;
-        ensure_allowed_path(&to)?;
-        if from == to {
-            continue;
-        }
-        if !Path::new(&from)
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-            || !Path::new(&to)
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-        {
-            return Err("only markdown notes can be moved".to_string());
-        }
-        if !sources.insert(from.to_lowercase()) {
-            return Err(format!("duplicate move source: {from}"));
-        }
-        if !destinations.insert(to.to_lowercase()) {
-            return Err(format!("duplicate move destination: {to}"));
-        }
-        let source_path = safe_join(root, &from)?;
-        if !source_path.is_file() {
-            return Err(format!("move source does not exist: {from}"));
-        }
-        validated.push((from, to, source_path));
-    }
-    if validated.is_empty() {
-        return Ok(());
-    }
-
-    for (_, to, _) in &validated {
-        let destination_path = safe_join(root, to)?;
-        if destination_path.exists() && !sources.contains(&to.to_lowercase()) {
-            return Err(format!("move destination already exists: {to}"));
-        }
-    }
-
-    let transaction_root = root
-        .join(CANVAS_DIR)
-        .join("transactions")
-        .join(format!("move-{}", now_ms()?));
-    fs::create_dir_all(&transaction_root).map_err(|error| error.to_string())?;
-    let staged = validated
-        .into_iter()
-        .enumerate()
-        .map(|(index, (from, to, source_path))| {
-            (
-                from,
-                to,
-                source_path,
-                transaction_root.join(format!("{index}.md")),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let mut staged_count = 0;
-    for (_, _, source_path, temp_path) in &staged {
-        if let Err(error) = fs::rename(source_path, temp_path) {
-            for (_, _, rollback_source, rollback_temp) in staged[..staged_count].iter().rev() {
-                let _ = fs::rename(rollback_temp, rollback_source);
-            }
-            let _ = fs::remove_dir_all(&transaction_root);
-            return Err(format!("failed to stage move transaction: {error}"));
-        }
-        staged_count += 1;
-    }
-
-    let mut committed_count = 0;
-    for (_, to, _, temp_path) in &staged {
-        let destination_path = safe_join(root, to)?;
-        if let Some(parent) = destination_path.parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                rollback_move_transaction(root, &staged, committed_count);
-                return Err(format!("failed to create move destination: {error}"));
-            }
-        }
-        if let Err(error) = fs::rename(temp_path, &destination_path) {
-            rollback_move_transaction(root, &staged, committed_count);
-            return Err(format!("failed to commit move transaction: {error}"));
-        }
-        committed_count += 1;
-    }
-
-    let _ = fs::remove_dir_all(&transaction_root);
-    Ok(())
-}
-
-fn rollback_move_transaction(
-    root: &Path,
-    staged: &[(String, String, PathBuf, PathBuf)],
-    committed_count: usize,
-) {
-    for (_, to, source_path, _) in staged[..committed_count].iter().rev() {
-        let Ok(destination_path) = safe_join(root, to) else {
-            continue;
-        };
-        if let Some(parent) = source_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if destination_path.exists() {
-            let _ = fs::rename(destination_path, source_path);
-        }
-    }
-    for (_, _, source_path, temp_path) in staged[committed_count..].iter().rev() {
-        if let Some(parent) = source_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if temp_path.exists() {
-            let _ = fs::rename(temp_path, source_path);
-        }
-    }
-    if let Some(transaction_root) = staged.first().and_then(|entry| entry.3.parent()) {
-        let _ = fs::remove_dir_all(transaction_root);
-    }
+    note_move::apply(root, moves, vec![])
 }
 
 fn now_ms() -> Result<u64, String> {
