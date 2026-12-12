@@ -15,6 +15,7 @@ export interface WorkspaceLauncherProps {
   mode: WorkspaceLauncherMode;
   open: boolean;
   query: string;
+  pending?: boolean;
   onClose(): void;
   onQueryChange(query: string): void;
   onSelect(item: WorkspaceLauncherItem, options: WorkspaceLauncherSelectionOptions): void;
@@ -25,6 +26,7 @@ export function WorkspaceLauncher({
   mode,
   open,
   query,
+  pending = false,
   onClose,
   onQueryChange,
   onSelect
@@ -40,14 +42,24 @@ export function WorkspaceLauncher({
   }, [mode, open]);
 
   useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
     setActiveIndex((index) => Math.min(index, Math.max(0, items.length - 1)));
-  }, [items.length, query]);
+  }, [items.length]);
+
+  useEffect(() => {
+    if (!open || pending) return;
+    inputRef.current?.closest(".workspace-launcher")
+      ?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, open, pending, query]);
 
   if (!open) return null;
   const activeItem = items[activeIndex];
 
   function selectItem(item: WorkspaceLauncherItem | undefined, event?: KeyboardEvent<HTMLInputElement>) {
-    if (!item) return;
+    if (!item || pending) return;
     onSelect(item, {
       createExact: Boolean(event?.shiftKey),
       openInNewTab: Boolean(event?.ctrlKey || event?.metaKey)
@@ -55,11 +67,13 @@ export function WorkspaceLauncher({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
       return;
     }
+    if (pending) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setActiveIndex((index) => (items.length === 0 ? 0 : (index + 1) % items.length));
@@ -92,6 +106,9 @@ export function WorkspaceLauncher({
           <span aria-hidden="true">{launcherIcon(mode)}</span>
           <input
             aria-label={t(launcherTitle(mode))}
+            aria-activedescendant={activeItem && !pending ? `launcher-option-${activeIndex}` : undefined}
+            aria-controls="launcher-options"
+            aria-autocomplete="list"
             onChange={(event) => onQueryChange(event.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={t(launcherPlaceholder(mode))}
@@ -102,7 +119,7 @@ export function WorkspaceLauncher({
             <X size={15} />
           </button>
         </header>
-        <div aria-label={t("结果")} className="workspace-launcher-results" role="listbox">
+        <div aria-busy={pending} aria-label={t("结果")} className="workspace-launcher-results" id="launcher-options" role="listbox">
           {items.length === 0 ? (
             <div className="workspace-launcher-empty">
               <Search size={18} />
@@ -112,6 +129,8 @@ export function WorkspaceLauncher({
             items.map((item, index) => (
               <button
                 aria-selected={index === activeIndex}
+                id={`launcher-option-${index}`}
+                disabled={pending}
                 className={index === activeIndex ? "active" : ""}
                 key={item.id}
                 onClick={() => selectItem(item)}

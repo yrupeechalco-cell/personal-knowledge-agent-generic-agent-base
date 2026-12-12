@@ -66,30 +66,25 @@ export interface ShortcutKeyboardEvent {
   altKey: boolean;
   shiftKey: boolean;
   metaKey: boolean;
+  isComposing?: boolean;
+  nativeEvent?: { isComposing: boolean };
+  getModifierState?(key: "AltGraph"): boolean;
 }
 
 type ShortcutModifier = "Ctrl" | "Alt" | "Shift" | "Meta";
 
-const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta"]);
-const KEY_ALIASES: Record<string, string> = {
-  " ": "Space",
-  ArrowDown: "ArrowDown",
-  ArrowLeft: "ArrowLeft",
-  ArrowRight: "ArrowRight",
-  ArrowUp: "ArrowUp",
-  Backspace: "Backspace",
-  Delete: "Delete",
-  End: "End",
-  Enter: "Enter",
-  Escape: "Escape",
-  Home: "Home",
-  PageDown: "PageDown",
-  PageUp: "PageUp",
-  Tab: "Tab"
-};
+const MODIFIER_ORDER: ShortcutModifier[] = ["Ctrl", "Alt", "Shift", "Meta"];
+const IGNORED_KEYS = new Set([
+  "altgraph", "capslock", "fn", "fnlock", "numlock", "scrolllock", "os", "super",
+  "dead", "process", "unidentified"
+]);
+const NAMED_KEYS = new Map([
+  "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "Backspace", "Delete", "End", "Enter",
+  "Escape", "Home", "Insert", "PageDown", "PageUp", "Plus", "Space", "Tab"
+].map((name) => [name.toLowerCase(), name]));
 
 export function shortcutFromKeyboardEvent(event: ShortcutKeyboardEvent): string | null {
-  if (!event.key || MODIFIER_KEYS.has(event.key)) return null;
+  if (!event.key || event.isComposing || event.nativeEvent?.isComposing || event.getModifierState?.("AltGraph")) return null;
   const key = canonicalKey(event.key);
   if (!key) return null;
   const modifiers = [
@@ -103,27 +98,24 @@ export function shortcutFromKeyboardEvent(event: ShortcutKeyboardEvent): string 
 
 export function normalizeShortcut(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
-  if (parts.length === 0) return null;
-  const key = canonicalKey(parts[parts.length - 1]);
-  if (!key || MODIFIER_KEYS.has(key)) return null;
-  const modifiers = new Set<ShortcutModifier>(
-    parts
-      .slice(0, -1)
-      .map(canonicalModifier)
-      .filter((modifier): modifier is ShortcutModifier => modifier !== null)
-  );
-  const prefix = (["Ctrl", "Alt", "Shift", "Meta"] as ShortcutModifier[])
-    .filter((modifier) => modifiers.has(modifier));
+  // A trailing literal plus (Ctrl++) is the key, not another separator.
+  const parts = value.trim().replace(/(^|\+\s*)\+$/, "$1Plus").split("+");
+  const key = canonicalKey(parts.pop()!);
+  const modifiers = parts.map(canonicalModifier);
+  if (!key || modifiers.includes(null)) return null;
+  const prefix = MODIFIER_ORDER.filter((modifier) => modifiers.includes(modifier));
   return [...prefix, key].join("+");
 }
 
 export function isAssignableShortcut(shortcut: string): boolean {
-  const normalized = normalizeShortcut(shortcut);
+  return isAssignableBinding(normalizeShortcut(shortcut));
+}
+
+function isAssignableBinding(normalized: string | null): normalized is string {
   if (!normalized) return false;
   const parts = normalized.split("+");
-  const key = parts[parts.length - 1];
-  return parts.length > 1 || /^F(?:[1-9]|1[0-2])$/.test(key);
+  return parts.some((part) => part === "Ctrl" || part === "Alt" || part === "Meta")
+    || /^F(?:[1-9]|1[0-2])$/.test(parts[parts.length - 1]);
 }
 
 export function normalizeShortcutOverrides(value: unknown): ShortcutOverrides {
@@ -133,19 +125,25 @@ export function normalizeShortcutOverrides(value: unknown): ShortcutOverrides {
   const overrides: ShortcutOverrides = {};
   for (const [id, rawShortcuts] of Object.entries(source)) {
     if (!validIds.has(id) || !Array.isArray(rawShortcuts)) continue;
-    const shortcuts = [...new Set(rawShortcuts.map(normalizeShortcut).filter((shortcut): shortcut is string => Boolean(shortcut)))];
+    const shortcuts = [...new Set(rawShortcuts.map(normalizeShortcut).filter(isAssignableBinding))];
     overrides[id as ShortcutCommandId] = shortcuts;
   }
   return overrides;
 }
 
 export function resolveShortcutMap(overrides: ShortcutOverrides = {}): ResolvedShortcutMap {
+  const normalized = normalizeShortcutOverrides(overrides);
+  // Reserve explicit bindings before restoring defaults. Break stale duplicate overrides in dispatch order.
+  const owners = new Map<string, ShortcutCommandId>();
+  for (const { id } of SHORTCUT_COMMANDS) {
+    for (const key of normalized[id] ?? []) {
+      if (!owners.has(key)) owners.set(key, id);
+    }
+  }
   return Object.fromEntries(
-    SHORTCUT_COMMANDS.map((command) => [
-      command.id,
-      Object.prototype.hasOwnProperty.call(overrides, command.id)
-        ? overrides[command.id] ?? []
-        : [...command.defaults]
+    SHORTCUT_COMMANDS.map(({ id, defaults }) => [
+      id,
+      (normalized[id] ?? defaults).filter((key) => !owners.has(key) || owners.get(key) === id)
     ])
   ) as ResolvedShortcutMap;
 }
@@ -175,8 +173,8 @@ export function shortcutDefinition(commandId: ShortcutCommandId) {
   return SHORTCUT_COMMANDS.find((command) => command.id === commandId)!;
 }
 
-function canonicalModifier(value: string): "Ctrl" | "Alt" | "Shift" | "Meta" | null {
-  const normalized = value.trim().toLocaleLowerCase();
+function canonicalModifier(value: string): ShortcutModifier | null {
+  const normalized = value.trim().toLowerCase();
   if (normalized === "ctrl" || normalized === "control") return "Ctrl";
   if (normalized === "alt" || normalized === "option") return "Alt";
   if (normalized === "shift") return "Shift";
@@ -187,8 +185,10 @@ function canonicalModifier(value: string): "Ctrl" | "Alt" | "Shift" | "Meta" | n
 function canonicalKey(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return value === " " ? "Space" : "";
-  if (KEY_ALIASES[trimmed]) return KEY_ALIASES[trimmed];
+  if (trimmed === "+") return "Plus";
   if (trimmed.length === 1) return /[a-z]/i.test(trimmed) ? trimmed.toUpperCase() : trimmed;
+  const key = trimmed.toLowerCase();
+  if (canonicalModifier(key) || IGNORED_KEYS.has(key)) return "";
   if (/^f(?:[1-9]|1[0-2])$/i.test(trimmed)) return trimmed.toUpperCase();
-  return trimmed[0].toUpperCase() + trimmed.slice(1);
+  return NAMED_KEYS.get(key) ?? trimmed[0].toUpperCase() + trimmed.slice(1);
 }

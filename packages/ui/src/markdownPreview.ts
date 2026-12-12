@@ -11,7 +11,7 @@ export interface PreviewLine {
 export type PreviewBlock =
   | { kind: "paragraph"; lines: PreviewLine[] }
   | { kind: "heading"; level: number; title: PreviewLine }
-  | { kind: "code"; language?: string; text: string }
+  | { kind: "code"; language?: string; text: string; line: number }
   | { kind: "quote"; blocks: PreviewBlock[] }
   | { kind: "list"; start?: number; items: ListItem[] }
   | TableBlock;
@@ -97,7 +97,7 @@ function parseBlocks(lines: PreviewLine[], definitions?: Map<string, PreviewLine
       while (i < lines.length && !closesFence(lines[i].text, fence[1])) body.push(lines[i++].text);
       if (i < lines.length) i++;
       const language = fence[2].trim().split(/\s+/, 1)[0] || undefined;
-      blocks.push({ kind: "code", language, text: body.join("\n") });
+      blocks.push({ kind: "code", language, text: body.join("\n"), line: line.number });
       continue;
     }
 

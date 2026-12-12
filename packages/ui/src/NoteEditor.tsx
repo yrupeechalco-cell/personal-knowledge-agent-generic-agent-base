@@ -422,10 +422,10 @@ function renderPreview(options: InlinePreviewOptions) {
         {[...definitions].map(([id, parts]) => (
           <li id={`footnote-${safeFootnoteId(id)}`} key={id}>
             {parts.map((part, index) => (
-              <Fragment key={part.start}>
+              <span data-source-line={part.number} key={part.start}>
                 {index > 0 ? " " : null}
                 {renderInlineMarkdownNodes(part, options)}
-              </Fragment>
+              </span>
             ))}
             <button
               aria-label={options.t?.("返回脚注引用") ?? "返回脚注引用"}
@@ -450,20 +450,26 @@ function renderBlocks(blocks: PreviewBlock[], options: InlinePreviewOptions): Re
         return (
           <p key={key}>
             {block.lines.map((line, i) => (
-              <Fragment key={line.start}>{i > 0 ? <br /> : null}{inline(line)}</Fragment>
+              <Fragment key={line.start}>
+                {i > 0 ? <br /> : null}<span data-source-line={line.number}>{inline(line)}</span>
+              </Fragment>
             ))}
           </p>
         );
       case "heading":
         return createElement(
           `h${block.level}`,
-          { key, "data-outline-line": block.title.number },
+          { key, "data-outline-line": block.title.number, "data-source-line": block.title.number },
           inline(block.title)
         );
       case "code":
         return (
-          <pre className="markdown-code-block" data-language={block.language} key={key}>
-            <code>{block.text}</code>
+          <pre className="markdown-code-block" data-language={block.language} data-source-line={block.line} key={key}>
+            <code>{block.text.split("\n").map((text, i) => (
+              <Fragment key={i}>
+                {i > 0 ? "\n" : null}<span data-source-line={block.line + i + 1}>{text}</span>
+              </Fragment>
+            ))}</code>
           </pre>
         );
       case "quote":
@@ -473,7 +479,7 @@ function renderBlocks(blocks: PreviewBlock[], options: InlinePreviewOptions): Re
         return (
           <List key={key} start={block.start}>
             {block.items.map(({ content, checked, taskOffset, children }) => (
-              <li className={checked === undefined ? undefined : "markdown-task"} data-checked={checked} key={content.start}>
+              <li className={checked === undefined ? undefined : "markdown-task"} data-checked={checked} data-source-line={content.number} key={content.start}>
                 {checked !== undefined ? (
                   <input
                     aria-label={content.text || options.t?.("待办事项")}
@@ -497,7 +503,7 @@ function renderBlocks(blocks: PreviewBlock[], options: InlinePreviewOptions): Re
           <div className="markdown-table-wrapper" key={key}>
             <table>
               <thead>
-                <tr>
+                <tr data-source-line={block.header[0].number}>
                   {block.header.map((cell, col) => (
                     <th data-align={block.align[col]} key={cell.start} scope="col">{inline(cell)}</th>
                   ))}
@@ -505,7 +511,7 @@ function renderBlocks(blocks: PreviewBlock[], options: InlinePreviewOptions): Re
               </thead>
               <tbody>
                 {block.rows.map((row) => (
-                  <tr key={row[0].start}>
+                  <tr data-source-line={row[0].number} key={row[0].start}>
                     {row.map((cell, col) => (
                       <td data-align={block.align[col]} key={cell.start}>{inline(cell)}</td>
                     ))}

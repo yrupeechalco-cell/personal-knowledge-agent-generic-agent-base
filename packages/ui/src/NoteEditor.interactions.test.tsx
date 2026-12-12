@@ -115,7 +115,9 @@ describe("Markdown study notes", () => {
     expect(blocks).toHaveLength(2);
     expect(blocks[0].textContent).toBe(example.join("\n"));
     expect(blocks[1].textContent).toBe("# 未闭合\n[^b]: 示例");
-    expect(article.querySelector("pre code *, table, blockquote, input, img")).toBeNull();
+    expect(article.querySelector("pre code :not(span[data-source-line]), table, blockquote, input, img")).toBeNull();
+    expect(blocks[0].children).toHaveLength(example.length);
+    expect(blocks[0].querySelector('[data-source-line="10"]')?.textContent).toBe(example[8]);
     expect(article.querySelectorAll("[data-outline-line]")).toHaveLength(1);
     expect(article.querySelector('[data-outline-line="12"]')?.textContent).toBe("真标题");
     expect(article.querySelectorAll(".footnote-reference")).toHaveLength(1);

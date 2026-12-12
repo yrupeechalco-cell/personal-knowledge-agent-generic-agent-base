@@ -5413,6 +5413,15 @@ body.resizing-columns {
   vertical-align: middle;
 }
 .markdown-preview .markdown-task input:enabled { cursor: pointer; }
+
+.markdown-preview [data-source-line]:focus {
+  background: rgba(168, 131, 255, .19);
+  outline: 1px solid rgba(164, 124, 245, .55);
+  outline-offset: 2px;
+  border-radius: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
 .markdown-preview .markdown-task[data-checked="true"] { color: #aaa6b0; }
 .theme-light .markdown-preview .wikilink-with-preview > button { color: #6942a5; }
 .markdown-preview blockquote {

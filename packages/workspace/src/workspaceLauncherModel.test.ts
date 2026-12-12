@@ -99,6 +99,71 @@ describe("workspace launcher model", () => {
     expect(searchVaultNotes([card], "content:保留")).toMatchObject([{ snippet: expect.stringContaining("保留这一行") }]);
   });
 
+  it("searches Markdown tasks, ignoring fenced examples and non-checkbox text", () => {
+    const note = parseNote({ path: "tasks.md", content: [
+      "~~~md", "- [ ] 示例", "~~~", "- [x]不是任务", "+ [ ] 整理",
+      "1. [X] 整理", "2) [ ] 整理", "> * [x] 整理"
+    ].join("\n") });
+    expect(searchVaultNotes([note], "task:示例")).toEqual([]);
+    expect(searchVaultNotes([note], "task:不是任务")).toEqual([]);
+    expect(searchVaultNotes([note], "content:示例")).toHaveLength(1);
+    expect(searchVaultNotes([note], "task-todo:整理")).toMatchObject([{ matchCount: 2, line: 5 }]);
+    expect(searchVaultNotes([note], "task-done:整理")).toMatchObject([{ matchCount: 2, line: 6 }]);
+    expect(searchVaultNotes([note], "task: -task:示例")).toMatchObject([{ matchCount: 4 }]);
+  });
+
+  it("uses hit counts consistently for tasks and body text, including global expressions", () => {
+    const reports = [
+      { path: "A.md", content: "body1" },
+      { path: "B.md", content: "- [ ] review\n- [ ] review" },
+      { path: "C.md", content: "body1 body2 body3" }
+    ].map(parseNote);
+    for (const query of ["task-todo:review OR content:body", "content:/body[0-9]/g OR task:review"]) {
+      expect(searchVaultNotes(reports, query).map(({ note, matchCount }) => [note.path, matchCount]), query)
+        .toEqual([["C.md", 3], ["B.md", 2], ["A.md", 1]]);
+    }
+  });
+
+  it("keeps quoted slashes and OR literal in combined filters and exclusions", () => {
+    const files = [
+      { path: "A.md", content: '- [ ] north OR south\n/a.b/' },
+      { path: "B.md", content: '- [ ] north OR south\naxb' }
+    ].map(parseNote);
+    expect(searchVaultNotes(files, 'task:"north OR south" content:"/a.b/" OR file:none'))
+      .toMatchObject([{ note: { path: "A.md" } }]);
+    expect(searchVaultNotes(files, 'task:"north OR south" -content:"/a.b/"'))
+      .toMatchObject([{ note: { path: "B.md" } }]);
+    expect(searchVaultNotes(files, "content:/a.b/")).toHaveLength(2);
+  });
+
+  it("does not end a property filter at a quoted bracket or split a quoted OR", () => {
+    const note = parseNote({ path: "doc.md", content: '---\nstatus: "phase [A] OR B"\n---\nready' });
+    expect(searchVaultNotes([note], '[status:"phase [A] OR B"] content:ready')).toHaveLength(1);
+    expect(searchVaultNotes([note], 'content:ready -[status:"phase [A] OR B"]')).toEqual([]);
+  });
+
+  it("locates the actual body or task hit in the original note, not the compact preview", () => {
+    const note = parseNote({ path: "doc.md", content: [
+      "\uFEFF---", "status: draft", "summary: target", "---", "# Title", "", "target", "x".repeat(220),
+      "- [ ] target", "- [x] target", "final target"
+    ].join("\r\n") });
+    expect(searchVaultNotes([note], "[status:draft] content:target")).toMatchObject([
+      { line: 7, snippet: expect.stringContaining("target") }
+    ]);
+    expect(searchVaultNotes([note], "task-done:target")).toMatchObject([
+      { line: 10, snippet: "- [x] target" }
+    ]);
+    expect(searchVaultNotes([note], "Title task-done:target")).toMatchObject([
+      { line: 10, snippet: "- [x] target" }
+    ]);
+    expect(searchVaultNotes([note], "Title content:target")).toMatchObject([{ line: 7 }]);
+    expect(searchVaultNotes([note], "path:doc content:/target$/")).toMatchObject([
+      { line: 11, snippet: expect.stringContaining("final target") }
+    ]);
+    expect(searchVaultNotes([note], "path:doc")[0].line).toBeUndefined();
+    expect(searchVaultNotes([note], "[status:draft]")[0].line).toBeUndefined();
+  });
+
   it("combines slash paths, quoted phrases and regexes with OR and scoped exclusions", () => {
     expect(searchVaultNotes(notes, 'path:项目/发动机 OR content:"矩阵、向量"')).toHaveLength(2);
     expect(searchVaultNotes(notes, "path:项目/发动机 -tag:#车辆 OR content:/特征.值|特征值/"))

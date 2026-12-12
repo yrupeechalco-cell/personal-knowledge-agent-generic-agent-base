@@ -1331,7 +1331,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           id: `heading:${heading.line}`,
           kind: "note" as const,
           label: heading.text,
-          detail: `${"#".repeat(heading.level)} · 第 ${heading.line} 行`,
+          detail: `${"#".repeat(heading.level)} · ${t("第 {line} 行", { line: heading.line })}`,
           path: String(heading.line),
           keywords: [`h${heading.level}`, "heading", "标题", "拆分"]
         })),
@@ -1359,8 +1359,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         id: `search:${match.note.path}`,
         kind: "search",
         label: match.note.title,
-        detail: `${match.note.path} · ${match.snippet}`,
+        detail: [match.line && t("第 {line} 行", { line: match.line }), match.snippet, match.note.path]
+          .filter(Boolean).join(" · "),
         path: match.note.path,
+        line: match.line,
         matchCount: match.matchCount
       })
     );
@@ -1374,6 +1376,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     noteOutline,
     recentCommandIds,
     recentNotePaths,
+    t,
     templateNotes,
     workspaceCommands
   ]);
@@ -2191,22 +2194,41 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function navigateToHeading(item: NoteOutlineItem, note = currentNote) {
     if (!note) return;
     openNoteTab(note.path);
+    revealNoteLine(note.path, item.line);
+  }
+
+  function revealNoteLine(path: string, line: number) {
+    const revision = sourceRevision.current;
     requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (currentPathRef.current !== note.path) return;
+      if (sourceRevision.current !== revision || currentPathRef.current !== path) return;
       const textarea = document.querySelector<HTMLTextAreaElement>(".note-editor .markdown-input");
       if (textarea) {
-        const lines = note.content.split(/\r?\n/);
-        const offset = lines.slice(0, item.line - 1).reduce((total, line) => total + line.length + 1, 0);
+        // The DOM normalizes Windows line endings before applying selection offsets.
+        const lines = textarea.value.split("\n");
+        const offset = lines.slice(0, line - 1).reduce((total, text) => total + text.length + 1, 0);
         textarea.focus();
-        textarea.setSelectionRange(offset, offset + (lines[item.line - 1]?.length ?? 0));
-        const lineHeight = Number.parseFloat(window.getComputedStyle(textarea).lineHeight) || 22;
-        textarea.scrollTop = Math.max(0, (item.line - 3) * lineHeight);
+        textarea.setSelectionRange(offset, offset + (lines[line - 1]?.length ?? 0));
+        // Measure wrapping at this editor's actual width, without replacing its value or undo stack.
+        const mirror = textarea.cloneNode(false) as HTMLTextAreaElement;
+        mirror.setAttribute("aria-hidden", "true");
+        mirror.value = textarea.value.slice(0, offset);
+        Object.assign(mirror.style, {
+          position: "absolute", visibility: "hidden", overflow: "hidden", width: `${textarea.clientWidth}px`,
+          height: "0", minHeight: "0", border: "0", boxSizing: "border-box", paddingBottom: "0"
+        });
+        textarea.after(mirror);
+        const lineHeight = Number.parseFloat(getComputedStyle(mirror).lineHeight) || 22;
+        const middle = mirror.scrollHeight - lineHeight / 2;
+        mirror.remove();
+        textarea.scrollTop = Math.max(0, middle - textarea.clientHeight / 2);
+        textarea.scrollIntoView?.({ block: "nearest" });
         return;
       }
-      document.querySelector<HTMLElement>(`[data-outline-line="${item.line}"]`)?.scrollIntoView?.({
-        behavior: "smooth",
-        block: "start"
-      });
+      const hit = document.querySelector<HTMLElement>(`.markdown-preview [data-source-line="${line}"]`);
+      if (!hit) return;
+      hit.tabIndex = -1;
+      hit.focus({ preventScroll: true });
+      hit.scrollIntoView?.({ block: "center", inline: "nearest" });
     }));
   }
 
@@ -2755,6 +2777,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     if (item.path) {
       openNoteFromLauncher(item.path, options.openInNewTab);
       closeWorkspaceLauncher();
+      if (item.line) revealNoteLine(item.path, item.line);
     }
   }
 
@@ -4160,6 +4183,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
       <WorkspaceLauncher
         items={launcherItems}
+        pending={launcherQuery !== deferredLauncherQuery}
         mode={launcherMode}
         onClose={closeWorkspaceLauncher}
         onQueryChange={setLauncherQuery}
