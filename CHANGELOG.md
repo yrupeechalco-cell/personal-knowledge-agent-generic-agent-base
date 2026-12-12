@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### 中文 · 预览分支
+
+本节记录开发分支的变化，不代表 GitHub Releases 中的安装包或线上网站已经更新。
+
+- **阅读与检索**：检索结果可以定位到长文里的具体行，包括表格和代码块。前进、后退按浏览顺序跳转，切换标签仍按标签栏顺序。支持预览表格、切换任务状态、查看标题和同名文档的引用。
+- **分类与整理**：资料卡和标签分别编辑。属性数据库可以组合筛选缺少元数据的笔记。候选标签与原文核对后再选择应用。重命名和移动前可以检查哪些引用会随之改变。
+- **图谱与画布**：同一知识库会话中，三维图谱记住各域镜头、小地图、列表筛选及当前根图；静止后暂停绘制。不能使用 WebGL 时可用关系列表。文件图支持框选和拖动；画布支持撤销、标注连线，以及保存冲突时导出副本。
+- **智能体**：本地工具模式可以检索原文并跳回出处。工具回执区分已执行、待确认和未执行，即使最后的模型回复失败也能核查已完成的写入。各模型提供方的会话与附件分开管理。只有支持图像的 Codex 模型才接收原图。
+- **本地文件**：桌面端在关闭和切库前等待保存。外部同时修改时可保留两份、下载草稿，或确认后重新读取磁盘版本。删除进入本库回收站，恢复时保护同名文件。浏览器中的 Markdown 改动是临时草稿，可下载；文件夹快照不能写回画布。
+- **读取边界**：支持根目录 `.kbignore`，单篇无效 UTF-8 不再阻止打开其余笔记。网页端可读取 GitHub 公开仓库默认分支下的目录，通过 GitHub API 发现的内容按固定提交读取，静态清单则使用清单指定的引用。无需 GitHub 凭据。
+- **写作与图片**：保留 Windows 换行，记住同一会话中的阅读位置和选区，补全双链及章节。桌面拆分章节会先创建目标文件，再核对原文。支持按需加载本地 PNG、JPEG、GIF 和 WebP；不自动请求外部图片。重启后可能需要重新选择文件夹来授权图片读取。
+- **核对与恢复**：侧栏安全状态可打开文件清单，按路径或原因查看扫描结果。网页的“最近移除”可逐篇预览、下载或恢复本次会话中的笔记。桌面安装更新前先检查并等待保存，遇到冲突时暂停安装。
+
+### English · Preview branch
+
+These changes are on the development branch. They are not a release announcement for the installer or hosted site.
+
+- **Reading and search**: Jump to matching lines, including tables and fenced code. Back and Forward follow your reading history; tab shortcuts still follow tab order. Preview tables, check tasks and follow links to headings.
+- **Organization**: Edit article fields and tags independently. Combine property filters to find incomplete notes. Review tag suggestions and inspect affected links before a rename or move.
+- **Maps and canvas**: Each graph domain remembers its camera, with the minimap, list filter and selected root retained for the current vault session. The renderer sleeps when idle. Browse relationships in a list without WebGL. Select and drag file nodes, undo canvas edits, label connections and export a copy on a save conflict.
+- **Agent**: Follow offline search citations back to their sources. Tool receipts distinguish completed, pending and declined operations even if a final reply fails. Conversations and attachments stay separate by provider. Original images require a vision-capable Codex model.
+- **Files**: The desktop app waits for pending saves on close and before switching folders. Keep both versions, download a draft or explicitly reload from disk after a conflict. Restore without overwriting a namesake. Browser Markdown drafts can be downloaded; folder snapshots cannot write canvas data.
+- **Reading scope**: Honor root `.kbignore` rules and isolate malformed UTF-8 files. The web app can open a public repository subfolder on its default branch, without GitHub credentials. API discovery pins a commit per load; a static manifest supplies its own ref.
+- **Writing and images**: Preserve Windows line endings, return to the last selection and scroll position in a session, and complete wiki links to notes and headings. Desktop extraction creates the destination before checking the original again. Preview local PNG, JPEG, GIF and WebP images on demand without requesting remote images. After restarting you may need to select the folder again to grant image access.
+- **Review and recovery**: Filter the scan report by path or reason. Preview, download or restore browser notes removed during this session. Desktop updates now wait for saves and pause if there is a conflict.
+
+### .kbignore
+
+在所选知识库根目录使用 UTF-8 文本，最多 64 KiB、512 条规则。内置敏感路径规则始终生效。以 `#` 开头的行和空行会被忽略，路径不区分大小写。不支持 `!` 反选。无效规则会阻止扫描，修复后再加载。已发送给外部服务的内容无法通过修改规则撤回。
+
+Place this optional UTF-8 file at the selected vault root (64 KiB, up to 512 rules). Built-in restrictions always apply. Blank lines and lines starting with `#` are ignored. Paths are case-insensitive. Negation with `!` is unsupported. Invalid rules stop the scan until corrected. Changing a rule cannot recall content previously sent to an external service.
+
+| 示例 / Pattern | 排除范围 / Excludes |
+| --- | --- |
+| `Archive/` | 任意层级的同名目录及其内容 / Any matching directory and its descendants |
+| `/OnlyHere/` | 只匹配根目录下的路径 / Only at the vault root |
+| `*.draft.md` | 任意目录中以此后缀结尾的文件 / Files with this suffix at any depth |
+| `lab/**/x?.md` | lab 下任意层级的 x 加一个字符 / Under lab at any depth, x followed by one character |
+
 ## 0.2.7 - 2026-08-08
 
 ### Added and improved

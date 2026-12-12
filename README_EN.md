@@ -2,6 +2,8 @@
 
 **Documentation language:** [简体中文](README.md) | [English](README_EN.md)
 
+> **Development preview** · This branch includes changes that have not shipped. Read the [preview notes and file safeguards](CHANGELOG.md#unreleased) or get the [current stable release](https://github.com/yrupeechalco-cell/personal-knowledge-agent-generic-agent-base/releases/latest). The stable installer does not include preview-only features.
+
 ## English Introduction
 
 Personal Knowledge Agent is a local-first knowledge workspace for Windows and the Web. It brings file organization, knowledge relationships, Markdown reading and editing, and an AI note Agent into one focused three-column interface.
@@ -51,7 +53,7 @@ Open Storage from the folder icon in the upper-left corner.
 ### Web App
 
 - Open a user-authorized local folder through the Chrome or Edge directory picker.
-- Enter `owner/repo` or a GitHub repository URL to load any public Markdown repository read only.
+- Open a public repository or a folder on its default branch, read only. Limits: 500 Markdown files, 1 MiB per note and 20 MiB total.
 - Reuse the same safety filter, file tree, wiki-link parser, graph, tags, and reading interface for GitHub sources.
 - Keep GitHub sources read only: create, edit, rename, delete, Agent diff application, and write-back are disabled.
 - Parse files in the current browser session without uploading them to this project's server.
@@ -131,12 +133,12 @@ Note Agent is a controlled knowledge-work console, not an unrestricted system sh
 ### Context and Independent Sessions
 
 - Read the current note, user-attached notes, and a bounded knowledge-base overview.
-- Show a live context estimate based on the actual conversation, note attachments, current note, and overview.
+- See usage reported for the last model request. A percentage requires a known context window. Missing usage is not estimated.
 - Run multiple numbered sub-agent conversations with isolated messages and execution state.
 - Left-click a number to switch sessions and right-click it to remove that session.
 - Reset a conversation while keeping a recoverable snapshot; restore both messages and context memory later.
 - Keep the rest of the App interactive while a model task is running.
-- Dock, float, hide, or focus the Agent panel. An empty idle panel collapses automatically and stays open after the user deliberately restores it.
+- Open the initially collapsed Agent from the bottom left. Collapse the right panel to return space to the document. On narrow screens it opens as an overlay.
 
 ### Tools and Permissions
 
@@ -151,7 +153,7 @@ It does not receive unlimited Bash or arbitrary computer-control access. Every r
 - Deleted local files move into `.knowledge-agent-trash` for 30 days and can be restored after Agent review.
 - Read-only disk browsing disables content access and all Agent write operations.
 
-DeepSeek V4 Pro and DeepSeek V4 Flash are the current default model targets. Every user supplies their own API key. The Windows App encrypts it for the current Windows account with DPAPI instead of writing plaintext into the knowledge base, project, installer, or GitHub. Users can rotate, validate, or delete the credential and inspect its latest validation time.
+Choose offline tools, DeepSeek, or the signed-in desktop Codex integration. Windows stores DeepSeek keys with user-scoped DPAPI. Validate, rotate or remove the key in Settings. Online requests send relevant note context and selected attachments to the chosen provider. Use offline tools for sensitive material.
 
 ## Write, Delete, and Restore Behavior
 
@@ -193,7 +195,7 @@ The project is designed to ensure that:
 | Open a user-authorized Markdown folder | Yes | Yes |
 | Read a public GitHub Markdown repository | Not yet | Yes, read only |
 | Create a knowledge-base folder anywhere | Yes | No |
-| Direct disk write and file watching | Yes | Limited by browser permissions |
+| Note write-back and file watching | Yes | Downloadable temporary drafts; no file watching |
 | Browse disk structure read only | Yes | No |
 | Store a model key in local App configuration | Yes | No desktop secret store |
 | Shared three-column UI and graphs | Yes | Yes |
