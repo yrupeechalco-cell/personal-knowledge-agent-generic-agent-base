@@ -92,6 +92,7 @@ import {
   Suspense,
   useDeferredValue,
   useImperativeHandle,
+  useLayoutEffect,
   type Ref,
   useEffect,
   useCallback,
@@ -1243,12 +1244,21 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape") close();
     }
+    // A queued scroll from revealing the clicked row can arrive after contextmenu.
+    const tree = shellRef.current?.querySelector(".file-tree");
+    const top = tree?.scrollTop;
+    const left = tree?.scrollLeft;
+    function onTreeScroll() {
+      if (tree?.scrollTop !== top || tree?.scrollLeft !== left) close();
+    }
     window.addEventListener("click", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    tree?.addEventListener("scroll", onTreeScroll);
     window.addEventListener("keydown", handleKey);
     return () => {
       window.removeEventListener("click", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+      tree?.removeEventListener("scroll", onTreeScroll);
       window.removeEventListener("keydown", handleKey);
     };
   }, [treeContextMenu]);
@@ -4912,9 +4922,17 @@ function TreeContextMenuPanel({
   onRename
 }: TreeContextMenuPanelProps) {
   const { t } = useLocalization();
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = panel.current!;
+    const gap = 8;
+    el.style.left = Math.max(gap, Math.min(menu.x, window.innerWidth - el.offsetWidth - gap)) + "px";
+    el.style.top = Math.max(gap, Math.min(menu.y, window.innerHeight - el.offsetHeight - gap)) + "px";
+  }, [menu]);
   const title = menu.type === "note" ? menu.note.title : menu.folder.name;
   return (
     <div
+      ref={panel}
       className="tree-context-menu"
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}

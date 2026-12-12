@@ -56,6 +56,21 @@ async function openTrash() {
 }
 
 describe("manual delete boundaries", () => {
+  it("keeps a context menu through pending scroll events but dismisses on real tree movement", async () => {
+    start();
+    const note = await screen.findByTitle(a.path);
+    const tree = note.closest(".file-tree")!;
+    tree.scrollTop = 48;
+    fireEvent.contextMenu(note);
+    fireEvent.scroll(tree);
+    expect(screen.getByRole("menuitem", { name: "重命名" })).toBeTruthy();
+    fireEvent.scroll(document.querySelector(".safety-card")!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    tree.scrollTop = 90;
+    fireEvent.scroll(tree);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("does not delete an unreviewed revision after the watcher updates a note", async () => {
     const { write, refresh } = start();
     await request(a.path);

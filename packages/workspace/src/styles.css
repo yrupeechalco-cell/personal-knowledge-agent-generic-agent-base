@@ -1737,7 +1737,10 @@ body.resizing-columns {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  min-width: 190px;
+  min-width: min(190px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
   padding: 7px;
   position: fixed;
   z-index: 120;
