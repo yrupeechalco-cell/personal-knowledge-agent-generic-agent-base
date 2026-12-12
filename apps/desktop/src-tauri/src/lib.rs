@@ -15,6 +15,9 @@ use tauri::{Emitter, Manager, State};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 mod codex_bridge;
+mod note_write;
+#[cfg(test)]
+mod note_write_tests;
 
 const TRASH_DIR: &str = ".knowledge-agent-trash";
 const TRASH_FILES_DIR: &str = "files";
@@ -432,7 +435,10 @@ fn create_word_document_on_desktop(app: tauri::AppHandle, name: String) -> Resul
 fn load_vault_notes(root: String) -> Result<Vec<NoteFile>, String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
-    purge_expired_trash(&root_path)?;
+    {
+        let _write = note_write::lock()?;
+        purge_expired_trash(&root_path)?;
+    }
     let mut files = Vec::new();
     collect_markdown_files(&root_path, &root_path, &mut files)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -493,6 +499,7 @@ fn scan_directory_structure_read_only(root: String) -> Result<ReadOnlyStructureS
 fn list_trash_entries(root: String) -> Result<Vec<TrashEntry>, String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
+    let _write = note_write::lock()?;
     purge_expired_trash(&root_path)?;
     Ok(load_trash_index(&root_path)?.entries)
 }
@@ -501,6 +508,7 @@ fn list_trash_entries(root: String) -> Result<Vec<TrashEntry>, String> {
 fn preview_trash_entry(root: String, id: String) -> Result<TrashEntryPreview, String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
+    let _write = note_write::lock()?;
     purge_expired_trash(&root_path)?;
     let index = load_trash_index(&root_path)?;
     let entry = index
@@ -537,39 +545,40 @@ fn read_utf8_preview(path: &Path, max_bytes: usize) -> Result<(String, bool), St
 }
 
 #[tauri::command]
-fn save_note(root: String, path: String, content: String) -> Result<(), String> {
-    ensure_allowed_path(&path)?;
-    let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
-    let full_path = safe_join(&root_path, &path)?;
-    if full_path.extension().and_then(|value| value.to_str()) != Some("md") {
-        return Err("only markdown notes can be saved".to_string());
-    }
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::write(full_path, content).map_err(|error| error.to_string())
+fn save_note(
+    root: String,
+    path: String,
+    content: String,
+    expected_content: Option<String>,
+    create_only: Option<bool>,
+) -> Result<(), String> {
+    note_write::save(
+        Path::new(&root),
+        &path,
+        &content,
+        expected_content.as_deref(),
+        create_only.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
 fn move_notes_atomic(root: String, moves: Vec<PathMove>) -> Result<(), String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
+    let _write = note_write::lock()?;
     move_notes_atomic_in_root(&root_path, moves)
 }
 
 #[tauri::command]
-fn delete_note(root: String, path: String) -> Result<(), String> {
-    ensure_allowed_path(&path)?;
+fn delete_note(root: String, path: String, expected_content: Option<String>) -> Result<(), String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
+    let _write = note_write::lock()?;
+    let full_path = note_write::checked_path(&root_path, &path)?;
     purge_expired_trash(&root_path)?;
-    let full_path = safe_join(&root_path, &path)?;
-    if full_path.extension().and_then(|value| value.to_str()) != Some("md") {
-        return Err("only markdown notes can be deleted".to_string());
-    }
-    if full_path.exists() {
-        move_note_to_trash(&root_path, &path, &full_path)?;
+    note_write::check_content(&full_path, &path, expected_content.as_deref())?;
+    if expected_content.is_some() || full_path.try_exists().map_err(|e| e.to_string())? {
+        move_note_to_trash(&root_path, &path, &full_path)
+            .map_err(|error| format!("无法将笔记「{path}」移入回收站：{error}"))?;
     }
     Ok(())
 }
@@ -578,6 +587,7 @@ fn delete_note(root: String, path: String) -> Result<(), String> {
 fn restore_trash_entry(root: String, id: String) -> Result<(), String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
+    let _write = note_write::lock()?;
     purge_expired_trash(&root_path)?;
     restore_trash_entry_by_id(&root_path, &id)
 }
@@ -2429,6 +2439,16 @@ fn write_app_settings(app: &tauri::AppHandle, settings: &AppSettings) -> Result<
 
 #[cfg(windows)]
 fn replace_file_atomic(source: &Path, destination: &Path) -> Result<(), String> {
+    move_file_windows(source, destination, true)
+        .map_err(|error| format!("atomic file replacement failed: {error}"))
+}
+
+#[cfg(windows)]
+fn move_file_windows(
+    source: &Path,
+    destination: &Path,
+    replace: bool,
+) -> windows::core::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -2445,13 +2465,17 @@ fn replace_file_atomic(source: &Path, destination: &Path) -> Result<(), String> 
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
     unsafe {
         MoveFileExW(
             PCWSTR(source_wide.as_ptr()),
             PCWSTR(destination_wide.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            flags,
         )
-        .map_err(|error| format!("atomic file replacement failed: {error}"))
     }
 }
 
@@ -3002,6 +3026,8 @@ mod tests {
             root.to_string_lossy().to_string(),
             "Generated/Systems/overview.md".to_string(),
             "# Persistent overview\n\n[[Generated/Systems/node-a]]".to_string(),
+            None,
+            None,
         )
         .expect("note should be saved");
 
