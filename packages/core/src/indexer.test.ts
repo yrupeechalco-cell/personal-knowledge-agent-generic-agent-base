@@ -1,6 +1,52 @@
 import { describe, expect, it } from "vitest";
 import { buildNoteGraph, buildVaultIndex } from "./indexer";
 
+describe("incremental vault snapshots", () => {
+  const start = { path: "Notes/Index.md", content: "[[Target]] [[Title]] [[Index#Top]]" };
+  const target = { path: "Lab/Target.md", content: "# Title\n[[Index]]" };
+
+  it("reuses unchanged notes and links but keeps new edits and timestamps", () => {
+    const previous = buildVaultIndex([start, target]);
+    const changed = { ...target, content: "# Title\n#done [[Index]] [[Index]]", modifiedAt: "2026-01-01" };
+    const files = [{ ...start }, changed];
+    const next = buildVaultIndex(files, { previous });
+    expect(next).toStrictEqual(buildVaultIndex(files));
+    expect(next.noteByPath.get("notes/index.md")).toBe(previous.noteByPath.get("notes/index.md"));
+    expect(next.outlinks.get(start.path)).toBe(previous.outlinks.get(start.path));
+    expect(previous.backlinks.get(start.path)).toHaveLength(2);
+    expect(next.backlinks.get(start.path)).toHaveLength(3);
+    const touched = buildVaultIndex([start, { ...changed, modifiedAt: "2026-01-02" }], { previous: next });
+    expect(touched.noteByPath.get("lab/target.md")?.modifiedAt).toBe("2026-01-02");
+  });
+
+  it("re-resolves names on ambiguity, moves, heading changes and removal without mutating earlier views", () => {
+    const duplicate = { ...target, path: "Other/Target.md" };
+    const snapshots = [
+      [start, target],
+      [start, target, duplicate],
+      [start, duplicate],
+      [start, { ...duplicate, content: "# Renamed" }],
+      [start, { ...duplicate, path: "Notes/target.md" }],
+      [start],
+      [start, target]
+    ];
+    let previous = buildVaultIndex([]);
+    for (const files of snapshots) {
+      const before = structuredClone(previous);
+      const next = buildVaultIndex(files, { previous });
+      expect(next).toStrictEqual(buildVaultIndex(files));
+      expect(previous).toStrictEqual(before);
+      previous = next;
+    }
+  });
+
+  it("applies exclusions again even when the previous index included hidden paths", () => {
+    const files = [start, { ...target, path: ".obsidian/Target.md" }];
+    const previous = buildVaultIndex(files, { includeExcludedPaths: true });
+    expect(buildVaultIndex(files, { previous })).toStrictEqual(buildVaultIndex(files));
+  });
+});
+
 describe("vault link targets", () => {
   it("decodes a vault root and valid escapes next to a literal percent before resolving", () => {
     const index = buildVaultIndex([

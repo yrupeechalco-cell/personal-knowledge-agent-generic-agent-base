@@ -1237,13 +1237,24 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const isReadOnlyStructure = sourceKind === "structure";
   const isReadOnlyRepository = sourceKind === "github-public";
   const isReadOnlyContent = isReadOnlyStructure || isReadOnlyRepository;
-  const index = useMemo(
-    () => buildVaultIndex(files, { includeExcludedPaths: isReadOnlyStructure }),
-    [files, isReadOnlyStructure]
-  );
+  const indexCache = useRef<{ source: number; files: NoteFile[]; index: VaultIndex } | null>(null);
+  const index = useMemo(() => {
+    const cached = indexCache.current?.source === loadedSourceId ? indexCache.current : null;
+    if (cached?.files === files) return cached.index;
+    return buildVaultIndex(files, { includeExcludedPaths: isReadOnlyStructure, previous: cached?.index });
+  }, [files, isReadOnlyStructure, loadedSourceId]);
+  useEffect(() => {
+    indexCache.current = { source: loadedSourceId, files, index };
+  }, [loadedSourceId, files, index]);
   const currentNote = currentPath ? getNote(index, currentPath) : undefined;
-  const graph = useMemo(() => buildVaultGraph(index), [index]);
-  const currentNoteGraph = useMemo(() => (currentPath ? buildNoteGraph(index, currentPath) : undefined), [currentPath, index]);
+  const graph = useMemo(
+    () => centerMode === "graph" && graphPerspective === "files" ? buildVaultGraph(index) : { center: "", nodes: [], edges: [] },
+    [centerMode, graphPerspective, index]
+  );
+  const currentNoteGraph = useMemo(
+    () => centerMode === "edit" && currentPath ? buildNoteGraph(index, currentPath) : undefined,
+    [centerMode, currentPath, index]
+  );
   const noteOutline = useMemo(() => buildNoteOutline(currentNote?.content ?? ""), [currentNote?.content]);
   const inspectorLinks = useMemo(() => buildInspectorLinks(index, currentNote), [currentNote, index]);
   const bookmarkKey = useMemo(() => bookmarkStorageKey(sourceKind, sourceName), [sourceKind, sourceName]);
@@ -1268,13 +1279,16 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     [index.notes, noteWorkflowSettings.templatesFolder]
   );
   const tags = useMemo(() => summarizeTags(index.notes.flatMap((note) => note.tags)), [index.notes]);
-  const filteredNotes = useMemo(
-    () => filterNotes(index.notes, noteFilter).filter((note) => (
-      !selectedTag || note.tags.some((tag) => tag.toLocaleLowerCase() === selectedTag.toLocaleLowerCase())
-    )),
-    [index.notes, noteFilter, selectedTag]
+  const deferredFilter = useDeferredValue(noteFilter);
+  const filteredNotes = useMemo(() => {
+    const matches = filterNotes(index.notes, deferredFilter);
+    const tagKey = selectedTag.toLocaleLowerCase();
+    return tagKey ? matches.filter((note) => note.tags.some((tag) => tag.toLocaleLowerCase() === tagKey)) : matches;
+  }, [index.notes, deferredFilter, selectedTag]);
+  const explorerModel = useMemo(
+    () => buildExplorerModel(centerMode === "explorer" ? index.notes : [], explorerQuery, explorerScope),
+    [centerMode, explorerQuery, explorerScope, index.notes]
   );
-  const explorerModel = useMemo(() => buildExplorerModel(index.notes, explorerQuery, explorerScope), [explorerQuery, explorerScope, index.notes]);
   const draftChanges = useMemo(() => buildDraftChanges(baseFiles, files), [baseFiles, files]);
   const autoSaveChanges = useMemo(() => selectAutoSaveChanges(draftChanges), [draftChanges]);
   const dirtyPaths = useMemo(() => draftChanges.map((change) => change.path), [draftChanges]);
@@ -1647,7 +1661,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setAgentAttachmentBusySessionId(null);
     setNoteClipboard(null);
     setChangesOpen(false);
-    const nextIndex = buildVaultIndex(vault.files);
+    setRecentNotePaths([]);
+    const nextIndex = buildVaultIndex(vault.files, { includeExcludedPaths: vault.sourceKind === "structure" });
+    indexCache.current = { source: sourceRevision.current, files: vault.files, index: nextIndex };
     setFiles(vault.files);
     setBaseFiles(vault.files);
     setSourceName(vault.sourceName);
@@ -1689,7 +1705,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function refreshLoadedVault(vault: LoadedVault, nextStatus: string) {
-    const nextIndex = buildVaultIndex(vault.files);
+    const nextIndex = buildVaultIndex(vault.files, {
+      includeExcludedPaths: vault.sourceKind === "structure",
+      previous: indexCache.current?.index
+    });
+    indexCache.current = { source: sourceRevision.current, files: vault.files, index: nextIndex };
     const existingPaths = new Set(nextIndex.notes.map((note) => note.path));
     setFiles(vault.files);
     setBaseFiles(vault.files);

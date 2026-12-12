@@ -9,12 +9,40 @@ interface LinkLookup {
   byTitle: Map<string, string | undefined>;
 }
 
-export function buildVaultIndex(files: NoteFile[], options: { includeExcludedPaths?: boolean } = {}): VaultIndex {
+interface IndexOptions {
+  includeExcludedPaths?: boolean;
+  /** An immutable snapshot of this vault, never a shared cache across vaults. */
+  previous?: VaultIndex;
+}
+
+export function buildVaultIndex(files: NoteFile[], options: IndexOptions = {}): VaultIndex {
+  const { previous } = options;
   const notes = files
     .filter((file) => isMarkdownFile(file.path))
     .filter((file) => options.includeExcludedPaths || safetyDecisionForPath(file.path).allowed)
-    .map(parseNote)
+    .map((file) => {
+      if (!previous) return parseNote(file);
+      const path = normalizePath(file.path);
+      const cached = previous.noteByPath.get(path.toLowerCase());
+      return cached && cached.path === path && cached.content === file.content && cached.modifiedAt === file.modifiedAt
+        ? cached : parseNote(file);
+    })
     .sort((a, b) => a.path.localeCompare(b.path));
+
+  const sameTargets = previous && previous.notes.length === notes.length && notes.every((note, i) =>
+    note.path === previous.notes[i].path && note.title === previous.notes[i].title
+  );
+  if (sameTargets && notes.every((note, i) => note === previous.notes[i])) return previous;
+
+  // A new or renamed file may shadow a formerly unambiguous link in any other note.
+  // Refresh resolved spans without mutating the previous snapshot.
+  if (previous && !sameTargets) {
+    for (const [i, note] of notes.entries()) {
+      if (note.links.length && previous.noteByPath.get(note.path.toLowerCase()) === note) {
+        notes[i] = { ...note, links: note.links.map(clearResolution) };
+      }
+    }
+  }
 
   const noteByPath = new Map(notes.map((note) => [note.path.toLowerCase(), note]));
   const lookup: LinkLookup = { noteByPath, byStem: new Map(), byTitle: new Map() };
@@ -31,19 +59,26 @@ export function buildVaultIndex(files: NoteFile[], options: { includeExcludedPat
   const outlinks = new Map<string, ParsedLinkEdge[]>();
   const unresolvedLinks: ParsedLinkEdge[] = [];
 
-  for (const note of notes) {
-    const edges = note.links.map((link) => linkToEdge(note.path, link, lookup));
+  for (const [i, note] of notes.entries()) {
+    const cached = sameTargets && previous.notes[i] === note ? previous.outlinks.get(note.path) : undefined;
+    const edges = cached ?? note.links.map((link) => linkToEdge(note.path, link, lookup));
     outlinks.set(note.path, edges);
     for (const edge of edges) {
       if (!edge.resolved) {
         unresolvedLinks.push(edge);
         continue;
       }
-      backlinks.set(edge.target, [...(backlinks.get(edge.target) ?? []), edge]);
+      const incoming = backlinks.get(edge.target);
+      if (incoming) incoming.push(edge);
+      else backlinks.set(edge.target, [edge]);
     }
   }
 
   return { notes, noteByPath, backlinks, outlinks, unresolvedLinks };
+}
+
+function clearResolution({ resolvedPath: _, unresolved: __, ...span }: ParsedLink & Pick<NoteLinkSpan, "unresolved">): ParsedLink {
+  return span;
 }
 
 export function getNote(index: VaultIndex, path: string): ParsedNote | undefined {
