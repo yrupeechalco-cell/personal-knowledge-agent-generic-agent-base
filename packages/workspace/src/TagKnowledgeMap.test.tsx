@@ -4,7 +4,7 @@ import { LanguageProvider } from "@knowledge-agent/ui";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { PerspectiveCamera, Scene } from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TagKnowledgeMap } from "./TagKnowledgeMap";
+import { TagKnowledgeMap, type TagMapMemory } from "./TagKnowledgeMap";
 
 const gpu = vi.hoisted(() => ({
   create: vi.fn(),
@@ -347,6 +347,46 @@ describe("TagKnowledgeMap", () => {
     fireEvent.click(screen.getByTitle("适配全部节点"));
     expect(frames.size).toBe(1);
     settleScene();
+  });
+
+  it("restores the last domain, zoom, minimap and root across a trip to a note, never to a new vault", () => {
+    const memory: TagMapMemory = {};
+    const camera = () => (gpu.render.mock.lastCall![1] as PerspectiveCamera).position.clone();
+    const mount = (state: TagMapMemory) => render(
+      <TagKnowledgeMap memory={state} index={index} theme="light" onSelectNote={onSelectNote} />
+    );
+    const first = mount(memory);
+    settleScene();
+    fireEvent.click(screen.getByRole("tab", { name: "脉络域" }));
+    fireEvent.click(screen.getByTitle("显示小地图"));
+    settleScene();
+    const original = camera();
+    fireEvent.wheel(first.container.querySelector(".tag-knowledge-scene canvas")!, { deltaY: -300 });
+    settleScene();
+    const zoomed = camera();
+    expect(zoomed.distanceTo(original)).toBeGreaterThan(0.01);
+    first.unmount();
+    expect(frames.size).toBe(0);
+
+    const second = mount(memory);
+    settleScene();
+    expect(screen.getByRole("tab", { name: "脉络域" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTitle("隐藏小地图")).toBeTruthy();
+    expect(camera().distanceTo(zoomed)).toBeLessThan(0.001);
+    fireEvent.click(screen.getByTitle("关系列表"));
+    fireEvent.change(second.container.querySelector(".tag-list-search input")!, { target: { value: "Optics" } });
+    fireEvent.click(second.container.querySelector(".tag-list-tag")!);
+    expect(second.container.querySelector(".tag-root-view")).toBeTruthy();
+    second.unmount();
+    const third = mount(memory);
+    expect(third.container.querySelector(".tag-root-view")).toBeTruthy();
+    third.unmount();
+
+    const fresh = mount({});
+    expect(fresh.container.querySelector(".tag-knowledge-scene canvas")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "分类域" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTitle("显示小地图")).toBeTruthy();
+    expect(camera().distanceTo(zoomed)).toBeGreaterThan(0.01);
   });
 
   it("keeps off-center application clusters in frame on narrow screens", () => {

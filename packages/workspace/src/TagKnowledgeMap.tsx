@@ -22,7 +22,18 @@ import { DomainRootMap } from "./KnowledgeRoleMap";
 import type { AppTheme } from "./themeModel";
 import "./tagKnowledgeMap.css";
 
+// Session-only state owned by one loaded vault; never retain a scene or renderer.
+export interface TagMapMemory {
+  domain?: KnowledgeViewDomain;
+  view?: "list" | "scene";
+  query?: string;
+  selectedId?: string | null;
+  showMinimap?: boolean;
+  cameras?: Map<KnowledgeViewDomain, CameraPose>;
+}
+
 interface TagKnowledgeMapProps {
+  memory?: TagMapMemory;
   index: VaultIndex;
   onSelectNote(path: string): void;
   theme: AppTheme;
@@ -77,21 +88,30 @@ const TAG_COLORS: Record<KnowledgeTagKind, number> = {
   evidence: 0x777a83
 };
 
-export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapProps) {
+export function TagKnowledgeMap({ index, onSelectNote, theme, memory }: TagKnowledgeMapProps) {
   const { locale, t } = useLocalization();
-  const [view, setView] = useState<MapView>("scene");
-  const [query, setQuery] = useState("");
+  const [view, setView] = useState<MapView>(memory?.view ?? "scene");
+  const [query, setQuery] = useState(memory?.query ?? "");
   const inList = view !== "scene";
   const model = useMemo(() => buildTagKnowledgeModel(index, inList ? "list" : "scene"), [index, inList]);
-  const [domain, setDomain] = useState<KnowledgeViewDomain>("classification");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [domain, setDomain] = useState<KnowledgeViewDomain>(memory?.domain ?? "classification");
+  const [selectedId, setSelectedId] = useState<string | null>(memory?.selectedId ?? null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [showMinimap, setShowMinimap] = useState(false);
+  const [showMinimap, setShowMinimap] = useState(memory?.showMinimap ?? false);
   const sceneHostRef = useRef<HTMLDivElement>(null);
   const labelLayerRef = useRef<HTMLDivElement>(null);
   const minimapRef = useRef<HTMLCanvasElement>(null);
   const sceneStateRef = useRef<SceneState | null>(null);
-  const cameras = useRef(new Map<KnowledgeViewDomain, CameraPose>());
+  const cameras = useRef(memory?.cameras ?? new Map<KnowledgeViewDomain, CameraPose>());
+  useEffect(() => {
+    if (!memory) return;
+    memory.cameras = cameras.current;
+    memory.domain = domain;
+    memory.view = view === "list" ? "list" : "scene";
+    memory.query = query;
+    memory.selectedId = selectedId;
+    memory.showMinimap = showMinimap;
+  }, [memory, domain, view, query, selectedId, showMinimap]);
   const domainRef = useRef(domain);
   const showMinimapRef = useRef(showMinimap);
   domainRef.current = domain;

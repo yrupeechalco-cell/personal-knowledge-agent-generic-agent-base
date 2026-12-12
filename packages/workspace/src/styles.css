@@ -187,6 +187,14 @@ body.resizing-columns {
   min-width: 0;
 }
 
+.chrome-right > span:first-of-type {
+  flex: none;
+}
+
+.chrome-right:has(.changes-pill) > span:first-of-type {
+  display: none;
+}
+
 .chrome-right span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -294,6 +302,8 @@ body.resizing-columns {
 }
 
 .changes-pill {
+  flex: none;
+  max-width: 100%;
   background: #242424;
   border: 1px solid #424242;
   border-radius: 999px;
@@ -307,6 +317,10 @@ body.resizing-columns {
   text-overflow: ellipsis;
   transition: background 160ms ease, border-color 160ms ease, color 160ms ease;
   white-space: nowrap;
+}
+
+.app-chrome-desktop .changes-pill {
+  max-width: calc(100% - 150px);
 }
 
 .changes-pill:hover {
@@ -8211,6 +8225,23 @@ body[data-theme="light"].resizing-columns .column-resizer::after {
   background: #ffffff;
   border-color: #dcdce1;
   color: #303037;
+}
+
+.obsidian-shell.theme-light .draft-warning {
+  background: #fff1df;
+  border-color: #ebceac;
+  color: #834019;
+}
+
+.draft-warning span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.draft-warning button {
+  flex: none;
 }
 
 .obsidian-shell.theme-light .draft-card-heading {

@@ -615,6 +615,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sourceRevision = useRef(0);
   const [loadedSourceId, setLoadedSourceId] = useState(0);
+  const tagMapMemory = useMemo<import("./TagKnowledgeMap").TagMapMemory>(() => ({}), [loadedSourceId]);
   const switchingRef = useRef(false);
   const currentPathRef = useRef(currentPath);
   const activeTabRef = useRef(activeTabId);
@@ -4040,8 +4041,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
               {autoSaving ? `${t("保存中")} · ` : ""}{t("改动")} {draftChanges.length}{trashEntries.length > 0 ? " · " + t("回收站") + " " + trashEntries.length : ""}
             </button>
           ) : null}
-          <span>{t(sourceLabel)}</span>
-          {sourceKind === "empty" ? null : <span>{runtime(sourceName)}</span>}
+          <span title={t(sourceLabel)}>{t(sourceLabel)}</span>
+          {sourceKind === "empty" ? null : <span title={runtime(sourceName)}>{runtime(sourceName)}</span>}
           {adapter.windowControls ? (
             <div className="window-controls" aria-label={t("窗口控制")}>
               <button
@@ -4534,7 +4535,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             </div>
             {graphPerspective === "knowledge" ? (
               <Suspense fallback={<div className="knowledge-empty"><strong>{t("正在构建标签知识图谱")}</strong></div>}>
-                <TagKnowledgeMap index={index} onSelectNote={selectNote} theme={appTheme} />
+                <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} theme={appTheme} />
               </Suspense>
             ) : (
               <StarGraph
