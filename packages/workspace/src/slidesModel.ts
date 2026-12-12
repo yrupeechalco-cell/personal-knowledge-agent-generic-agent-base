@@ -1,3 +1,5 @@
+import { markdownBody } from "./markdownBody";
+
 export interface MarkdownSlide {
   id: string;
   title: string;
@@ -5,39 +7,34 @@ export interface MarkdownSlide {
 }
 
 export function splitMarkdownSlides(content: string): MarkdownSlide[] {
-  const body = stripFrontmatter(content);
-  const sections: string[][] = [[]];
-  let inFence = false;
-  for (const line of body.split(/\r?\n/)) {
-    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
-    if (!inFence && /^\s*---\s*$/.test(line)) {
-      sections.push([]);
-      continue;
-    }
-    sections[sections.length - 1].push(line);
+  const slides: MarkdownSlide[] = [];
+  let lines: string[] = [];
+  let title: string | undefined;
+  let fence = "";
+
+  function finishSlide() {
+    while (lines.at(-1)?.trim() === "") lines.pop();
+    if (!lines.length) return;
+    const number = slides.length + 1;
+    slides.push({ id: `slide-${number}`, title: title || `Slide ${number}`, lines });
+    lines = [];
+    title = undefined;
   }
-  return sections
-    .map((lines) => trimBlankLines(lines))
-    .filter((lines) => lines.some((line) => line.trim()))
-    .map((lines, index) => ({
-      id: `slide-${index + 1}`,
-      title: slideTitle(lines, index),
-      lines
-    }));
-}
 
-function stripFrontmatter(content: string): string {
-  return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u, "");
-}
-
-function trimBlankLines(lines: string[]): string[] {
-  const next = [...lines];
-  while (next[0]?.trim() === "") next.shift();
-  while (next[next.length - 1]?.trim() === "") next.pop();
-  return next;
-}
-
-function slideTitle(lines: string[], index: number): string {
-  const heading = lines.find((line) => /^ {0,3}#{1,6}\s+/.test(line));
-  return heading?.replace(/^ {0,3}#{1,6}\s+/, "").replace(/\s+#+\s*$/, "").trim() || `Slide ${index + 1}`;
+  for (const line of markdownBody(content).split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = "";
+    } else if (marker && (marker[1].startsWith("~") || !marker[2].includes("`"))) {
+      fence = marker[1];
+    } else if (/^ {0,3}---[ \t]*$/.test(line)) {
+      finishSlide();
+      continue;
+    } else {
+      title ??= /^ {0,3}#{1,6}\s+(.*)$/.exec(line)?.[1].replace(/\s+#+\s*$/, "").trim();
+    }
+    if (lines.length || line.trim()) lines.push(line);
+  }
+  finishSlide();
+  return slides;
 }

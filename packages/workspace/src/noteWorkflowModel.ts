@@ -1,4 +1,5 @@
-import type { ParsedNote } from "@knowledge-agent/core";
+import { noteTitleFromPath, type ParsedNote } from "@knowledge-agent/core";
+import { markdownBody } from "./markdownBody";
 
 export interface NoteWorkflowSettings {
   templatesFolder: string;
@@ -51,17 +52,22 @@ export function formatDailyPath(settings: NoteWorkflowSettings, date: Date): str
 }
 
 export function expandTemplate(content: string, notePath: string, date = new Date()): string {
-  const title = (notePath.split("/").pop() ?? notePath).replace(/\.md$/i, "");
-  const dateText = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  const timeText = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  return content
-    .replace(/\{\{title\}\}/gi, title)
-    .replace(/\{\{date\}\}/gi, dateText)
-    .replace(/\{\{time\}\}/gi, timeText);
+  const values: Record<string, string> = {
+    title: noteTitleFromPath(notePath),
+    date: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`,
+    time: `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
+  };
+  return content.replace(/\{\{(title|date|time)\}\}/gi, (_, name: string) => values[name.toLowerCase()]);
 }
 
 export function stripTemplateFrontmatter(content: string): string {
-  return content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
+  const body = markdownBody(content);
+  const firstText = body.search(/\S/);
+  if (firstText === -1) return "";
+  // Keep the full first and last nonblank lines, including Markdown indentation and hard breaks.
+  const start = body.lastIndexOf("\n", firstText) + 1;
+  const end = body.indexOf("\n", body.trimEnd().length);
+  return body.slice(start, end === -1 ? undefined : end).replace(/\r$/, "");
 }
 
 function normalizeFolder(value: unknown, fallback: string): string {
