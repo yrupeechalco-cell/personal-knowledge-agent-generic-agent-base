@@ -63,6 +63,16 @@ describe("slash commands", () => {
     });
   });
 
+  it("retains source offsets and local line endings for callers using raw text", () => {
+    const source = "\uFEFF/code\r\n尾\n";
+    const match = findSlashCommand(source, 6)!;
+    expect(applySlashCommand(source, match, "code-block")).toEqual({
+      content: "\uFEFF```\r\n\r\n```\r\n尾\n",
+      selectionStart: 6,
+      selectionEnd: 6
+    });
+  });
+
   it("uses the supplied clock for date insertion", () => {
     const match = findSlashCommand("/", 1);
     const applied = applySlashCommand("/", match!, "date", new Date(2026, 6, 24, 8, 5));

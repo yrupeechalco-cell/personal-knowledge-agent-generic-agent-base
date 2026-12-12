@@ -10,15 +10,17 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent
+  type KeyboardEvent,
+  type SyntheticEvent
 } from "react";
 import { Network, PanelTopClose, PanelTopOpen } from "lucide-react";
 import { MiniStarGraph } from "./MiniStarGraph";
 import { NoteTagCloud, type NoteTagCloudProps } from "./NoteTagCloud";
 import { ArticleProfileCard } from "./ArticleProfileCard";
 import { useLocalization } from "./localization";
+import { editorLineContext, markdownEnter } from "./noteEditorEnter";
+import { editorText, lineEndingAt, restoreEditorText, type LineEndingHistory } from "./noteEditorText";
 import {
-  insideCodeFence,
   markdownBodyStart,
   parseMarkdownPreview
 } from "./markdownPreview";
@@ -110,15 +112,21 @@ export function NoteEditor({
 }: NoteEditorProps) {
   const { t } = useLocalization();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lineEndings = useRef(new WeakMap<HTMLTextAreaElement, LineEndingHistory>());
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [graphOpen, setGraphOpen] = useState(true);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaret] = useState(-1);
+  const [composing, setComposing] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [dismissedSlash, setDismissedSlash] = useState("");
   const metrics = useMemo(() => measureNoteContent(note?.content ?? ""), [note?.content]);
+  const value = useMemo(
+    () => mode === "edit" && !readOnly && note ? editorText(note.content) : "",
+    [mode, note?.content, readOnly]
+  );
   const slashMatch = useMemo(
-    () => mode === "edit" && !readOnly && note ? findSlashCommand(note.content, caret) : undefined,
-    [caret, mode, note, readOnly]
+    () => !composing && caret >= 0 ? findSlashCommand(value, caret) : undefined,
+    [caret, composing, value]
   );
   const slashKey = slashMatch ? `${slashMatch.start}:${slashMatch.query}` : "";
   const matchingSlashCommands = useMemo(
@@ -133,30 +141,70 @@ export function NoteEditor({
   const activeNote = note;
 
   function updateCaret(element: HTMLTextAreaElement) {
-    setCaret(element.selectionStart);
+    const position = element.selectionStart === element.selectionEnd ? element.selectionStart : -1;
+    if (position !== caret) setDismissedSlash("");
+    setCaret(position);
+  }
+
+  function handleEditorChange(element: HTMLTextAreaElement, inputType = "") {
+    const { content, history } = restoreEditorText(
+      activeNote.content, value, element.value, element.selectionStart, inputType, lineEndings.current.get(element)
+    );
+    if (history) lineEndings.current.set(element, history);
+    onChange(content);
+    updateCaret(element);
     setDismissedSlash("");
+    setSlashIndex(0);
+  }
+
+  function replaceText(element: HTMLTextAreaElement, start: number, end: number, text: string, offset = text.length) {
+    element.focus();
+    element.setSelectionRange(start, end);
+    // Native insertion emits input and participates in the textarea's undo stack.
+    const inserted = element.ownerDocument.execCommand?.(text ? "insertText" : "delete", false, text);
+    if (!inserted) {
+      element.setRangeText(text, start, end, "end");
+      handleEditorChange(element);
+    }
+    element.setSelectionRange(start + offset, start + offset);
+    updateCaret(element);
+  }
+
+  function handleLeadingBom(event: SyntheticEvent<HTMLTextAreaElement>, data: string) {
+    const element = event.currentTarget;
+    if (!data?.startsWith("\uFEFF") || element.selectionStart !== 0 || composing) return;
+    // Removing a pasted BOM after input would rewrite the DOM value and break undo.
+    event.preventDefault();
+    const text = editorText(data);
+    const end = element.selectionEnd;
+    if (!text && !end) return;
+    const insert = () => {
+      if (textareaRef.current === element && element.value === value) replaceText(element, 0, end, text);
+    };
+    if (event.type === "beforeinput") setTimeout(insert, 0);
+    else insert();
   }
 
   function runSlashCommand(commandId: SlashCommandId) {
-    if (!slashMatch) return;
-    const applied = applySlashCommand(activeNote.content, slashMatch, commandId);
-    onChange(applied.content);
-    setCaret(applied.selectionStart);
-    setDismissedSlash("");
-    setSlashIndex(0);
-    const restoreSelection = () => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(applied.selectionStart, applied.selectionEnd);
-    };
-    if (typeof window !== "undefined" && "requestAnimationFrame" in window) {
-      window.requestAnimationFrame(restoreSelection);
-    } else {
-      setTimeout(restoreSelection, 0);
-    }
+    const element = textareaRef.current;
+    if (!element || !slashMatch || element.selectionStart !== slashMatch.end || element.selectionEnd !== slashMatch.end) return;
+    const insertion = slashInsertion(commandId, new Date());
+    replaceText(element, slashMatch.start + slashMatch.indent.length, slashMatch.end, insertion.text, insertion.selectionStart);
   }
 
   function handleEditorKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (!showSlashMenu) return;
+    const element = event.currentTarget;
+    if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.keyCode === 229 ||
+      event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || element.selectionStart !== element.selectionEnd) return;
+    if (!showSlashMenu || slashMatch?.end !== element.selectionStart) {
+      if (event.key !== "Enter") return;
+      const edit = markdownEnter(value, element.selectionStart);
+      if (edit) {
+        event.preventDefault();
+        replaceText(element, edit.start, element.selectionStart, edit.text);
+      }
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setSlashIndex((current) => (current + 1) % matchingSlashCommands.length);
@@ -245,17 +293,17 @@ export function NoteEditor({
           <textarea
             aria-label={t("Markdown 编辑器")}
             className="markdown-input"
-            onChange={(event) => {
-              onChange(event.target.value);
-              updateCaret(event.target);
-              setSlashIndex(0);
-            }}
+            onBeforeInput={(event) => handleLeadingBom(event, event.data)}
+            onChange={(event) => handleEditorChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
             onClick={(event) => updateCaret(event.currentTarget)}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
             onKeyDown={handleEditorKeyDown}
             onKeyUp={(event) => updateCaret(event.currentTarget)}
+            onPaste={(event) => handleLeadingBom(event, event.clipboardData.getData("text/plain"))}
             onSelect={(event) => updateCaret(event.currentTarget)}
             ref={textareaRef}
-            value={note.content}
+            value={value}
           />
           {showSlashMenu ? (
             <div className="slash-command-menu" aria-label={t("斜杠命令")} role="listbox">
@@ -320,10 +368,10 @@ export function measureNoteContent(content: string): NoteReadingMetrics {
 
 export function findSlashCommand(content: string, caret: number): SlashCommandMatch | undefined {
   const safeCaret = Math.max(0, Math.min(caret, content.length));
-  const start = content.lastIndexOf("\n", safeCaret - 1) + 1;
+  const start = Math.max(content.startsWith("\uFEFF") ? 1 : 0, content.lastIndexOf("\n", safeCaret - 1) + 1);
   const beforeCaret = content.slice(start, safeCaret);
-  const match = /^(\s*)\/([^\s/]*)$/u.exec(beforeCaret);
-  if (!match || insideCodeFence(content, start)) return undefined;
+  const match = /^( {0,3})\/([^\s/]*)$/u.exec(beforeCaret);
+  if (!match || !editorLineContext(content, start, match[1])) return undefined;
   return {
     start,
     end: safeCaret,
@@ -338,7 +386,7 @@ export function applySlashCommand(
   commandId: SlashCommandId,
   now = new Date()
 ): AppliedSlashCommand {
-  const definition = slashInsertion(commandId, now);
+  const definition = slashInsertion(commandId, now, lineEndingAt(content, match.start));
   const replacement = `${match.indent}${definition.text}`;
   const nextContent = `${content.slice(0, match.start)}${replacement}${content.slice(match.end)}`;
   const selectionStart = match.start + match.indent.length + definition.selectionStart;
@@ -354,7 +402,7 @@ function filterSlashCommands(query: string): SlashCommandDefinition[] {
   ));
 }
 
-function slashInsertion(commandId: SlashCommandId, now: Date): {
+function slashInsertion(commandId: SlashCommandId, now: Date, newline = "\n"): {
   text: string;
   selectionStart: number;
   selectionEnd: number;
@@ -372,7 +420,11 @@ function slashInsertion(commandId: SlashCommandId, now: Date): {
     "bullet-list": { text: "- ", selectionStart: 2, selectionEnd: 2 },
     task: { text: "- [ ] ", selectionStart: 6, selectionEnd: 6 },
     quote: { text: "> ", selectionStart: 2, selectionEnd: 2 },
-    "code-block": { text: "```\n\n```", selectionStart: 4, selectionEnd: 4 },
+    "code-block": {
+      text: "```" + newline + newline + "```",
+      selectionStart: 3 + newline.length,
+      selectionEnd: 3 + newline.length
+    },
     wikilink: { text: "[[]]", selectionStart: 2, selectionEnd: 2 },
     "horizontal-rule": { text: "---", selectionStart: 3, selectionEnd: 3 },
     date: { text: date, selectionStart: date.length, selectionEnd: date.length },
