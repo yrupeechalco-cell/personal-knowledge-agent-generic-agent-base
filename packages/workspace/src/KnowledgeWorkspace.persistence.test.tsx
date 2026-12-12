@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildSafetyManifest } from "@knowledge-agent/core";
-import { KnowledgeWorkspace, type KnowledgeWorkspaceAdapter, type LoadedVault, type WriteChangesResult } from "./KnowledgeWorkspace";
+import { DraftChangesPanel, KnowledgeWorkspace, type KnowledgeWorkspaceAdapter, type LoadedVault, type WriteChangesResult } from "./KnowledgeWorkspace";
 
 vi.mock("./TagKnowledgeMap", () => ({ TagKnowledgeMap: () => null }));
 
@@ -59,6 +59,13 @@ async function openEditor(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
 }
 
 describe("desktop persistence boundaries", () => {
+  it("can preview a standalone draft without the desktop watcher", () => {
+    render(<DraftChangesPanel canWrite={false} changes={[{ kind: "created", path: "A.md", after: "draft" }]}
+      onClose={vi.fn()} onWrite={vi.fn()} safety={buildSafetyManifest(["A.md"])} writing={false} />);
+    expect(screen.getByRole("button", { name: "下载 Markdown" })).toBeTruthy();
+    expect(document.querySelector(".draft-warning")).toBeNull();
+  });
+
   it("saves the last keystroke on close without waiting for debounce", async () => {
     const { edit, close, write } = await openEditor();
     edit("last line");

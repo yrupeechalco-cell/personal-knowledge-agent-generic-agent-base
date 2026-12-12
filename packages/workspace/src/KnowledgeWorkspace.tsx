@@ -5260,6 +5260,7 @@ export function DraftChangesPanel({
   return (
     <DraftChangesPanelWithTrash
       {...{ canWrite, changes, onClose, onWrite, safety, writing }}
+      conflicts={new Map()}
       hasDraftChanges={changes.length > 0}
       trashEntries={[]}
       trashAuthorizations={{}}
