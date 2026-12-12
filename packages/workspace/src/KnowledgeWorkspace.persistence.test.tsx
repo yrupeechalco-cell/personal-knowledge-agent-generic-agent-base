@@ -98,6 +98,64 @@ describe("desktop persistence boundaries", () => {
     expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("different");
   });
 
+  it("pauses a conflicting draft without blocking its recovery or overwriting the original", async () => {
+    const disk = vault("first vault", "externally changed");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, close, editor, write } = await openEditor({
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("draft to save");
+    act(() => notify(disk, ["A.md"]));
+    expect(editor.value).toBe("draft to save");
+    expect(await close()).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "使用磁盘版本" }));
+    expect(editor.value).toBe("draft to save");
+    fireEvent.click(screen.getByRole("button", { name: "使用磁盘版本" }));
+    await waitFor(() => expect(editor.value).toBe("externally changed"));
+    expect(await close()).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it("recovers from invalid rules without saving while the watcher is paused", async () => {
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    let fail!: (error: unknown) => void;
+    const { edit, close, write } = await openEditor({
+      watchVault: (changed, error) => { notify = changed; fail = error!; return () => undefined; }
+    });
+    edit("edited");
+    act(() => fail("invalid .kbignore"));
+    expect(await close()).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(screen.getByText(/invalid .kbignore/)).toBeTruthy();
+    act(() => notify(vault("first vault"), [".kbignore"]));
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("retains an excluded edited document for download only, outside the normal index", async () => {
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const disk = { ...vault("first vault"), files: [], safetyManifest: {
+      allowed: [], excluded: [{ path: "A.md", allowed: false, reason: ".kbignore" }]
+    } };
+    const { edit, close, write } = await openEditor({
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("edited");
+    act(() => notify(disk, [".kbignore"]));
+    expect(screen.queryByLabelText("Markdown 编辑器")).toBeNull();
+    expect(await close()).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    expect(screen.getByRole("button", { name: "下载 Markdown" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "保留两份" })).toBeNull();
+  });
+
   it("keeps edits and the window open on a native save error, then allows a retry", async () => {
     const { edit, close, write, editor, switchVault, open } = await openEditor();
     write.mockRejectedValue("外部冲突 A.md");

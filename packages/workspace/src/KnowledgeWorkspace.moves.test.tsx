@@ -61,6 +61,31 @@ describe("moves and linked notes", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it("protects a concurrent edit from a changed disk snapshot returned by a move", async () => {
+    const { move, write } = start();
+    let finish!: (result: { message: string; files: NoteFile[] }) => void;
+    move.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    fireEvent.click(await screen.findByTitle("Home.md"));
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    vi.spyOn(window, "prompt").mockReturnValue("Archive/Renamed.md");
+    await action("Archive/Index.md", "重命名");
+    await waitFor(() => expect(move).toHaveBeenCalledOnce());
+    const edit = (value: string) => fireEvent.change(screen.getByLabelText("Markdown 编辑器"), { target: { value } });
+    edit("unsaved local version");
+    await act(async () => finish({ message: "moved", files: [
+      { path: "Home.md", content: "external version" }, samples[1], samples[2], { ...samples[3], path: "Archive/Renamed.md" }
+    ] }));
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("unsaved local version");
+    expect(screen.getByText(/保存冲突/)).toBeTruthy();
+    fireEvent.click(screen.getAllByTitle("Course/Topic.md")[0]);
+    edit("no conflict");
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(write).toHaveBeenCalledWith([{ kind: "modified", path: samples[1].path, before: samples[1].content, after: "no conflict" }]);
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    expect(screen.getByText(/磁盘版本已变化/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "写回本地" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("keeps folder hierarchy and commits changed references together with the paths", async () => {
     const { move, write } = start();
     await action("Course", "剪切");

@@ -4,6 +4,7 @@ import type { SessionUsage } from "./agentRequestModel";
 
 export interface AgentSessionSnapshot {
   usage?: SessionUsage;
+  memoryStart?: number;
   id: string;
   title: string;
   messages: AgentMessage[];
@@ -16,6 +17,7 @@ export interface AgentSessionSnapshot {
 
 export interface AgentConversationSession {
   usage?: SessionUsage;
+  memoryStart?: number;
   id: string;
   label: string;
   messages: AgentMessage[];
@@ -82,6 +84,23 @@ export function useAgentConversations(provider: Provider) {
   function update(change: (state: Conversations) => Conversations) {
     setAll((prev) => ({ ...prev, [provider]: change(prev[provider]) }));
   }
+  // Preserve the visible transcript but keep older replies and tool output out
+  // of future model prompts when a vault restricts what can be shared.
+  function restrictContext(notice: string) {
+    function restrict<T extends AgentSessionSnapshot | AgentConversationSession>(item: T): T {
+      return {
+        ...item,
+        messages: item.messages.map((message) => message.status === "thinking"
+          ? { ...message, content: notice, status: undefined } : message),
+        memoryStart: item.messages.length,
+        diffs: [], pinnedPaths: [], usage: undefined
+      };
+    }
+    function sanitize(group: Conversations): Conversations {
+      return { ...group, sessions: group.sessions.map(restrict), history: group.history.map(restrict) };
+    }
+    setAll((prev) => ({ offline: sanitize(prev.offline), deepseek: sanitize(prev.deepseek), codex: sanitize(prev.codex) }));
+  }
   function relocatePinned(relocate: (path: string) => string) {
     function remap<T extends { pinnedPaths: string[] }>(item: T): T {
       return { ...item, pinnedPaths: item.pinnedPaths.map(relocate) };
@@ -105,6 +124,7 @@ export function useAgentConversations(provider: Provider) {
       update((group) => ({ ...group, history: typeof history === "function" ? history(group.history) : history }));
     },
     relocatePinned,
+    restrictContext,
     resetConversations() { setAll(initial()); }
   };
 }

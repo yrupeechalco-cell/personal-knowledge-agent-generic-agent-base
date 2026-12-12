@@ -62,6 +62,28 @@ async function openAgent(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
 }
 
 describe("independent agent conversations", () => {
+  it("stops a pending model tool call and stops sending older chat context after an exclusion", async () => {
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { turn, write } = await openAgent({
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    const first = pending();
+    turn.mockImplementationOnce(() => first.promise);
+    send("删除笔记 Topic.md");
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    const disk = vault("one");
+    disk.files.shift();
+    disk.safetyManifest = buildSafetyManifest(["Second.md"]);
+    disk.safetyManifest.excluded.push({ path: "Topic.md", allowed: false, reason: ".kbignore" });
+    act(() => notify(disk, [".kbignore"]));
+    await act(async () => first.finish(tool("app_delete_note", { path: "Topic.md" })));
+    expect(write).not.toHaveBeenCalled();
+    expect(turn).toHaveBeenCalledOnce();
+    send("重新开始");
+    await waitFor(() => expect(turn).toHaveBeenCalledTimes(2));
+    expect(JSON.stringify(turn.mock.calls[1][0])).not.toContain("Topic.md");
+  });
+
   it("uses the connected Codex provider for a tag request and discards stale results on switch", async () => {
     let finish!: (text: string) => void;
     const runModel = vi.fn((_request: ModelRequest) => new Promise<string>((resolve) => { finish = resolve; }));

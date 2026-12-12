@@ -28,6 +28,8 @@ vi.mock("@tauri-apps/api/window", () => ({
 const invokeMock = vi.mocked(invoke);
 const getCurrentWindowMock = vi.mocked(getCurrentWindow);
 
+const snapshot = (files: { path: string; content: string }[] = []) => ({ files, excluded: [] });
+
 afterEach(() => {
   vi.useRealTimers();
   vi.mocked(listen).mockReset();
@@ -51,7 +53,7 @@ describe("desktop workspace startup", () => {
   it("pins the disk revision through successive canvas saves and clears it on vault switch", async () => {
     const adapter = createDesktopWorkspaceAdapter();
     const document = createEmptyCanvasDocument("A");
-    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce([])
+    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce(snapshot())
       .mockResolvedValueOnce({ document, revision: "r1" })
       .mockResolvedValueOnce("r2").mockRejectedValueOnce("conflict").mockResolvedValueOnce("r3");
     await adapter.loadInitialVault();
@@ -61,7 +63,7 @@ describe("desktop workspace startup", () => {
     await expect(adapter.saveCanvasDocument!(document)).rejects.toBe("conflict");
     await adapter.saveCanvasDocument!(document);
     expect(invokeMock).toHaveBeenLastCalledWith("save_canvas_document", { root: "A", document, expectedRevision: "r2" });
-    invokeMock.mockResolvedValueOnce("B").mockResolvedValueOnce([]).mockResolvedValueOnce(undefined);
+    invokeMock.mockResolvedValueOnce("B").mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(undefined);
     await adapter.openVault();
     await adapter.saveCanvasDocument!(document);
     expect(invokeMock).toHaveBeenLastCalledWith("save_canvas_document", { root: "B", document, expectedRevision: null });
@@ -125,11 +127,51 @@ describe("desktop workspace startup", () => {
     expect(vault.unsupportedReason).toContain("settings unavailable");
   });
 
+  it("reports excluded entries without indexing them or replacing the whole library", async () => {
+    const excluded = [{ path: "Archive", allowed: false, reason: ".kbignore" }, { path: "broken.md", allowed: false, reason: "unreadable" }];
+    invokeMock.mockResolvedValueOnce({ vaultPath: "Library" }).mockResolvedValueOnce({
+      files: [{ path: "ok.md", content: "readable" }], excluded
+    });
+    const vault = await createDesktopWorkspaceAdapter().loadInitialVault();
+    expect(vault.safetyManifest.excluded).toEqual(excluded);
+    expect(vault.safetyManifest.allowed.map((item) => item.path)).toEqual(["ok.md"]);
+    expect(vault.files).toHaveLength(1);
+  });
+
+  it("keeps a failed scan distinct from reading the settings file", async () => {
+    invokeMock.mockResolvedValueOnce({ vaultPath: "Library" }).mockRejectedValueOnce("invalid .kbignore");
+    const vault = await createDesktopWorkspaceAdapter().loadInitialVault();
+    expect(vault.sourceKind).toBe("empty");
+    expect(vault.unsupportedReason).toContain("invalid .kbignore");
+    expect(vault.unsupportedReason).not.toContain("桌面设置");
+  });
+
+  it("reports watcher failures and resumes after fixing the ignore file", async () => {
+    vi.useFakeTimers();
+    const adapter = createDesktopWorkspaceAdapter();
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    invokeMock.mockResolvedValueOnce({ vaultPath: "Library" }).mockResolvedValueOnce(snapshot())
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce("invalid .kbignore").mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(undefined);
+    await adapter.loadInitialVault();
+    const refresh = vi.fn();
+    const failed = vi.fn();
+    const stop = await adapter.watchVault!(refresh, failed);
+    const notify = () => vi.mocked(listen).mock.calls[0][1]({ event: "vault-changed", id: 1, payload: { root: "Library", paths: [".kbignore"] } });
+    notify();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(failed).toHaveBeenCalledWith("invalid .kbignore");
+    expect(refresh).not.toHaveBeenCalled();
+    notify();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(refresh).toHaveBeenCalledOnce();
+    stop();
+  });
+
   it("routes note moves through the atomic desktop command before reloading", async () => {
     invokeMock.mockImplementation(async (command) => {
       if (command === "load_app_settings") return { vaultPath: "F:\\Knowledge" };
-      if (command === "load_vault_notes") {
-        return [{ path: "new/topic.md", content: "# Topic" }];
+      if (command === "load_vault_snapshot") {
+        return snapshot([{ path: "new/topic.md", content: "# Topic" }]);
       }
       if (command === "list_trash_entries") return [];
       if (command === "move_notes_atomic") return undefined;
@@ -164,8 +206,8 @@ describe("desktop workspace startup", () => {
       { path: "folder/A restored 1.MD", content: "other" },
       { path: restoredPath, content: "old" }
     ];
-    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce(files.slice(0, 2))
-      .mockResolvedValueOnce(restoredPath).mockResolvedValueOnce(files).mockResolvedValueOnce([]);
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce(snapshot(files.slice(0, 2)))
+      .mockResolvedValueOnce(restoredPath).mockResolvedValueOnce(snapshot(files)).mockResolvedValueOnce([]);
     await adapter.loadInitialVault();
 
     await expect(adapter.restoreTrashEntry!("entry")).resolves.toMatchObject({
@@ -174,12 +216,12 @@ describe("desktop workspace startup", () => {
     expect(invokeMock).toHaveBeenCalledWith("restore_trash_entry", { root: "test", id: "entry" });
   });
 
-  it.each(["load_vault_notes", "list_trash_entries"])("identifies an already restored note when %s fails", async (command) => {
+  it.each(["load_vault_snapshot", "list_trash_entries"])("identifies an already restored note when %s fails", async (command) => {
     const adapter = createDesktopWorkspaceAdapter();
     const restoredPath = "folder/A restored 1.md";
-    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce([])
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce(snapshot())
       .mockResolvedValueOnce(restoredPath);
-    if (command === "list_trash_entries") invokeMock.mockResolvedValueOnce([]);
+    if (command === "list_trash_entries") invokeMock.mockResolvedValueOnce(snapshot());
     invokeMock.mockRejectedValueOnce("reload failed");
     await adapter.loadInitialVault();
 
@@ -192,7 +234,7 @@ describe("desktop workspace startup", () => {
 
   it("passes through a failed restore command without reloading", async () => {
     const adapter = createDesktopWorkspaceAdapter();
-    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce([])
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce(snapshot())
       .mockRejectedValueOnce("restore failed");
     await adapter.loadInitialVault();
 
@@ -219,8 +261,8 @@ describe("desktop workspace startup", () => {
     invokeMock.mockImplementation(async (command, args) => {
       if (command === "load_app_settings") return { vaultPath: "old" };
       if (command === "select_vault_dir") return "unreadable";
-      if (command === "load_vault_notes" && (args as {root: string}).root === "unreadable") throw new Error("unavailable");
-      return [];
+      if (command === "load_vault_snapshot" && (args as {root: string}).root === "unreadable") throw new Error("unavailable");
+      return command === "load_vault_snapshot" ? snapshot() : [];
     });
     await adapter.loadInitialVault();
     await expect(adapter.openVault()).rejects.toThrow("unavailable");
@@ -233,15 +275,15 @@ describe("desktop workspace startup", () => {
     vi.useFakeTimers();
     const adapter = createDesktopWorkspaceAdapter();
     const refresh = vi.fn();
-    let complete: (files: never[]) => void = () => undefined;
-    const oldRead = new Promise<never[]>((resolve) => { complete = resolve; });
+    let complete: (files: ReturnType<typeof snapshot>) => void = () => undefined;
+    const oldRead = new Promise<ReturnType<typeof snapshot>>((resolve) => { complete = resolve; });
     let delay = false;
     vi.mocked(listen).mockResolvedValue(() => undefined);
     invokeMock.mockImplementation(async (command, args) => {
       if (command === "load_app_settings") return { vaultPath: "old" };
       if (command === "select_vault_dir") return "new";
-      if (command === "load_vault_notes" && delay && (args as {root: string}).root === "old") return oldRead;
-      return [];
+      if (command === "load_vault_snapshot" && delay && (args as {root: string}).root === "old") return oldRead;
+      return command === "load_vault_snapshot" ? snapshot() : [];
     });
     await adapter.loadInitialVault();
     const stop = await adapter.watchVault!(refresh);
@@ -249,7 +291,7 @@ describe("desktop workspace startup", () => {
     vi.mocked(listen).mock.calls[0][1]({ event: "vault-changed", id: 1, payload: { root: "old", paths: ["a.md"] } });
     await vi.advanceTimersByTimeAsync(250);
     await adapter.openVault();
-    complete([]);
+    complete(snapshot());
     await vi.advanceTimersByTimeAsync(1);
     await adapter.writeChanges?.([
       { path: "a.md", kind: "modified", before: "", after: "revision" },
@@ -262,7 +304,7 @@ describe("desktop workspace startup", () => {
   });
 
   it("keeps separate window adapters isolated, including read-only or disconnected windows", async () => {
-    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce([]);
+    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce(snapshot());
     await createDesktopWorkspaceAdapter().loadInitialVault();
     const other = createDesktopWorkspaceAdapter();
     await expect(other.writeChanges!([{ path: "test.md", kind: "created", after: "" }])).rejects.toThrow();

@@ -6,6 +6,19 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "保存冲突 · {count} 篇草稿已暂停写回，请查看改动。": "Save conflict: {count} drafts paused. Review Changes.",
+  "请先在改动面板处理保存冲突。": "Resolve the save conflict in Changes first.",
+  "确定放弃 {path} 的本地草稿？将重新读取磁盘，磁盘上没有原文时将关闭这篇笔记。": "Discard your local draft for {path}? This will reload the file from disk or close the note if it is no longer available.",
+  "已放弃这份草稿，未写入磁盘。": "Draft discarded. No files were written.",
+  "磁盘版本已变化，已暂停写回。下方对比的是编辑前的版本与本地草稿。": "The disk version changed. Saving is paused. The comparison below shows your draft against the version you started editing.",
+  "使用磁盘版本": "Use disk version",
+  "知识库刷新失败，智能体和写回已暂停：{reason}": "Refresh failed. Agent and saving paused: {reason}",
+  "已重新读取知识库。": "Vault reloaded.",
+  "该路径已排除，草稿仅可下载。": "Path excluded. Download the draft to keep it.",
+  "排除规则已更改，请重新提问。": "Exclusion rules changed. Please ask again.",
+  "知识库扫描结果无效。": "Invalid vault scan result.",
+  "文件无法读取或不是有效的 UTF-8 文本": "Unreadable file or invalid UTF-8 text",
+  "丢弃草稿": "Discard draft",
   "读取笔记": "Read note",
   "查看反链": "Backlinks",
   "查看出链": "Outgoing links",

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ModelRequest, ModelTurnResponse } from "@knowledge-agent/agent";
-import { buildSafetyManifest, type NoteFile } from "@knowledge-agent/core";
+import { buildSafetyManifest, type NoteFile, type SafetyDecision } from "@knowledge-agent/core";
 import { readStoredCanvas, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
 import {
   createEmptyVault,
@@ -88,14 +88,17 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     },
     async loadInitialVault() {
       const request = ++selection;
+      let settings: AppSettings;
       try {
-        const settings = await invoke<AppSettings>("load_app_settings");
-        if (settings.vaultPath) {
-          return await connect(settings.vaultPath, request, false);
-        }
-        return createEmptyVault("请选择一个本地知识库文件夹；桌面端会记住上次路径。");
+        settings = await invoke<AppSettings>("load_app_settings");
       } catch (error) {
         return createEmptyVault(`桌面设置暂不可用：${String(error)}`);
+      }
+      if (!settings.vaultPath) return createEmptyVault("请选择一个本地知识库文件夹；桌面端会记住上次路径。");
+      try {
+        return await connect(settings.vaultPath, request, false);
+      } catch (error) {
+        return createEmptyVault(`无法打开上次的知识库：${String(error)}`);
       }
     },
     async openVault() {
@@ -147,7 +150,7 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
       const path = await invoke<string>("create_word_document_on_desktop", { name: request.name });
       return { path };
     },
-    async watchVault(onChange) {
+    async watchVault(onChange, onError) {
       if (!activeVaultPath) return () => undefined;
       const watchedRoot = activeVaultPath;
       const id = ++watcher;
@@ -164,7 +167,9 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
             .then((vault) => {
               if (current() && revision === read) onChange(vault, event.payload.paths);
             })
-            .catch(() => undefined);
+            .catch((error: unknown) => {
+              if (current() && revision === read) onError?.(error);
+            });
         }, 220);
       });
       if (!current()) {
@@ -322,12 +327,15 @@ async function loadReadOnlyRoot(root: string): Promise<LoadedVault> {
 }
 
 async function loadVault(root: string): Promise<LoadedVault> {
-  const files = await invoke<NoteFile[]>("load_vault_notes", { root });
+  const { files, excluded } = await invoke<{ files: NoteFile[]; excluded: SafetyDecision[] }>("load_vault_snapshot", { root });
+  const safetyManifest = buildSafetyManifest(files.map((file) => file.path));
+  if (!Array.isArray(excluded) || safetyManifest.excluded.length) throw new Error("知识库扫描结果无效。");
+  safetyManifest.excluded = excluded;
   return {
     files,
     sourceName: root,
     sourceKind: "desktop",
-    safetyManifest: buildSafetyManifest(files.map((file) => file.path))
+    safetyManifest
   };
 }
 

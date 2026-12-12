@@ -112,7 +112,7 @@ import {
 } from "./agentConversations";
 export { removeAgentConversationSession, updateConversationById } from "./agentConversations";
 export { agentMutationApprovalFor } from "./agentRequestModel";
-import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, retainPendingEdits, useLiveValue } from "./workspacePersistence";
+import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, reconcileDiskSnapshot, useLiveValue } from "./workspacePersistence";
 import { SlidesView } from "./SlidesView";
 import { FormatConverterDialog } from "./FormatConverterDialog";
 import { NoteInspector, type NoteInspectorTab } from "./NoteInspector";
@@ -372,7 +372,7 @@ export interface KnowledgeWorkspaceAdapter {
   createVaultFolder?(folderName: string): Promise<LoadedVault>;
   createInterlinkedVault?(options: InterlinkedVaultRequest): Promise<LoadedVault>;
   createWordDocumentOnDesktop?(request: WordDocumentRequest): Promise<WordDocumentResult>;
-  watchVault?(onChange: (vault: LoadedVault, changedPaths: string[]) => void): Promise<() => void> | (() => void);
+  watchVault?(onChange: (vault: LoadedVault, changedPaths: string[]) => void, onError?: (error: unknown) => void): Promise<() => void> | (() => void);
   readActiveVault?(): Promise<LoadedVault>;
   writeChanges?(changes: DraftChange[]): Promise<WriteChangesResult>;
   moveNotes?(moves: PathMove[], edits?: ReviewedMove["edits"]): Promise<WriteChangesResult>;
@@ -487,8 +487,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
   });
   const shortcutMap = useMemo(() => resolveShortcutMap(shortcutOverrides), [shortcutOverrides]);
-  const [files, setFiles, filesRef] = useLiveValue<NoteFile[]>(initialVault.files);
+  const [draftFiles, setFiles, filesRef] = useLiveValue<NoteFile[]>(initialVault.files);
   const [baseFiles, setBaseFiles, baseRef] = useLiveValue<NoteFile[]>(initialVault.files);
+  const [conflicts, setConflicts, conflictsRef] = useLiveValue<ReadonlySet<string>>(new Set());
   const [sourceName, setSourceName] = useState(initialVault.sourceName);
   const [sourceKind, setSourceKind] = useState<SourceKind>(initialVault.sourceKind);
   const [snapshotOnly, setSnapshotOnly, snapshotOnlyRef] = useLiveValue(false);
@@ -524,7 +525,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [agentKeyDialogOpen, setAgentKeyDialogOpen] = useState(false);
   const [agentKeyDialogDismissed, setAgentKeyDialogDismissed] = useState(false);
   const [status, setStatus] = useState("尚未连接知识库。请选择一个 Markdown 文件夹开始使用。");
-  const [sourceSafety, setSourceSafety] = useState(initialVault.safetyManifest);
+  const [sourceSafety, setSourceSafety, safetyRef] = useLiveValue(initialVault.safetyManifest);
+  const [scanError, setScanError, scanErrorRef] = useLiveValue("");
+  const policyRevision = useRef(0);
+  const excluded = useMemo(() => excludedPaths(sourceSafety), [sourceSafety]);
+  const files = useMemo(() => sourceKind === "desktop" && sourceSafety.excluded.length
+    ? draftFiles.filter((file) => !excluded(file.path)) : draftFiles, [draftFiles, sourceKind, excluded]);
   const [desktopLeft, setDesktopLeft] = useState(true);
   const [desktopAgent, setDesktopAgent] = useState<AgentPanelMode>("hidden");
   const [compact, setCompact] = useState(() => window.innerWidth <= 760);
@@ -631,7 +637,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const selectedAgentProvider = providerForAgentModel(selectedAgentModel);
   const {
     agentSessions, setAgentSessions, activeAgentSessionId, setActiveAgentSessionId,
-    agentSessionHistory, setAgentSessionHistory, resetConversations, relocatePinned
+    agentSessionHistory, setAgentSessionHistory, resetConversations, relocatePinned, restrictContext
   } = useAgentConversations(selectedAgentProvider);
   const canSendImages = selectedAgentProvider === "codex" && Boolean(codexStatus?.models.some(
     (model) => `codex:${model.id}` === selectedAgentModel && model.supportsImages
@@ -674,10 +680,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   function createRequestAgent(sessionId: string, message: string, proposals: AgentDiff[], receipts: string[]) {
     const revision = sourceRevision.current;
+    const policy = policyRevision.current;
     const approval = agentMutationApprovalFor(message);
     const restoreSnapshot = trashEntriesRef.current;
     let restoreUsed = false;
     function checkSource() {
+      if (policy !== policyRevision.current || scanErrorRef.current) throw new Error(t("排除规则已更改，请重新提问。"));
       if (switchingRef.current || revision !== sourceRevision.current) throw new Error(t("知识库已切换，操作已取消。"));
     }
 
@@ -1285,7 +1293,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     () => buildExplorerModel(centerMode === "explorer" ? index.notes : [], explorerQuery, explorerScope),
     [centerMode, explorerQuery, explorerScope, index.notes]
   );
-  const draftChanges = useMemo(() => buildDraftChanges(baseFiles, files), [baseFiles, files]);
+  const draftChanges = useMemo(() => buildDraftChanges(baseFiles, draftFiles), [baseFiles, draftFiles]);
   const autoSaveChanges = useMemo(() => selectAutoSaveChanges(draftChanges), [draftChanges]);
   const dirtyPaths = useMemo(() => draftChanges.map((change) => change.path), [draftChanges]);
   const dirtySafety = buildSafetyManifest(dirtyPaths);
@@ -1511,11 +1519,43 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
   }
 
+  function invalidateAgentContext() {
+    policyRevision.current++;
+    restrictContext(t("排除规则已更改，请重新提问。"));
+    setRunningAgentSessionIds(new Set());
+    setMovePlan(null);
+    setGraphDeleteTarget(null);
+    setTreeContextMenu(null);
+    setNoteClipboard(null);
+    setTrashPreview(null);
+    previewRequest.current++;
+  }
+
+  function updateSafety(safety: SafetyManifest) {
+    const wasExcluded = excludedPaths(safetyRef.current);
+    if (safety.excluded.some((item) => !wasExcluded(item.path))) invalidateAgentContext();
+    setSourceSafety(safety);
+    setScanError("");
+  }
+
   function acceptDiskResult(result: WriteChangesResult, changes: DraftChange[], before?: NoteFile[], moves: PathMove[] = []) {
     const disk = result.files ?? applyWrittenChanges(baseRef.current, changes);
-    setBaseFiles(disk);
-    if (before) setFiles(retainPendingEdits(disk, before, filesRef.current, moves));
-    if (result.safetyManifest) setSourceSafety(result.safetyManifest);
+    if (before) {
+      const merged = reconcileDiskSnapshot(disk, before, filesRef.current, moves);
+      setBaseFiles(merged.base);
+      setFiles(merged.files);
+      const blocked = new Set(merged.conflicts);
+      if (result.safetyManifest?.excluded.length) {
+        const excludes = excludedPaths(result.safetyManifest);
+        const restricted = merged.files.filter((file) => excludes(file.path)).map((file) => file.path);
+        restricted.forEach((path) => blocked.add(path));
+        removeDeletedNotesFromUi(restricted);
+      }
+      setConflicts(blocked);
+    } else {
+      setBaseFiles(disk);
+    }
+    if (result.safetyManifest) updateSafety(result.safetyManifest);
     else if (changes.some((change) => change.kind !== "modified")) {
       const { allowed } = buildSafetyManifest(disk.map((row) => row.path));
       setSourceSafety((current) => ({ ...current, allowed }));
@@ -1527,6 +1567,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   async function writeToVault(changes: DraftChange[], before?: NoteFile[]) {
+    if (scanErrorRef.current) throw new Error(scanErrorRef.current);
     const safety = buildSafetyManifest(changes.map((change) => change.path));
     if (safety.excluded.length) throw new Error(`${t("安全规则阻止写回")} ${safety.excluded[0].path}`);
     if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) throw new Error(t("当前来源不支持写回。"));
@@ -1547,10 +1588,17 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
   }
 
+  function assertNoConflicts() {
+    if (scanErrorRef.current) throw new Error(scanErrorRef.current);
+    if (conflictsRef.current.size) throw new Error(t("请先在改动面板处理保存冲突。"));
+  }
+
   async function persistDrafts(includingDeletes = false) {
     if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) return;
     const changes = buildDraftChanges(baseRef.current, filesRef.current);
-    const pending = includingDeletes ? changes : selectAutoSaveChanges(changes);
+    if (includingDeletes) assertNoConflicts();
+    const pending = includingDeletes ? changes : selectAutoSaveChanges(changes)
+      .filter((change) => !conflictsRef.current.has(change.path));
     if (!pending.length) return;
     // A split or move must never remove the source before its destination exists.
     const order = { created: 0, modified: 1, deleted: 2 };
@@ -1570,6 +1618,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   ) {
     return serializeNotes(async () => {
       await persistDrafts();
+      assertNoConflicts();
       const before = baseRef.current;
       const result = await operation();
       acceptDiskResult(result, [], before, moves);
@@ -1581,19 +1630,20 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     return serializeNotes(async () => {
       validateDelete(changes);
       await persistDrafts();
+      assertNoConflicts();
       validateDelete(changes);
       return writeToVault(changes, baseRef.current);
     });
   }
 
   useEffect(() => {
-    if (sourceKind !== "desktop" || !adapter.writeChanges || !autoSaveChanges.length) return;
+    if (sourceKind !== "desktop" || scanError || !adapter.writeChanges || !autoSaveChanges.length) return;
     const timer = window.setTimeout(() => {
       void serializeNotes(() => persistDrafts()).catch((error) => setStatus(`${t("自动保存失败")}：${errorMessage(error)}`));
     }, 450);
     noteTimerRef.current = timer;
     return () => window.clearTimeout(timer);
-  }, [adapter, autoSaveChanges, sourceKind]);
+  }, [adapter, autoSaveChanges, sourceKind, scanError]);
 
   useEffect(() => {
     const ids = new Set(trashEntries.map((entry) => entry.id));
@@ -1629,27 +1679,46 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
     let cancelled = false;
     let stopWatching: (() => void) | undefined;
-    Promise.resolve(
-      adapter.watchVault((vault, changedPaths) => {
-        if (cancelled || switchingRef.current || vault.sourceName !== sourceNameRef.current) return;
-        if (noteWriteRef.current) return;
+    let eventId = 0;
+    function scanFailed(error: unknown) {
+      if (cancelled) return;
+      eventId++;
+      invalidateAgentContext();
+      setScanError(t("知识库刷新失败，智能体和写回已暂停：{reason}", { reason: errorMessage(error) }));
+    }
+    async function refresh(vault: LoadedVault, changedPaths: string[]) {
+      const event = ++eventId;
+      const current = () => !cancelled && event === eventId && vault.sourceName === sourceNameRef.current;
+      if (!current()) return;
+      try {
+        // A slow reload started before an in-flight save may contain stale text.
+        while (noteWriteRef.current) {
+          await noteWriteRef.current.catch(() => undefined);
+          if (!current() || !adapter.readActiveVault) return;
+          vault = await adapter.readActiveVault();
+          if (!current()) return;
+        }
+        if (switchingRef.current) return;
+        if (scanErrorRef.current) setStatus(t("已重新读取知识库。"));
         const dirty = buildDraftChanges(baseRef.current, filesRef.current);
         if (dirty.length) {
-          const pending = new Set(dirty.map((change) => change.path.toLowerCase()));
-          const clean = (file: NoteFile) => !pending.has(file.path.toLowerCase());
-          const merge = (rows: NoteFile[]) => [...vault.files.filter(clean), ...rows.filter((file) => !clean(file))];
-          setBaseFiles(merge(baseRef.current));
-          setFiles(merge(filesRef.current));
-          setSourceSafety(vault.safetyManifest);
+          acceptDiskResult({ ...vault, message: "" }, [], baseRef.current);
           return;
         }
-        if (!buildDraftChanges(baseRef.current, vault.files).length) return;
+        if (!buildDraftChanges(baseRef.current, vault.files).length) {
+          updateSafety(vault.safetyManifest);
+          setConflicts(new Set());
+          return;
+        }
         refreshLoadedVault(
           vault,
           changedPaths.length > 0 ? `检测到外部变化，已刷新：${changedPaths.slice(0, 3).join("、")}` : "检测到外部变化，已刷新知识库。"
         );
-      })
-    )
+      } catch (error) {
+        if (current()) scanFailed(error);
+      }
+    }
+    Promise.resolve(adapter.watchVault((vault, paths) => { void refresh(vault, paths); }, scanFailed))
       .then((cleanup) => {
         if (cancelled) {
           cleanup();
@@ -1683,9 +1752,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     indexCache.current = { source: sourceRevision.current, files: vault.files, index: nextIndex };
     setFiles(vault.files);
     setBaseFiles(vault.files);
+    setConflicts(new Set());
     setSourceName(vault.sourceName);
     setSourceKind(vault.sourceKind);
     setSourceSafety(vault.safetyManifest);
+    setScanError("");
     setCurrentPath(nextIndex.notes[0]?.path ?? "");
     setCenterMode(vault.sourceKind === "structure" ? "explorer" : "graph");
     setEditorMode("preview");
@@ -1734,9 +1805,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const existingPaths = new Set(nextIndex.notes.map((note) => note.path));
     setFiles(vault.files);
     setBaseFiles(vault.files);
+    setConflicts(new Set());
     setSourceName(vault.sourceName);
     setSourceKind(vault.sourceKind);
-    setSourceSafety(vault.safetyManifest);
+    updateSafety(vault.safetyManifest);
     if (vault.sourceKind !== "desktop") {
       setTrashEntries([]);
       setTrashPreview(null);
@@ -2147,6 +2219,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       id: crypto.randomUUID(),
       title,
       messages: session.messages,
+      memoryStart: session.memoryStart,
       diffs: session.diffs,
       prompt: session.prompt,
       pinnedPaths: session.pinnedPaths,
@@ -2277,7 +2350,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   async function extractCurrentNoteTags(granularity: TagGranularity) {
-    if (!currentNote || isReadOnlyContent || tagExtractingPath) return;
+    if (!currentNote || isReadOnlyContent || tagExtractingPath || scanErrorRef.current) return;
+    const policy = policyRevision.current;
     const targetPath = currentNote.path;
     const revision = sourceRevision.current;
     if (currentNote.tags.length >= tagTargetCount(granularity, currentNote.content.length)) {
@@ -2298,7 +2372,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           source = "fallback";
         }
       }
-      if (sourceRevision.current !== revision || switchingRef.current) return;
+      if (sourceRevision.current !== revision || policy !== policyRevision.current || switchingRef.current) return;
       if (filesRef.current.find((file) => file.path === targetPath)?.content !== currentNote.content) {
         setStatus(t("原文已变化，请重新提取标签。"));
         return;
@@ -2329,7 +2403,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setMessages([]);
     setDiffs([]);
     setPrompt("");
-    updateActiveAgentSession((session) => ({ ...session, pinnedPaths: [], usage: undefined }));
+    updateActiveAgentSession((session) => ({ ...session, pinnedPaths: [], usage: undefined, memoryStart: undefined }));
     setAgentAttachments([]);
   }
 
@@ -2369,7 +2443,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setMessages(snapshot.messages);
     setDiffs(snapshot.diffs);
     setPrompt(snapshot.prompt);
-    updateActiveAgentSession((session) => ({ ...session, pinnedPaths: snapshot.pinnedPaths, usage: snapshot.usage }));
+    updateActiveAgentSession((session) => ({ ...session, pinnedPaths: snapshot.pinnedPaths, memoryStart: snapshot.memoryStart, usage: snapshot.usage }));
     setAgentAttachments(snapshot.attachments);
     setAgentSessionHistory(previous ? [...rest, previous] : rest);
     setStatus(`已回溯最近聊天：${snapshot.title}，聊天记忆和上下文附件已恢复。`);
@@ -2474,6 +2548,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   async function runAgent() {
+    if (scanErrorRef.current) return;
     if (isReadOnlyStructure) {
       setStatus("只读磁盘结构模式已禁用 Agent，确保不读取正文、不生成草稿，也不修改本地文件。");
       return;
@@ -2537,6 +2612,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }));
     setAgentSessionRunning(sessionId, true);
     const revision = sourceRevision.current;
+    const policy = policyRevision.current;
     const proposals: AgentDiff[] = [];
     const receipts: string[] = [];
     function receiptMessages(): AgentMessage[] {
@@ -2550,12 +2626,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         currentPath,
         files,
         index,
-        messages,
+        messages: messages.slice(activeAgentSession?.memoryStart ?? 0),
         pinnedPaths: agentPinnedPaths,
         locale,
         attachments: agentAttachments
       });
-      if (revision !== sourceRevision.current) return;
+      if (revision !== sourceRevision.current || policy !== policyRevision.current) return;
       if (!receipts.length && Object.values(agentMutationApprovalFor(input)).some(Boolean)) {
         receipts.push(t("本轮没有执行文件操作。"));
       }
@@ -2573,7 +2649,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       }));
       setStatus(receipts.at(-1) ?? (result.diffs.length ? t("已生成待审核提案。") : t("已收到回复。")));
     } catch (error) {
-      if (revision !== sourceRevision.current) return;
+      if (revision !== sourceRevision.current || policy !== policyRevision.current) return;
       const content = t("智能体请求失败：{error}", { error: t(errorMessage(error)) });
       if (error instanceof PartialWriteError && error.completed.length) {
         receipts.push(t("已完成 {count} 项写入，其余操作未完成。", { count: error.completed.length }));
@@ -2589,7 +2665,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       }));
       setStatus(content);
     } finally {
-      setAgentSessionRunning(sessionId, false);
+      if (policy === policyRevision.current) setAgentSessionRunning(sessionId, false);
     }
   }
 
@@ -3696,12 +3772,39 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     window.addEventListener("pointercancel", stop);
   }
 
+  async function useDiskVersion(change: DraftChange) {
+    if (!adapter.readActiveVault || !window.confirm(t("确定放弃 {path} 的本地草稿？将重新读取磁盘，磁盘上没有原文时将关闭这篇笔记。", { path: change.path }))) return;
+    setWritingChanges(true);
+    try {
+      await serializeNotes(async () => {
+        const disk = await adapter.readActiveVault!();
+        if (disk.sourceName !== sourceNameRef.current) throw new Error(t("知识库已切换，操作已取消。"));
+        const matches = (file: NoteFile) => file.path === change.path;
+        if (!conflictsRef.current.has(change.path) || filesRef.current.find(matches)?.content !== change.after) {
+          throw new Error(t("草稿已变化，请重新选择。"));
+        }
+        const original = disk.files.filter(matches);
+        const replace = (rows: NoteFile[]) => [...rows.filter((file) => !matches(file)), ...original];
+        setBaseFiles(replace);
+        setFiles(replace);
+        setConflicts((current) => withoutConflict(current, change.path));
+        if (!original.length) removeDeletedNotesFromUi([change.path]);
+        setChangesOpen(false);
+        setStatus(t("已放弃这份草稿，未写入磁盘。"));
+      });
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setWritingChanges(false);
+    }
+  }
+
   async function keepDraftCopy(change: DraftChange) {
     if (!adapter.readActiveVault || !adapter.writeChanges || sourceKind !== "desktop" || change.kind === "deleted") return;
     setWritingChanges(true);
     try {
       await serializeNotes(async () => {
-        const matches = (file: NoteFile) => file.path.toLowerCase() === change.path.toLowerCase();
+        const matches = (file: NoteFile) => file.path === change.path;
         const local = filesRef.current.find(matches);
         if (!local || local.content !== change.after || baseRef.current.find(matches)?.content === local.content) {
           throw new Error(t("草稿已变化，请重新选择。"));
@@ -3716,6 +3819,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         const original = disk.files.filter(matches);
         setBaseFiles((rows) => [...rows.filter((file) => !matches(file)), ...original]);
         setFiles((rows) => [...rows.filter((file) => !matches(file)), ...original, { ...(latest ?? local), path }]);
+        setConflicts((current) => withoutConflict(current, change.path));
         if (!original.length) replacePathInTabs(change.path, path);
         openNoteTab(path);
         setChangesOpen(false);
@@ -3823,6 +3927,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
   }
 
+  const conflictCount = draftChanges.filter((change) => conflicts.has(change.path)).length;
+  const visibleStatus = scanError || (conflictCount
+    ? t("保存冲突 · {count} 篇草稿已暂停写回，请查看改动。", { count: conflictCount })
+    : runtime(status));
   const shellStyle = {
     "--left-width": `${leftWidth}px`,
     "--agent-width": `${agentWidth}px`
@@ -4207,7 +4315,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             {runtime(`会话改动 ${dirtySafety.allowed.length} / 阻止 ${dirtySafety.excluded.length}`)}
           </p>
           {sourceSafety.excluded.slice(0, 3).map((item) => (
-            <small key={item.path}>{item.path} · {runtime(item.reason ?? "")}</small>
+            <small key={item.path}>{item.path} · {item.reason === "unreadable" ? t("文件无法读取或不是有效的 UTF-8 文本") : runtime(item.reason ?? "")}</small>
           ))}
         </section>
       </aside>
@@ -4215,6 +4323,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       {changesOpen ? (
         <DraftChangesPanelWithTrash
           canWrite={Boolean(adapter.writeChanges) && sourceKind === "desktop"}
+          conflicts={conflicts}
+          isExcluded={excluded}
+          onUseDisk={adapter.readActiveVault ? useDiskVersion : undefined}
           onKeepCopy={adapter.readActiveVault ? keepDraftCopy : undefined}
           changes={draftChanges}
           hasDraftChanges={draftChanges.length > 0}
@@ -4351,7 +4462,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           </div>
         </header>
         <div className="status-line">
-          <span title={runtime(status)}>{runtime(status)}</span>
+          <span title={visibleStatus}>{visibleStatus}</span>
           {removedFromSession.length > 0 && (
             <button className="icon-button" onClick={undoSessionRemoval} type="button"
               aria-label={t("撤销移除")} title={t("撤销移除")}><RotateCcw size={15} /></button>
@@ -5069,6 +5180,9 @@ function DraftChangesPanelWithTrash({
   onAuthorizeTrash,
   onRestoreTrash,
   onKeepCopy,
+  conflicts,
+  isExcluded,
+  onUseDisk,
   onWrite,
   restoringTrashId,
   safety,
@@ -5083,6 +5197,9 @@ function DraftChangesPanelWithTrash({
   onAuthorizeTrash(entry: TrashEntry): void;
   onRestoreTrash(entry: TrashEntry): void;
   onKeepCopy?(change: DraftChange): void;
+  conflicts?: ReadonlySet<string>;
+  isExcluded?(path: string): boolean;
+  onUseDisk?(change: DraftChange): void;
   onWrite(): void;
   restoringTrashId: string | null;
   safety: SafetyManifest;
@@ -5092,6 +5209,7 @@ function DraftChangesPanelWithTrash({
 }) {
   const { locale, runtime, t } = useLocalization();
   const blocked = safety.excluded.length > 0;
+  const hasConflict = changes.some((change) => conflicts?.has(change.path));
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -5141,7 +5259,7 @@ function DraftChangesPanelWithTrash({
               <div className="draft-card-heading">
                 <span>{t(draftKindLabel(change.kind))}</span>
                 <strong title={change.path}>{change.path}</strong>
-                {canWrite && onKeepCopy && change.kind !== "deleted" ? (
+                {canWrite && onKeepCopy && !isExcluded?.(change.path) && change.kind !== "deleted" ? (
                   <button
                     aria-label={t("保留两份")}
                     className="icon-button"
@@ -5163,6 +5281,15 @@ function DraftChangesPanelWithTrash({
                   <Download size={14} />
                 </button>
               </div>
+              {conflicts?.has(change.path) && (
+                <div className="draft-warning">
+                  <span>{isExcluded?.(change.path) ? t("该路径已排除，草稿仅可下载。") : t("磁盘版本已变化，已暂停写回。下方对比的是编辑前的版本与本地草稿。")}</span>
+                  {onUseDisk && (
+                    <button className="icon-button" disabled={writing} type="button" onClick={() => onUseDisk(change)}
+                      aria-label={t(isExcluded?.(change.path) ? "丢弃草稿" : "使用磁盘版本")} title={t(isExcluded?.(change.path) ? "丢弃草稿" : "使用磁盘版本")}><RotateCcw size={15} /></button>
+                  )}
+                </div>
+              )}
               <ChangePreview before={change.before} after={change.after} />
             </article>
           ))
@@ -5228,7 +5355,7 @@ function DraftChangesPanelWithTrash({
       ) : null}
       {canWrite ? (
         <footer>
-          <button disabled={blocked || changes.length === 0 || writing} onClick={onWrite} type="button">
+          <button disabled={blocked || hasConflict || changes.length === 0 || writing} onClick={onWrite} type="button">
             {writing ? t("正在写回...") : t("写回本地")}
           </button>
         </footer>
@@ -5654,6 +5781,26 @@ function demoteMarkdownHeadings(content: string): string {
     if (inFence) return line;
     return line.replace(/^ {0,3}(#{1,5})(\s+)/, (_match, hashes: string, spacing: string) => `${hashes}#${spacing}`);
   }).join("\n");
+}
+
+function excludedPaths(manifest: SafetyManifest) {
+  const paths = new Set(manifest.excluded.map((row) => normalizePath(row.path).toLowerCase()));
+  return (path: string) => {
+    if (!paths.size) return false;
+    let key = normalizePath(path).toLowerCase();
+    while (!paths.has(key)) {
+      const slash = key.lastIndexOf("/");
+      if (slash < 0) return false;
+      key = key.slice(0, slash);
+    }
+    return true;
+  };
+}
+
+function withoutConflict(conflicts: ReadonlySet<string>, path: string) {
+  const next = new Set(conflicts);
+  next.delete(path);
+  return next;
 }
 
 export function buildDraftChanges(baseFiles: NoteFile[], files: NoteFile[]): DraftChange[] {
