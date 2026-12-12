@@ -297,6 +297,7 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     function focus(nextId: string | null) {
       if (focusedId === nextId) return;
       focusedId = nextId;
+      requestRender();
       setHoveredId(nextId);
       renderer.domElement.style.cursor = nextId ? "pointer" : "grab";
       const connected = nextId ? related.get(nextId) ?? new Set([nextId]) : null;
@@ -333,8 +334,17 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     }
 
     const events = new AbortController();
-    onDispose(() => events.abort());
     const { signal } = events;
+    let frame: number | null = null;
+    function requestRender() {
+      if (signal.aborted || frame !== null) return;
+      frame = requestAnimationFrame(animate);
+    }
+    onDispose(() => {
+      events.abort();
+      if (frame !== null) cancelAnimationFrame(frame);
+    });
+    renderer.domElement.addEventListener("webglcontextrestored", requestRender, { signal });
     renderer.domElement.addEventListener("pointermove", onPointerMove, { signal });
     renderer.domElement.addEventListener("pointerdown", onPointerDown, { signal });
     renderer.domElement.addEventListener("pointerup", onPointerUp, { signal });
@@ -344,7 +354,11 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       cameraWasAdjusted = true;
     }
     controls.addEventListener("start", markAdjusted);
-    onDispose(() => controls.removeEventListener("start", markAdjusted));
+    controls.addEventListener("change", requestRender);
+    onDispose(() => {
+      controls.removeEventListener("start", markAdjusted);
+      controls.removeEventListener("change", requestRender);
+    });
 
     function rememberCamera() {
       if (cameraWasAdjusted) {
@@ -423,6 +437,7 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     }
 
     function measureLabels() {
+      requestRender();
       const rect = host.getBoundingClientRect();
       for (const visual of visualNodes.values()) visual.labelWidth = visual.label.offsetWidth;
       const panel = host.parentElement;
@@ -466,30 +481,43 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     const projected = new THREE.Vector3();
     const cameraSpacePosition = new THREE.Vector3();
     const cameraSpaceTarget = new THREE.Vector3();
-    let frame = 0;
     let ticks = 0;
     function renderFrame() {
+      // OrbitControls emits change while damping is still moving the camera.
       controls.update();
+      let transitioning = false;
+      function ease(value: number, target: number, amount: number) {
+        if (Math.abs(value - target) <= 0.001) return target;
+        transitioning = true;
+        return THREE.MathUtils.lerp(value, target, amount);
+      }
+
       camera.updateMatrixWorld();
       cameraSpaceTarget.copy(controls.target).applyMatrix4(camera.matrixWorldInverse);
       const referenceDepth = Math.max(0.1, Math.abs(cameraSpaceTarget.z));
       const connected = focusedId ? related.get(focusedId) ?? new Set([focusedId]) : null;
       for (const [id, visual] of visualNodes) {
-        visual.root.position.lerp(visual.target, 0.075);
+        const position = visual.root.position;
+        if (position.distanceToSquared(visual.target) <= 0.000001) {
+          position.copy(visual.target);
+        } else {
+          position.lerp(visual.target, 0.075);
+          transitioning = true;
+        }
         cameraSpacePosition.copy(visual.root.position).applyMatrix4(camera.matrixWorldInverse);
         const depthCompensation = THREE.MathUtils.clamp(Math.abs(cameraSpacePosition.z) / referenceDepth, 0.68, 1.46);
         const screenStableScale = visual.targetScale * depthCompensation;
-        const nextScale = THREE.MathUtils.lerp(visual.root.scale.x, screenStableScale, 0.08);
+        const nextScale = ease(visual.root.scale.x, screenStableScale, 0.08);
         visual.root.scale.setScalar(nextScale);
-        visual.emphasis = THREE.MathUtils.lerp(visual.emphasis, visual.targetEmphasis, 0.085);
+        visual.emphasis = ease(visual.emphasis, visual.targetEmphasis, 0.085);
         const active = id === focusedId;
         const visible = !connected || connected.has(id);
         const washOpacity = 0.42 + visual.emphasis * 0.42;
         const rimOpacity = 0.18 + visual.emphasis * 0.38;
         const coreOpacity = 0.62 + modelNodesById.get(id)!.weight * 0.22;
-        visual.wash.material.opacity = THREE.MathUtils.lerp(visual.wash.material.opacity, visible ? (active ? 1 : washOpacity) : 0.05, 0.16);
-        visual.rim.material.opacity = THREE.MathUtils.lerp(visual.rim.material.opacity, visible ? (active ? 0.8 : rimOpacity) : 0.04, 0.16);
-        visual.core.material.opacity = THREE.MathUtils.lerp(visual.core.material.opacity, visible ? (active ? 0.94 : coreOpacity) : 0.06, 0.16);
+        visual.wash.material.opacity = ease(visual.wash.material.opacity, visible ? (active ? 1 : washOpacity) : 0.05, 0.16);
+        visual.rim.material.opacity = ease(visual.rim.material.opacity, visible ? (active ? 0.8 : rimOpacity) : 0.04, 0.16);
+        visual.core.material.opacity = ease(visual.core.material.opacity, visible ? (active ? 0.94 : coreOpacity) : 0.06, 0.16);
       }
       for (const relation of visualRelations) {
         const source = visualNodes.get(relation.source)?.root.position;
@@ -525,22 +553,22 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
         label.style.visibility = point ? "visible" : "hidden";
         if (point) label.style.transform = `translate(-50%, -50%) translate(${point.x}px, ${point.y}px)`;
       }
-      if (showMinimapRef.current && ticks++ % 3 === 0 && minimapRef.current) {
+      if (transitioning) requestRender();
+      if (showMinimapRef.current && (ticks++ % 3 === 0 || frame === null) && minimapRef.current) {
         drawTagMinimap(minimapRef.current, visualNodes, visualRelations, controls.target, modelNodesById, theme);
       }
     }
 
     function animate() {
+      frame = null;
       if (signal.aborted) return;
       try {
         renderFrame();
-        frame = requestAnimationFrame(animate);
       } catch {
         unavailable();
       }
     }
-    onDispose(() => cancelAnimationFrame(frame));
-    animate();
+    renderFrame();
   }
 
   if (model.nodes.length === 0) {

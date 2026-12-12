@@ -32,11 +32,17 @@ const index = buildVaultIndex([
 ]);
 const onSelectNote = vi.fn();
 const frames = new Map<number, FrameRequestCallback>();
+let resize: () => void;
 
 function nextFrame() {
   const pending = [...frames.values()];
   frames.clear();
   act(() => pending.forEach((draw) => draw(16)));
+}
+
+function settleScene() {
+  for (let i = 0; i < 240 && frames.size; i++) nextFrame();
+  expect(frames.size).toBe(0);
 }
 
 beforeEach(() => {
@@ -47,7 +53,11 @@ beforeEach(() => {
     return frameId;
   });
   vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 920, 670));
 });
@@ -60,6 +70,75 @@ afterEach(() => {
 });
 
 describe("TagKnowledgeMap", () => {
+  it("stops scheduling WebGL frames once the scene settles and wakes up for zoom", () => {
+    const { container } = render(<TagKnowledgeMap index={index} theme="light" onSelectNote={onSelectNote} />);
+    settleScene();
+    expect(gpu.render).toHaveBeenCalled();
+    gpu.render.mockClear();
+    nextFrame();
+    expect(gpu.render).not.toHaveBeenCalled();
+
+    const canvas = container.querySelector("canvas")!;
+    fireEvent.wheel(canvas, { deltaY: -200 });
+    fireEvent.wheel(canvas, { deltaY: -100 });
+    expect(frames.size).toBe(1);
+    settleScene();
+    expect(gpu.render).toHaveBeenCalled();
+  });
+
+  it.each([0, 2])("continues a button %i drag through damping and then idles", (button) => {
+    const { container } = render(<TagKnowledgeMap index={index} theme="dark" onSelectNote={onSelectNote} />);
+    settleScene();
+    const camera = gpu.render.mock.lastCall![1] as PerspectiveCamera;
+    const canvas = container.querySelector("canvas")!;
+    Object.defineProperty(canvas, "clientHeight", { value: 670 });
+    canvas.setPointerCapture = vi.fn();
+    canvas.releasePointerCapture = vi.fn();
+    const event = { button, clientX: 20, clientY: 30, pointerId: 1, pointerType: "mouse", isPrimary: true };
+    fireEvent.pointerDown(canvas, event);
+    fireEvent.pointerMove(canvas, { ...event, clientX: 150 });
+    fireEvent.pointerUp(canvas, { ...event, clientX: 150 });
+    const released = camera.position.clone();
+    nextFrame();
+    expect(camera.position.distanceTo(released)).toBeGreaterThan(0.01);
+    expect(frames.size).toBe(1);
+    settleScene();
+    expect(gpu.create).toHaveBeenCalledOnce();
+  });
+
+  it("redraws labels and the minimap on demand after the scene is idle", () => {
+    let viewport = new DOMRect(0, 0, 920, 670);
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-tag-overlay") ? new DOMRect(0, 0, 80, 30) : viewport;
+    });
+    const { container, unmount } = render(<TagKnowledgeMap index={index} theme="light" onSelectNote={onSelectNote} />);
+    settleScene();
+    const label = container.querySelector<HTMLElement>(".tag-knowledge-label")!;
+    const before = label.style.transform;
+    expect(label.style.visibility).toBe("visible");
+    viewport = new DOMRect(0, 0, 760, 480);
+    resize();
+    resize();
+    expect(frames.size).toBe(1);
+    settleScene();
+    expect(label.style.visibility).toBe("visible");
+    expect(label.style.transform).not.toBe(before);
+
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByTitle("显示小地图"));
+      const minimap = container.querySelector<HTMLCanvasElement>(".tag-knowledge-minimap")!;
+      const draw = vi.spyOn(minimap, "getContext").mockClear();
+      nextFrame();
+      expect(draw).toHaveBeenCalledWith("2d");
+      expect(frames.size).toBe(0);
+      fireEvent.click(screen.getByTitle("隐藏小地图"));
+      settleScene();
+    }
+    unmount();
+    resize();
+    expect(frames.size).toBe(0);
+  });
+
   it("keeps sources, domain tabs and the SVG root usable when WebGL creation fails", () => {
     gpu.create.mockImplementation(() => { throw new Error("No WebGL"); });
     render(<TagKnowledgeMap index={index} theme="light" onSelectNote={onSelectNote} />);
@@ -83,17 +162,27 @@ describe("TagKnowledgeMap", () => {
     expect(gpu.create).toHaveBeenCalledTimes(1);
   });
 
-  it("stops rendering after context loss, retries on request and handles a later frame failure", () => {
+  it.each([false, true])("stops rendering after context loss (idle: %s), retries and handles a later frame failure", (idle) => {
     const { container, unmount } = render(<TagKnowledgeMap index={index} theme="dark" onSelectNote={onSelectNote} />);
     const canvas = container.querySelector("canvas")!;
     expect(frames.size).toBe(1);
+    if (idle) settleScene();
+    const staleResize = resize;
     fireEvent(canvas, new Event("webglcontextlost", { cancelable: true }));
     expect(screen.getByRole("searchbox")).toBeTruthy();
     expect(container.querySelector("canvas")).toBeNull();
     expect(frames.size).toBe(0);
     expect(gpu.dispose).toHaveBeenCalledTimes(1);
+    staleResize();
+    fireEvent(canvas, new Event("webglcontextrestored"));
+    expect(frames.size).toBe(0);
     fireEvent.click(screen.getByTitle("重试三维图谱"));
-    expect(container.querySelector("canvas")).toBeTruthy();
+    const retryCanvas = container.querySelector("canvas")!;
+    expect(retryCanvas).not.toBe(canvas);
+    expect(frames.size).toBe(1);
+    settleScene();
+    fireEvent(retryCanvas, new Event("webglcontextrestored"));
+    expect(frames.size).toBe(1);
     gpu.render.mockImplementationOnce(() => { throw new Error("Driver error"); });
     nextFrame();
     expect(screen.getByRole("searchbox")).toBeTruthy();
@@ -132,6 +221,18 @@ describe("TagKnowledgeMap", () => {
     canvas.setPointerCapture = vi.fn();
     canvas.releasePointerCapture = vi.fn();
     const event = { button: 0, clientX: 460, clientY: 335, pointerId: 1, pointerType: "mouse", isPrimary: true };
+    settleScene();
+    fireEvent.pointerMove(canvas, event);
+    expect(container.querySelector(".tag-knowledge-insight")).toBeTruthy();
+    expect(frames.size).toBe(1);
+    nextFrame();
+    expect(frames.size).toBe(1);
+    settleScene();
+    fireEvent.pointerMove(canvas, event);
+    expect(frames.size).toBe(0);
+    fireEvent.pointerLeave(canvas);
+    expect(frames.size).toBe(1);
+    settleScene();
     fireEvent.pointerDown(canvas, event);
     fireEvent.pointerUp(canvas, event);
     expect(screen.getByRole("region", { name: "Solo 知识根系" })).toBeTruthy();
@@ -220,21 +321,32 @@ describe("TagKnowledgeMap", () => {
   it("remembers a user-adjusted camera by domain across a theme change and clears it on reset", () => {
     const camera = () => gpu.render.mock.lastCall![1] as PerspectiveCamera;
     const { container, rerender } = render(<TagKnowledgeMap index={index} theme="light" onSelectNote={onSelectNote} />);
+    settleScene();
     const initial = camera().position.clone();
     fireEvent.wheel(container.querySelector("canvas")!, { deltaY: -300 });
     nextFrame();
     const zoomed = camera().position.clone();
     expect(zoomed.distanceTo(initial)).toBeGreaterThan(0.01);
+    settleScene();
     fireEvent.click(screen.getByRole("tab", { name: "脉络域" }));
     nextFrame();
+    expect(frames.size).toBe(1);
     expect(camera().position.distanceTo(zoomed)).toBeGreaterThan(0.01);
+    settleScene();
     fireEvent.click(screen.getByRole("tab", { name: "分类域" }));
     nextFrame();
     expect(camera().position.distanceTo(zoomed)).toBeLessThan(0.001);
+    settleScene();
     rerender(<TagKnowledgeMap index={index} theme="dark" onSelectNote={onSelectNote} />);
     expect(camera().position.distanceTo(zoomed)).toBeLessThan(0.001);
+    settleScene();
     fireEvent.click(screen.getByTitle("重置镜头"));
     expect(camera().position.distanceTo(initial)).toBeLessThan(0.001);
+    expect(frames.size).toBe(1);
+    settleScene();
+    fireEvent.click(screen.getByTitle("适配全部节点"));
+    expect(frames.size).toBe(1);
+    settleScene();
   });
 
   it("keeps off-center application clusters in frame on narrow screens", () => {
