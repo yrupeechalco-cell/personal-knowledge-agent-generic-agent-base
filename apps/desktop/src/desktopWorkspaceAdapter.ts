@@ -190,6 +190,14 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
         void invoke("stop_vault_watcher").catch(() => undefined);
       };
     },
+    async readVaultImage(path) {
+      const root = activeVaultPath;
+      if (!root) throw new Error("尚未打开本地知识库。");
+      const request = selection;
+      const bytes = await invoke<ArrayBuffer>("read_vault_image", { root, path });
+      if (request !== selection || root !== activeVaultPath) throw new Error("已切换到其他知识库。");
+      return new Uint8Array(bytes);
+    },
     async readActiveVault() {
       if (!activeVaultPath) throw new Error("尚未打开本地知识库。");
       return loadVault(activeVaultPath);

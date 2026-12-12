@@ -1,21 +1,28 @@
 import { buildVaultIndex, getNote } from "./indexer";
-import { noteLinkSpans, type NoteLinkSpan } from "./parser";
+import { notePreviewLinkSpans, type NoteLinkSpan } from "./parser";
 import { isMarkdownFile, normalizePath, pathStem } from "./path";
-import type { NoteFile } from "./types";
+import type { NoteFile, ParsedNote } from "./types";
 
 interface Replacement {
-  index: number;
+  link: NoteLinkSpan;
   target: string;
   start: number;
   end: number;
   text: string;
 }
 
-function relativePath(source: string, target: string): string {
+// Markdown images have no note.links entry and can disappear from preview after a move.
+function spansByStart(note: ParsedNote) {
+  return new Map(notePreviewLinkSpans(note).map(link => [link.start, link]));
+}
+
+function relativePath(link: NoteLinkSpan, source: string, target: string): string {
   const from = source.split("/").slice(0, -1);
   const to = target.split("/");
+  // Note lookup folds case, but preview must retain the exact attachment path.
+  const key = (part: string) => link.imagePath ? part : part.toLowerCase();
   let shared = 0;
-  while (shared < from.length && shared < to.length - 1 && from[shared].toLowerCase() === to[shared].toLowerCase()) {
+  while (shared < from.length && shared < to.length - 1 && key(from[shared]) === key(to[shared])) {
     shared++;
   }
   return "../".repeat(from.length - shared) + to.slice(shared).join("/");
@@ -34,7 +41,7 @@ function pathSpan(content: string, link: NoteLinkSpan) {
 
 function markdownPath(link: NoteLinkSpan, rawPath: string, source: string, target: string): string {
   const root = /^(?:[/\\]|%2f|%5c)/i.exec(rawPath)?.[0] ?? "";
-  let path = root ? target : relativePath(source, target);
+  let path = root ? target : relativePath(link, source, target);
   if (!root && link.target.startsWith("./") && !path.startsWith("../")) path = "./" + path;
 
   // A referrer move often changes only the prefix. Retain the original spelling at either end.
@@ -51,9 +58,10 @@ function wikiPath(link: NoteLinkSpan, source: string, target: string, ambiguous:
   let path = target;
   if (/^[/\\]/.test(link.raw)) {
     path = "/" + target;
-  } else if (/^\.{1,2}\//.test(link.target)) {
-    path = relativePath(source, target);
+  } else if (link.imagePath || /^\.{1,2}\//.test(link.target)) {
+    path = relativePath(link, source, target);
     if (!path.startsWith("../")) path = "./" + path;
+    if (link.imagePath) return path.replace(/[%\]]/g, encodeURIComponent);
   } else {
     const sibling = source.slice(0, source.lastIndexOf("/") + 1).toLowerCase() ===
       target.slice(0, target.lastIndexOf("/") + 1).toLowerCase();
@@ -103,7 +111,7 @@ export function planLinkedMove(files: NoteFile[], moves: { from: string; to: str
   const rules = new Map(moves.map(({ from, to }) => [normalizePath(from).replace(/\/$/, "").toLowerCase(), to]));
   const destinations = new Map<string, string>();
   const moved = files.map(file => {
-    const path = movedPath(file.path, rules);
+    const path = isMarkdownFile(file.path) ? movedPath(file.path, rules) : file.path;
     if (path !== file.path) destinations.set(normalizePath(file.path), path);
     return { ...file, path };
   });
@@ -120,23 +128,30 @@ export function planLinkedMove(files: NoteFile[], moves: { from: string; to: str
   let unresolved = 0;
   for (const [i, file] of moved.entries()) {
     const note = getNote(original, files[i].path);
-    if (!note?.links.length) continue;
+    if (!note || (!note.links.length && !destinations.has(note.path))) continue;
     const current = getNote(relocated, file.path);
     if (!current || collisions.has(current.path.toLowerCase())) {
       unresolved += note.links.filter(link => link.resolvedPath).length;
       continue;
     }
     const replacements: Replacement[] = [];
-    for (const [index, link] of noteLinkSpans(note).entries()) {
-      if (!link.resolvedPath) continue;
-      const target = destinations.get(link.resolvedPath) ?? link.resolvedPath;
-      if (collisions.has(target.toLowerCase())) {
-        unresolved++;
-        continue;
+    const currentLinks = spansByStart(current);
+    for (const link of notePreviewLinkSpans(note)) {
+      const existing = currentLinks.get(link.start);
+      let target = link.imagePath;
+      if (target) {
+        if (existing?.imagePath === target) continue;
+      } else {
+        if (!link.resolvedPath) continue;
+        target = destinations.get(link.resolvedPath) ?? link.resolvedPath;
+        if (collisions.has(target.toLowerCase())) {
+          unresolved++;
+          continue;
+        }
+        if (existing?.resolvedPath === target) continue;
       }
-      if (current.links[index]?.resolvedPath === target) continue;
       const { path, start, end } = pathSpan(file.content, link);
-      const text = getNote(relocated, target) && (link.type === "markdown"
+      const text = (link.imagePath || getNote(relocated, target)) && (link.type === "markdown"
         ? markdownPath(link, path, current.path, target)
         : wikiPath(link, current.path, target, ambiguous));
       if (!text) {
@@ -144,7 +159,7 @@ export function planLinkedMove(files: NoteFile[], moves: { from: string; to: str
         continue;
       }
 
-      replacements.push({ index, target, start, end, text });
+      replacements.push({ link, target, start, end, text });
     }
     if (replacements.length) {
       pending.set(i, replacements);
@@ -157,13 +172,17 @@ export function planLinkedMove(files: NoteFile[], moves: { from: string; to: str
   for (const [i, replacements] of pending) {
     const file = moved[i];
     const before = files[i].content;
-    const links = getNote(checked, file.path)?.links;
+    const note = getNote(checked, file.path);
     const originalLinks = getNote(original, files[i].path)!.links;
-    const safe = links?.length === originalLinks.length ? replacements.filter(({ index, target }) => {
-      const link = links[index];
-      const old = originalLinks[index];
-      return link.resolvedPath === target && link.type === old.type && link.alias === old.alias && link.heading === old.heading;
-    }) : [];
+    const links = note && note.links.length === originalLinks.length ? spansByStart(note) : undefined;
+    // Each earlier path edit shifts the next token in the reparsed text.
+    let offset = 0;
+    const safe = replacements.filter(({ link, target, start, end, text }) => {
+      const updated = links?.get(link.start + offset);
+      offset += text.length - (end - start);
+      return updated && (link.imagePath ? updated.imagePath : updated.resolvedPath) === target
+        && updated.type === link.type && updated.alias === link.alias && updated.heading === link.heading;
+    });
     if (safe.length !== replacements.length) {
       unresolved += replacements.length - safe.length;
       file.content = replacePaths(before, safe);

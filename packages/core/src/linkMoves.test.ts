@@ -1,8 +1,74 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildVaultIndex, planLinkedMove } from "./index";
+import { buildVaultIndex, notePreviewLinkSpans, planLinkedMove } from "./index";
 import * as indexer from "./indexer";
 
 describe("planLinkedMove", () => {
+  it("keeps Markdown images attached when a note has no indexed links", () => {
+    const before = "![alt](../assets/test%20a.jpg) ![](thumb.png)";
+    const after = "![alt](../../assets/test%20a.jpg) ![](../../Old/thumb.png)";
+    const path = "New/Sub/Index.md";
+    const attachment = { path: "Old/thumb.png", content: "" };
+    const plan = planLinkedMove([{ path: "Old/Index.md", content: before }, attachment], [{ from: "Old", to: "New/Sub" }]);
+    expect(plan.edits).toEqual([{ path, before, after }]);
+    expect(plan.files).toEqual([{ path, content: after }, attachment]);
+    expect(plan.unresolved).toBe(0);
+    const [note] = buildVaultIndex(plan.files).notes;
+    expect(note.links).toEqual([]);
+    expect(notePreviewLinkSpans(note).map(link => link.imagePath)).toEqual(["assets/test a.jpg", "Old/thumb.png"]);
+  });
+
+  it("keeps interleaved images, note links and incoming embeds when moving to the vault root", () => {
+    const before = "![alt](../assets/test%20a.jpg) [[./Topic#Part|read]] ![[./a.png|300]] ![](b.gif) ![[./Topic|card]]";
+    const after = "![alt](assets/test%20a.jpg) [[./Old/Topic#Part|read]] ![[./Old/a.png|300]] ![](Old/b.gif) ![[./Old/Topic|card]]";
+    const incoming = "![[Old/Index#Heading|preview]] [[Old/Topic]]";
+    const plan = planLinkedMove([
+      { path: "Old/Index.md", content: before },
+      { path: "Old/Topic.md", content: "" },
+      { path: "Other.md", content: incoming }
+    ], [{ from: "Old/Index.md", to: "Index.md" }]);
+    expect(plan.edits).toEqual([
+      { path: "Index.md", before, after },
+      { path: "Other.md", before: incoming, after: "![[/Index#Heading|preview]] [[Old/Topic]]" }
+    ]);
+    expect(plan.unresolved).toBe(0);
+    const index = buildVaultIndex(plan.files);
+    expect(index.backlinks.get("Index.md")).toMatchObject([{ source: "Other.md", type: "embed", heading: "Heading", alias: "preview" }]);
+    expect(notePreviewLinkSpans(index.noteByPath.get("index.md")!).map(link => link.imagePath ?? link.resolvedPath))
+      .toEqual(["assets/test a.jpg", "Old/Topic.md", "Old/a.png", "Old/b.gif", "Old/Topic.md"]);
+  });
+
+  it("leaves root Wiki images, still-valid paths, literals and rejected paths alone", () => {
+    const before = [
+      "---", "example: ![](a.jpg)", "---",
+      "![[a.png]] ![[assets/b.jpg|200]] ![[../assets/c.webp]] ![ok](../assets/%61.jpg)",
+      "`![](a.png)` <!-- ![[./b.png]] --> ![](../../outside.png) ![[../../outside.png]]",
+      "![](https://example.test/a.jpg) ![](%2Fa.png) ![[./.hidden/b.png]]"
+    ].join("\r\n");
+    const plan = planLinkedMove([{ path: "Old/Index.md", content: before }], [{ from: "Old", to: "New" }]);
+    expect(plan.files).toEqual([{ path: "New/Index.md", content: before }]);
+    expect(plan.edits).toEqual([]);
+    expect(plan.unresolved).toBe(0);
+  });
+
+  it("preserves the exact attachment directory and escaped Wiki filename", () => {
+    const plan = planLinkedMove([
+      { path: "Lab/Index.md", content: "![](a%20b.jpg) ![[./a%5D%25.png|300]]" }
+    ], [{ from: "Lab/Index.md", to: "lab/Sub/Index.md" }]);
+    expect(plan.files[0].content).toBe("![](../../Lab/a%20b.jpg) ![[../../Lab/a%5D%25.png|300]]");
+    expect(plan.unresolved).toBe(0);
+  });
+
+  it("rejects invalidated image previews without dropping a later Wiki repair", () => {
+    const before = "![](a.png) ![[./b.png|300]] [[./Topic|read]]";
+    const path = "Room%20B/Index.md";
+    const plan = planLinkedMove([
+      { path: "Old/Index.md", content: before },
+      { path: "Old/Topic.md", content: "" }
+    ], [{ from: "Old/Index.md", to: path }]);
+    expect(plan.edits).toEqual([{ path, before, after: "![](a.png) ![[./b.png|300]] [[../Old/Topic|read]]" }]);
+    expect(plan.unresolved).toBe(2);
+  });
+
   it("follows the old sibling through a move without redirecting namesakes or ambiguous links", () => {
     const files = [
       { path: "A/Index.md", content: "[[Topic#Part|read]] ![[A/Topic.md#^id|card]] [[B/Topic]] [[Title]]" },

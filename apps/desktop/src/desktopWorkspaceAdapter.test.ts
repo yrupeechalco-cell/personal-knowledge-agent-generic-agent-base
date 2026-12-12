@@ -42,6 +42,24 @@ describe("desktop workspace startup", () => {
     Object.values(windowControlMocks).forEach((mock) => mock.mockReset());
   });
 
+  it("reads vault images from the active local folder only, dropping stale replies", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    await expect(adapter.readVaultImage!("图.png")).rejects.toThrow();
+    expect(invokeMock).not.toHaveBeenCalled();
+    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce(snapshot());
+    await adapter.loadInitialVault();
+    invokeMock.mockResolvedValueOnce(new Uint8Array([137, 80]).buffer);
+    expect([...await adapter.readVaultImage!("assets/图.png")]).toEqual([137, 80]);
+    expect(invokeMock).toHaveBeenLastCalledWith("read_vault_image", { root: "A", path: "assets/图.png" });
+    let resolve!: (result: ArrayBuffer) => void;
+    invokeMock.mockImplementationOnce(() => new Promise<ArrayBuffer>((done) => { resolve = done; }));
+    const reading = adapter.readVaultImage!("图.png");
+    invokeMock.mockResolvedValueOnce("B").mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(undefined);
+    await adapter.openVault();
+    resolve(new ArrayBuffer(4));
+    await expect(reading).rejects.toThrow();
+  });
+
   it("selects original images only on an explicit model capability signal", async () => {
     const adapter = createDesktopWorkspaceAdapter();
     await adapter.selectAgentAttachments!();

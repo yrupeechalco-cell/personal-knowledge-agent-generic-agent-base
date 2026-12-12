@@ -33,6 +33,7 @@ mod vault_git;
 mod vault_ignore;
 #[cfg(test)]
 mod vault_ignore_tests;
+mod vault_image;
 mod vault_snapshot;
 
 use vault_ignore::Rules;
@@ -322,7 +323,8 @@ fn select_vault_dir() -> Result<Option<String>, String> {
     Ok(rfd::FileDialog::new()
         .set_title("选择知识库文件夹")
         .pick_folder()
-        .map(|path| path.to_string_lossy().to_string()))
+        .map(|path| path.to_string_lossy().to_string())
+        .inspect(|root| vault_image::ACCESS.select(root)))
 }
 
 #[tauri::command]
@@ -343,7 +345,7 @@ fn list_directory_read_only(
     root: String,
     path: String,
 ) -> Result<ReadOnlyDirectoryListing, String> {
-    list_directory_read_only_at(Path::new(&root), &path)
+    list_directory_read_only_at(Path::new(&root), &path).inspect(|_| vault_image::ACCESS.revoke())
 }
 
 #[tauri::command]
@@ -449,7 +451,9 @@ fn create_vault_dir(name: String) -> Result<Option<String>, String> {
     };
 
     let created = create_vault_dir_at(&parent, &name)?;
-    Ok(Some(created.to_string_lossy().to_string()))
+    let root = created.to_string_lossy().into_owned();
+    vault_image::ACCESS.select(&root);
+    Ok(Some(root))
 }
 
 #[tauri::command]
@@ -487,13 +491,13 @@ fn load_vault_notes(root: String) -> Result<Vec<NoteFile>, String> {
 
 #[tauri::command]
 fn load_vault_snapshot(root: String) -> Result<VaultSnapshot, String> {
-    let root_path = PathBuf::from(root);
+    let root_path = PathBuf::from(&root);
     let rules = Rules::load(&root_path)?;
     {
         let _write = note_write::lock()?;
         trash::purge_expired(&root_path, now_ms()?, &rules)?;
     }
-    VaultSnapshot::scan(&root_path, &rules)
+    VaultSnapshot::scan(&root_path, &rules).inspect(|_| vault_image::ACCESS.loaded(&root))
 }
 
 #[tauri::command]
@@ -522,6 +526,7 @@ fn scan_directory_structure_read_only(root: String) -> Result<ReadOnlyStructureS
 
     let folder_count = entries.iter().filter(|entry| entry.is_directory).count();
     let file_count = entries.len().saturating_sub(folder_count);
+    vault_image::ACCESS.revoke();
     Ok(ReadOnlyStructureScan {
         files: structure_entries_as_notes(&entries),
         folder_count,
@@ -993,6 +998,7 @@ pub fn run() {
             stop_vault_watcher,
             load_vault_notes,
             load_vault_snapshot,
+            vault_image::read_vault_image,
             load_canvas_document,
             save_canvas_document,
             scan_directory_structure_read_only,
