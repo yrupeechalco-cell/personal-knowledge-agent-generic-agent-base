@@ -6,6 +6,8 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "{count}/{total} 项已填写": "{count}/{total} fields completed",
+  "以下字段已在别处更新，保存将使用你的输入：{fields}": "These fields changed elsewhere. Saving will use your input: {fields}",
   "原文已变化，请重新提取标签。": "The document changed. Extract tags again.",
   "原文已变化，请重新生成提案。": "The original text changed. Generate a new proposal.",
   "请等待当前会话完成。": "Wait for this conversation to finish.",

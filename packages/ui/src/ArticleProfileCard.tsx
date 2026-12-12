@@ -1,6 +1,6 @@
 import {
   articleProfileFromNote,
-  formatProfileDate,
+  type ArticleProfileField,
   type EditableArticleProfile,
   type ParsedNote
 } from "@knowledge-agent/core";
@@ -16,7 +16,7 @@ import {
   UserRound,
   X
 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useLocalization } from "./localization";
 
 export interface ArticleProfileCardProps {
@@ -25,8 +25,10 @@ export interface ArticleProfileCardProps {
   onSave?(profile: EditableArticleProfile): void;
 }
 
+type ProfileEdits = Partial<Record<ArticleProfileField, { original: string; value: string }>>;
+
 const PROFILE_FIELDS: Array<{
-  field: keyof EditableArticleProfile;
+  field: ArticleProfileField;
   label: string;
   placeholder: string;
   icon: ReactNode;
@@ -39,99 +41,147 @@ const PROFILE_FIELDS: Array<{
   { field: "published", label: "发布日期", placeholder: "YYYY-MM-DD", icon: <CalendarDays /> }
 ];
 
-export function ArticleProfileCard({
-  note,
-  readOnly = false,
-  onSave
-}: ArticleProfileCardProps) {
-  const { runtime, t } = useLocalization();
-  const profile = useMemo(() => articleProfileFromNote(note), [note]);
-  const editableProfile = useMemo<EditableArticleProfile>(() => ({
-    summary: profile.summary,
-    documentType: profile.documentType,
-    category: profile.category,
-    source: profile.source,
-    author: profile.author,
-    created: profile.created,
-    published: profile.published
-  }), [profile]);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<EditableArticleProfile>(editableProfile);
+const ALL_FIELDS = [{ field: "summary", label: "一句话简介" }, ...PROFILE_FIELDS] as const;
+
+export function ArticleProfileCard({ note, readOnly, onSave }: ArticleProfileCardProps) {
+  const save = readOnly ? undefined : onSave;
+  return <ProfileSession key={`${note.path}:${Boolean(save)}`} note={note} onSave={save} />;
+}
+
+function ProfileSession({ note, onSave }: ArticleProfileCardProps) {
+  const { t } = useLocalization();
+  const { keywords, ...profile } = useMemo(() => articleProfileFromNote(note), [note]);
+  const [edits, setEdits] = useState<ProfileEdits | null>(null);
+  const editing = edits !== null;
+  const formId = useId();
+  const counterId = useId();
+  const editButton = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
   const fallbackSummary = note.excerpt || t("尚未填写一句话简介。");
-  const completedFields = Object.values(editableProfile).filter((value) => value.trim()).length;
+
+  // Only overlay local changes. Untouched fields must follow same-note updates.
+  const draft = { ...profile };
+  const merged = { ...profile };
+  const conflicts: string[] = [];
+  let rebased: ProfileEdits | undefined;
+  let changed = false;
+  for (const { field, label } of ALL_FIELDS) {
+    const edit = edits?.[field];
+    if (!edit) continue;
+    const value = edit.value.trim();
+    const updated = profile[field] !== edit.original;
+    // Drop converged or whitespace-only edits so they cannot mask future updates.
+    if (updated && (value === profile[field] || value === edit.original)) {
+      rebased ??= { ...edits };
+      delete rebased[field];
+      continue;
+    }
+    draft[field] = edit.value;
+    if (value === profile[field]) continue;
+    merged[field] = value;
+    changed = true;
+    if (updated) conflicts.push(t(label));
+  }
+  if (rebased) setEdits(rebased);
+  const completedFields = Object.values(merged).filter(Boolean).length;
 
   useEffect(() => {
-    if (editing) return;
-    setDraft(editableProfile);
-  }, [editableProfile, editing, note.path]);
+    if (wasEditing.current && !editing) editButton.current?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
 
-  function beginEditing() {
-    setDraft({
-      ...editableProfile,
-      summary: editableProfile.summary || note.excerpt,
-      created: editableProfile.created || formatProfileDate(new Date()),
-      documentType: editableProfile.documentType || "笔记"
-    });
-    setEditing(true);
-  }
-
-  function cancelEditing() {
-    setDraft(editableProfile);
-    setEditing(false);
+  function changeField(field: ArticleProfileField, value: string) {
+    const next = { ...edits };
+    if (value === profile[field]) delete next[field];
+    else next[field] = { original: profile[field], value };
+    setEdits(next);
   }
 
   function commit() {
-    onSave?.(draft);
-    setEditing(false);
+    if (!editing || !onSave || !changed) return;
+    onSave(merged);
+    setEdits(null);
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (!editing || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const submit = event.key === "Enter" && (event.ctrlKey || event.metaKey);
+    if (!submit && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (submit) commit();
+    else setEdits(null);
   }
 
   return (
-    <section className={`article-profile${editing ? " editing" : ""}`} aria-label={t("文章资料卡")}>
+    <section className={`article-profile${editing ? " editing" : ""}`} aria-label={t("文章资料卡")} onKeyDown={handleKeyDown}>
       <header className="article-profile-header">
         <div>
           <strong>{t("文章资料卡")}</strong>
-          <span>{runtime(`${completedFields}/7 项已填写`)}</span>
+          <span>{t("{count}/{total} 项已填写", { count: completedFields, total: ALL_FIELDS.length })}</span>
         </div>
-        {!readOnly && onSave ? (
+        {onSave ? (
           <div className="article-profile-actions">
             {editing ? (
               <>
-                <button aria-label={t("取消编辑资料卡")} onClick={cancelEditing} title={t("取消")} type="button"><X /></button>
-                <button aria-label={t("保存资料卡")} className="primary" onClick={commit} title={t("保存资料卡")} type="button"><Check /></button>
+                <button aria-keyshortcuts="Escape" aria-label={t("取消编辑资料卡")} onClick={() => setEdits(null)} title={t("取消")} type="button"><X /></button>
+                <button
+                  aria-keyshortcuts="Control+Enter Meta+Enter"
+                  aria-label={t("保存资料卡")}
+                  className="primary"
+                  disabled={!changed}
+                  form={formId}
+                  style={changed ? undefined : { cursor: "not-allowed", opacity: 0.5 }}
+                  title={t("保存资料卡")}
+                  type="submit"
+                ><Check /></button>
               </>
             ) : (
-              <button aria-label={t("编辑资料卡")} onClick={beginEditing} title={t("编辑资料卡")} type="button"><PencilLine /></button>
+              <button aria-label={t("编辑资料卡")} onClick={() => setEdits({})} ref={editButton} title={t("编辑资料卡")} type="button"><PencilLine /></button>
             )}
           </div>
         ) : null}
       </header>
 
       {editing ? (
-        <div className="article-profile-form">
+        <form
+          className="article-profile-form"
+          id={formId}
+          onSubmit={(event) => {
+            event.preventDefault();
+            commit();
+          }}
+        >
+          {conflicts.length > 0 ? (
+            <small role="status">{t("以下字段已在别处更新，保存将使用你的输入：{fields}", { fields: conflicts.join(", ") })}</small>
+          ) : null}
           <label className="article-summary-field">
             <span>{t("一句话简介")}</span>
             <textarea
+              aria-describedby={counterId}
+              aria-label={t("一句话简介")}
+              autoFocus
               maxLength={240}
-              onChange={(event) => setDraft((current) => ({ ...current, summary: event.target.value }))}
+              onChange={(event) => changeField("summary", event.currentTarget.value)}
               placeholder={t("用一句话说明这篇资料解决了什么问题或提供了什么价值")}
               rows={2}
               value={draft.summary}
             />
-            <small>{draft.summary.length}/240</small>
+            <small id={counterId}>{draft.summary.length}/240</small>
           </label>
           <div className="article-profile-grid">
             {PROFILE_FIELDS.map((item) => (
               <label key={item.field}>
                 <span>{item.icon}{t(item.label)}</span>
                 <input
-                  onChange={(event) => setDraft((current) => ({ ...current, [item.field]: event.target.value }))}
+                  onChange={(event) => changeField(item.field, event.currentTarget.value)}
                   placeholder={t(item.placeholder)}
                   value={draft[item.field]}
                 />
               </label>
             ))}
           </div>
-        </div>
+        </form>
       ) : (
         <>
           <p className={profile.summary ? "article-profile-summary" : "article-profile-summary derived"}>
@@ -151,10 +201,10 @@ export function ArticleProfileCard({
       <div className="article-profile-keywords">
         <span><Tags />{t("关键词")}</span>
         <div>
-          {profile.keywords.length > 0
-            ? profile.keywords.slice(0, 8).map((tag) => <b key={tag}>#{tag}</b>)
+          {keywords.length > 0
+            ? keywords.slice(0, 8).map((tag) => <b key={tag}>#{tag}</b>)
             : <em>{t("在下方标签体系中添加关键词")}</em>}
-          {profile.keywords.length > 8 ? <small>+{profile.keywords.length - 8}</small> : null}
+          {keywords.length > 8 ? <small>+{keywords.length - 8}</small> : null}
         </div>
       </div>
     </section>
