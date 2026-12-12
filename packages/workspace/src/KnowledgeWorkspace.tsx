@@ -556,8 +556,32 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [agentKeyDialogDismissed, setAgentKeyDialogDismissed] = useState(false);
   const [status, setStatus] = useState("尚未连接知识库。请选择一个 Markdown 文件夹开始使用。");
   const [sourceSafety, setSourceSafety] = useState(initialVault.safetyManifest);
-  const [leftVisible, setLeftVisible] = useState(true);
-  const [agentPanelMode, setAgentPanelMode] = useState<AgentPanelMode>("hidden");
+  const [desktopLeft, setDesktopLeft] = useState(true);
+  const [desktopAgent, setDesktopAgent] = useState<AgentPanelMode>("hidden");
+  const [compact, setCompact] = useState(() => window.innerWidth <= 760);
+  const [drawer, setDrawer] = useState<"files" | "agent" | null>(null);
+  const leftVisible = compact ? drawer === "files" : desktopLeft;
+  const agentPanelMode = compact ? (drawer === "agent" ? "docked" : "hidden") : desktopAgent;
+
+  function setLeftVisible(visible: boolean) {
+    if (window.innerWidth > 760) setDesktopLeft(visible);
+    else setDrawer(visible ? "files" : null);
+  }
+
+  function setAgentPanelMode(mode: AgentPanelMode) {
+    if (window.innerWidth > 760) setDesktopAgent(mode);
+    else setDrawer(mode === "docked" ? "agent" : null);
+  }
+
+  useEffect(() => {
+    function onResize() {
+      const narrow = window.innerWidth <= 760;
+      setCompact(narrow);
+      if (!narrow) setDrawer(null);
+    }
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
   const [noteFilter, setNoteFilter] = useState("");
   const [selectedTag, setSelectedTag] = useState("");
   const [launcherOpen, setLauncherOpen] = useState(false);
@@ -1010,6 +1034,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
       if (event.isComposing || appSettingsOpen || switchingRef.current) return;
+      if (event.key === "Escape" && drawer && !launcherOpen && !storageOpen && !treeContextMenu && !changesOpen) {
+        setDrawer(null);
+        return;
+      }
       const shortcut = shortcutFromKeyboardEvent(event);
       if (!shortcut) return;
       const commandId = shortcutCommandFor(shortcut, shortcutMap);
@@ -2205,13 +2233,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     });
   }
 
-  function navigateToHeading(item: NoteOutlineItem) {
-    if (!currentNote) return;
-    openNoteTab(currentNote.path);
+  function navigateToHeading(item: NoteOutlineItem, note = currentNote) {
+    if (!note) return;
+    openNoteTab(note.path);
     requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (currentPathRef.current !== note.path) return;
       const textarea = document.querySelector<HTMLTextAreaElement>(".note-editor .markdown-input");
       if (textarea) {
-        const lines = currentNote.content.split(/\r?\n/);
+        const lines = note.content.split(/\r?\n/);
         const offset = lines.slice(0, item.line - 1).reduce((total, line) => total + line.length + 1, 0);
         textarea.focus();
         textarea.setSelectionRange(offset, offset + (lines[item.line - 1]?.length ?? 0));
@@ -2219,7 +2248,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         textarea.scrollTop = Math.max(0, (item.line - 3) * lineHeight);
         return;
       }
-      document.querySelector<HTMLElement>(`[data-outline-line="${item.line}"]`)?.scrollIntoView({
+      document.querySelector<HTMLElement>(`[data-outline-line="${item.line}"]`)?.scrollIntoView?.({
         behavior: "smooth",
         block: "start"
       });
@@ -2681,7 +2710,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function focusAgent() {
-    if (agentPanelMode === "hidden") setAgentPanelMode("docked");
+    setAgentPanelMode("docked");
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".agent-console textarea")?.focus());
   }
 
@@ -2851,10 +2880,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         if (centerMode === "edit") setEditorMode((mode) => (mode === "edit" ? "preview" : "edit"));
         break;
       case "toggle-left":
-        setLeftVisible((visible) => !visible);
+        setLeftVisible(!leftVisible);
         break;
       case "toggle-agent":
-        setAgentPanelMode((mode) => (mode === "hidden" ? "docked" : "hidden"));
+        setAgentPanelMode(agentPanelMode === "hidden" ? "docked" : "hidden");
         break;
       case "new-agent-session":
         createAgentSession();
@@ -3079,8 +3108,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function restoreWorkspaceLayout(layout: WorkspaceLayoutSnapshot) {
     setLeftWidth(layout.leftWidth);
     setAgentWidth(layout.agentWidth);
-    setLeftVisible(layout.leftVisible);
-    setAgentPanelMode(layout.agentVisible ? "docked" : "hidden");
+    if (compact) setDrawer(layout.agentVisible ? "agent" : layout.leftVisible ? "files" : null);
+    else {
+      setDesktopLeft(layout.leftVisible);
+      setDesktopAgent(layout.agentVisible ? "docked" : "hidden");
+    }
     setGraphPerspective(layout.graphPerspective);
     switch (layout.centerMode) {
       case "canvas":
@@ -3273,6 +3305,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function openNoteTab(path: string) {
+    if (window.innerWidth <= 760) setDrawer(null);
     const id = tabIdForPath(path);
     setWorkspaceTabs((current) => (current.some((tab) => tab.id === id) ? current : [...current, { id, mode: "edit", path }]));
     setActiveTabId(id);
@@ -3282,6 +3315,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function activateTab(tab: WorkspaceTab) {
+    setDrawer(null);
     setActiveTabId(tab.id);
     setCenterMode(tab.mode);
     if (tab.path) setCurrentPath(tab.path);
@@ -3712,7 +3746,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       >
         <div className="chrome-left">
           <IconButton active={leftVisible} label={t("切换侧栏")} onClick={() => {
-            setLeftVisible((visible) => !visible);
+            setLeftVisible(!leftVisible);
           }}>
             <PanelLeft />
           </IconButton>
@@ -3918,7 +3952,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         sourceName={sourceName}
       />
 
-      <aside className="vault-ribbon" aria-label={t("工具栏")}>
+      <aside className="vault-ribbon" aria-label={t("工具栏")} onClickCapture={() => setDrawer(null)}>
         <IconButton
           active={launcherOpen && launcherMode === "commands"}
           label={t("命令面板")}
@@ -3942,13 +3976,17 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           <Trash2 />
         </IconButton>
         <div className="ribbon-spacer" />
-        <IconButton active={agentPanelMode !== "hidden"} label={t("智能体")} onClick={focusAgent}>
+        <IconButton active={agentPanelMode !== "hidden"} label={t("智能体")} onClick={drawer === "agent" ? () => setDrawer(null) : focusAgent}>
           <Bot />
         </IconButton>
         <IconButton active={appSettingsOpen} label={t("设置")} onClick={() => openAppSettings("general")}>
           <Settings />
         </IconButton>
       </aside>
+
+      {compact && drawer ? (
+        <button className="drawer-dismiss" type="button" aria-label={t("收起侧栏")} onClick={() => setDrawer(null)} />
+      ) : null}
 
       <aside className="left-rail">
         <div className="rail-toolbar">
@@ -4302,6 +4340,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           )
         ) : (
           <NoteEditor
+            index={index}
             miniGraph={currentNoteGraph}
             mode={isReadOnlyContent ? "preview" : editorMode}
             note={currentNote}
@@ -4309,10 +4348,16 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             onExtractTags={isReadOnlyContent ? undefined : (granularity) => void extractCurrentNoteTags(granularity)}
             onModeChange={isReadOnlyContent ? () => undefined : setEditorMode}
             onProfileSave={isReadOnlyContent ? undefined : updateCurrentArticleProfile}
-            onSelectGraphNode={selectNote}
+            onSelectGraphNode={(path, heading) => {
+              const target = getNote(index, path);
+              const item = target && heading
+                ? buildNoteOutline(target.content).find((entry) => entry.text === heading)
+                : undefined;
+              if (target && item) navigateToHeading(item, target);
+              else selectNote(path);
+            }}
             onTagsChange={isReadOnlyContent ? undefined : updateCurrentNoteTags}
             readOnly={isReadOnlyContent}
-            resolveNote={(target) => resolveIndexedNote(index, target)}
             tagExtracting={tagExtractingPath === currentNote?.path}
           />
         )}

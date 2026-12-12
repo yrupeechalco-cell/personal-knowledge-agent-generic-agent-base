@@ -155,4 +155,36 @@ describe("desktop persistence boundaries", () => {
     switchVault();
     await waitFor(() => expect(loadCanvasDocument).toHaveBeenCalledTimes(2));
   });
+
+  it("opens narrow workspaces with the sidebar tucked away and restores the user's desktop layout", async () => {
+    const width = window.innerWidth;
+    const resize = (value: number) => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value });
+      fireEvent(window, new Event("resize"));
+    };
+    try {
+      resize(390);
+      const { container } = render(<KnowledgeWorkspace adapter={{
+        canOpenVault: true, loadInitialVault: () => vault("compact"), openVault: async () => vault("compact")
+      }} />);
+      const sidebar = screen.getByRole("button", { name: "切换侧栏" });
+      const isHidden = () => container.querySelector(".obsidian-shell")!.classList.contains("left-collapsed");
+      expect(isHidden()).toBe(true);
+      fireEvent.click(sidebar);
+      expect(isHidden()).toBe(false);
+      fireEvent.click(await screen.findByTitle("A.md"));
+      expect(isHidden()).toBe(true);
+      fireEvent.click(sidebar);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(isHidden()).toBe(true);
+      resize(1400);
+      expect(isHidden()).toBe(false);
+      fireEvent.click(sidebar);
+      resize(520);
+      resize(1024);
+      expect(isHidden()).toBe(true);
+    } finally {
+      resize(width);
+    }
+  });
 });

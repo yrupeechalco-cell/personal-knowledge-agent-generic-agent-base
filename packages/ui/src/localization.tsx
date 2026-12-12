@@ -6,6 +6,7 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "收起侧栏": "Close sidebar",
   "关系列表": "Relationship list",
   "三维图谱": "3D map",
   "重试三维图谱": "Retry 3D map",
