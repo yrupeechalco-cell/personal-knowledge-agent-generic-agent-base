@@ -4758,6 +4758,31 @@ body.resizing-columns {
   background: var(--light-accent-soft, #37323f);
 }
 .note-details { flex: none; min-width: 0; }
+.note-editor[data-reading="false"] .note-header {
+  padding-top: 16px;
+}
+.note-editor[data-reading="false"] .note-header h1,
+.note-editor[data-reading="false"] .note-header p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-editor[data-reading="false"] .note-header h1 {
+  font-size: 21px;
+  margin-bottom: 6px;
+}
+.note-editor[data-reading="false"] .mini-graph-panel {
+  flex-basis: clamp(88px, 16vh, 150px);
+  min-height: 0;
+}
+.obsidian-shell.theme-light .note-tag-cloud-title strong {
+  color: var(--light-text);
+}
+.obsidian-shell.theme-light .note-tag-cloud-title span,
+.obsidian-shell.theme-light .note-reading-metrics,
+.obsidian-shell.theme-light .note-header .note-heading-block p {
+  color: #666673;
+}
 .note-editor[data-reading="true"] .markdown-preview {
   flex: 1 0 auto;
   overflow: visible;

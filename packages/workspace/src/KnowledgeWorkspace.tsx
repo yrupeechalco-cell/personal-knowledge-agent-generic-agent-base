@@ -47,6 +47,7 @@ import {
   KnowledgeCanvas,
   readStoredCanvas,
   NoteEditor,
+  type NotePosition,
   StarGraph,
   useLocalization,
   type CanvasSaveState,
@@ -374,6 +375,7 @@ export interface KnowledgeWorkspaceAdapter {
   createWordDocumentOnDesktop?(request: WordDocumentRequest): Promise<WordDocumentResult>;
   watchVault?(onChange: (vault: LoadedVault, changedPaths: string[]) => void, onError?: (error: unknown) => void): Promise<() => void> | (() => void);
   readActiveVault?(): Promise<LoadedVault>;
+  readVaultImage?(path: string): Promise<Uint8Array>;
   writeChanges?(changes: DraftChange[]): Promise<WriteChangesResult>;
   moveNotes?(moves: PathMove[], edits?: ReviewedMove["edits"]): Promise<WriteChangesResult>;
   listTrashEntries?(): Promise<TrashEntry[]> | TrashEntry[];
@@ -617,6 +619,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sourceRevision = useRef(0);
   const [loadedSourceId, setLoadedSourceId] = useState(0);
+  const notePositions = useMemo(() => new Map<string, NotePosition>(), [loadedSourceId]);
+  useEffect(() => {
+    const open = new Set(workspaceTabs.map((tab) => tab.path));
+    for (const path of notePositions.keys()) if (!open.has(path)) notePositions.delete(path);
+  }, [notePositions, workspaceTabs]);
   const tagMapMemory = useMemo<import("./TagKnowledgeMap").TagMapMemory>(() => ({}), [loadedSourceId]);
   const switchingRef = useRef(false);
   const currentPathRef = useRef(currentPath);
@@ -3009,7 +3016,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         openTrashTab();
         break;
       case "toggle-editor":
-        if (centerMode === "edit") setEditorMode((mode) => (mode === "edit" ? "preview" : "edit"));
+        if (centerMode === "edit" && !isReadOnlyContent) {
+          setEditorMode((mode) => (mode === "edit" ? "preview" : "edit"));
+          if (editorMode === "preview") requestAnimationFrame(() => {
+            document.querySelector<HTMLTextAreaElement>(".note-editor .markdown-input")?.focus({ preventScroll: true });
+          });
+        }
         break;
       case "toggle-left":
         setLeftVisible(!leftVisible);
@@ -4668,6 +4680,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           )
         ) : (
           <NoteEditor
+            key={loadedSourceId}
+            positions={notePositions}
             index={index}
             miniGraph={currentNoteGraph}
             mode={isReadOnlyContent ? "preview" : editorMode}

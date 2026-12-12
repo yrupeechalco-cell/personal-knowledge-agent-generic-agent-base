@@ -7,6 +7,8 @@ import {
   type VaultIndex
 } from "@knowledge-agent/core";
 import {
+  useCallback,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,7 +28,19 @@ import {
 } from "./markdownPreview";
 import { renderBlocks, renderInlineMarkdownNodes, safeFootnoteId, type InlinePreviewOptions } from "./MarkdownBlocks";
 
+export interface NotePosition {
+  readingTop?: number;
+  editing?: {
+    top: number;
+    scroll: number;
+    start: number;
+    end: number;
+    direction: HTMLTextAreaElement["selectionDirection"];
+  };
+}
+
 export interface NoteEditorProps {
+  positions?: Map<string, NotePosition>;
   note?: ParsedNote;
   index?: VaultIndex;
   miniGraph?: NoteGraph;
@@ -96,6 +110,7 @@ const SLASH_COMMANDS: SlashCommandDefinition[] = [
 ];
 
 export function NoteEditor({
+  positions,
   note,
   index,
   miniGraph,
@@ -113,7 +128,10 @@ export function NoteEditor({
   const { t } = useLocalization();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lineEndings = useRef(new WeakMap<HTMLTextAreaElement, LineEndingHistory>());
-  const [detailsOpen, setDetailsOpen] = useState(true);
+  const viewerRef = useRef<HTMLElement>(null);
+  const panelMode = mode === "edit" && !readOnly ? "edit" : "preview";
+  const [details, setDetails] = useState({ edit: false, preview: true });
+  const detailsOpen = details[panelMode];
   const [graphOpen, setGraphOpen] = useState(true);
   const [caret, setCaret] = useState(-1);
   const [composing, setComposing] = useState(false);
@@ -134,6 +152,54 @@ export function NoteEditor({
     [slashMatch?.query]
   );
   const showSlashMenu = Boolean(slashMatch && slashKey !== dismissedSlash && matchingSlashCommands.length > 0);
+
+  // Ref detachment runs before the browser drops the old layout. Reading
+  // scrollTop later in a parent effect cleanup returns zero in Chromium.
+  const attachArticle = useCallback((article: HTMLElement | null) => {
+    if (!article || !note || !positions) return;
+    const path = note.path;
+    return () => {
+      const position = positions.get(path) ?? {};
+      position.readingTop = article.parentElement?.scrollTop ?? 0;
+      positions.set(path, position);
+    };
+  }, [note?.path, positions]);
+  const attachEditor = useCallback((input: HTMLTextAreaElement | null) => {
+    textareaRef.current = input;
+    if (!input || !note || !positions) return;
+    const path = note.path;
+    return () => {
+      const position = positions.get(path) ?? {};
+      position.editing = {
+        top: input.closest(".note-editor")?.scrollTop ?? 0, scroll: input.scrollTop,
+        start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection
+      };
+      positions.set(path, position);
+      textareaRef.current = null;
+    };
+  }, [note?.path, positions]);
+
+  // Restore only DOM offsets. Explicit line navigation runs after this layout pass.
+  useLayoutEffect(() => {
+    const viewer = viewerRef.current;
+    const input = textareaRef.current;
+    if (!viewer || !note) return;
+    const path = note.path;
+    const saved = positions?.get(path);
+    setCaret(-1);
+    setComposing(false);
+    setDismissedSlash("");
+    if (input) {
+      const active = document.activeElement;
+      if (!active || active === document.body || viewer.contains(active)) input.focus({ preventScroll: true });
+      const edit = saved?.editing;
+      input.setSelectionRange(edit?.start ?? 0, edit?.end ?? 0, edit?.direction);
+      input.scrollTop = edit?.scroll ?? 0;
+      viewer.scrollTop = edit?.top ?? 0;
+    } else {
+      viewer.scrollTop = saved?.readingTop ?? 0;
+    }
+  }, [note?.path, panelMode, positions]);
 
   if (!note) {
     return <main className="note-editor empty">{t("选择一篇笔记开始。")}</main>;
@@ -227,7 +293,7 @@ export function NoteEditor({
   }
 
   return (
-    <main className="note-editor" data-reading={mode === "preview" || readOnly} key={note.path}>
+    <main className="note-editor" data-reading={panelMode === "preview"} key={note.path} ref={viewerRef}>
       <header className="note-header">
         <div className="note-heading-block">
           <h1>{note.title}</h1>
@@ -243,7 +309,7 @@ export function NoteEditor({
             aria-expanded={detailsOpen}
             aria-label={detailsOpen ? t("收起资料和标签") : t("展开资料和标签")}
             className="note-view-toggle"
-            onClick={() => setDetailsOpen((open) => !open)}
+            onClick={() => setDetails((prev) => ({ ...prev, [panelMode]: !prev[panelMode] }))}
             title={detailsOpen ? t("收起资料和标签") : t("展开资料和标签")}
             type="button"
           >
@@ -302,7 +368,7 @@ export function NoteEditor({
             onKeyUp={(event) => updateCaret(event.currentTarget)}
             onPaste={(event) => handleLeadingBom(event, event.clipboardData.getData("text/plain"))}
             onSelect={(event) => updateCaret(event.currentTarget)}
-            ref={textareaRef}
+            ref={attachEditor}
             value={value}
           />
           {showSlashMenu ? (
@@ -331,7 +397,7 @@ export function NoteEditor({
           ) : null}
         </div>
       ) : (
-        <article className="markdown-preview">
+        <article className="markdown-preview" ref={attachArticle}>
           {renderPreview({
             note, index, onSelectGraphNode, resolveNote, t,
             onToggleTask: readOnly ? undefined : (offset, checked) => {

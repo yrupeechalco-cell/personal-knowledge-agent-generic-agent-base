@@ -31,6 +31,55 @@ function renderStudyNote(lines: string[]) {
 }
 
 describe("Markdown study notes", () => {
+  it("defaults to more space for writing and remembers independent reader and editor preferences", () => {
+    const props = { note: parseNote({ path: "Study.md", content: "# Lesson\nEssay" }), onChange: vi.fn(), onModeChange: vi.fn() };
+    const { rerender } = render(<NoteEditor {...props} mode="preview" />);
+    const field = () => document.querySelector<HTMLElement>(".note-details")!;
+    expect(field().hidden).toBe(false);
+    rerender(<NoteEditor {...props} mode="edit" />);
+    expect(field().hidden).toBe(true);
+    expect(document.activeElement).toBe(screen.getByLabelText("Markdown 编辑器"));
+    fireEvent.click(screen.getByRole("button", { name: "展开资料和标签" }));
+    rerender(<NoteEditor {...props} mode="preview" />);
+    fireEvent.click(screen.getByRole("button", { name: "收起资料和标签" }));
+    rerender(<NoteEditor {...props} mode="edit" />);
+    expect(field().hidden).toBe(false);
+    rerender(<NoteEditor {...props} mode="preview" />);
+    expect(field().hidden).toBe(true);
+  });
+
+  it("returns to each note's own selection and scroll without stealing focus from an active search", () => {
+    const positions = new Map();
+    const props = { positions, onChange: vi.fn(), onModeChange: vi.fn() };
+    const a = parseNote({ path: "A.md", content: "# Long\nStudy notes\n".repeat(20) });
+    const b = parseNote({ path: "B.md", content: "Study notes" });
+    const show = (note: typeof a, mode: "edit" | "preview") => (
+      <><input aria-label="find" /><NoteEditor {...props} mode={mode} note={note} /></>
+    );
+    const { rerender } = render(show(a, "preview"));
+    const viewer = () => document.querySelector<HTMLElement>(".note-editor")!;
+    const input = () => document.querySelector<HTMLTextAreaElement>(".markdown-input")!;
+    viewer().scrollTop = 215;
+    rerender(show(a, "edit"));
+    expect(viewer().scrollTop).toBe(0);
+    input().setSelectionRange(40, 52, "backward");
+    input().scrollTop = 340;
+    const find = screen.getByLabelText("find");
+    find.focus();
+    rerender(show(b, "edit"));
+    expect(document.activeElement).toBe(find);
+    expect(input().scrollTop).toBe(0);
+    rerender(show(a, "preview"));
+    expect(viewer().scrollTop).toBe(215);
+    rerender(show(a, "edit"));
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection, input().scrollTop])
+      .toEqual([40, 52, "backward", 340]);
+    expect(document.activeElement).toBe(find);
+    rerender(<NoteEditor {...props} positions={new Map()} mode="edit" note={a} />);
+    expect(input().scrollTop).toBe(0);
+    expect(input().selectionStart).toBe(0);
+  });
+
   it("can collapse the article details and mini graph without losing in-progress profile edits", () => {
     const note = parseNote({ path: "Study.md", content: "# Lesson\nEssay" });
     render(<NoteEditor mode="preview" note={note} onChange={vi.fn()} onModeChange={vi.fn()}
