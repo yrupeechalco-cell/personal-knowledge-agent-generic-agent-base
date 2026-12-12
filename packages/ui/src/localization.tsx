@@ -6,6 +6,21 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "GitHub 仓库地址格式不正确。": "Invalid GitHub repository URL.",
+  "当前只支持 github.com 的公开仓库。": "Only public repositories on github.com are supported.",
+  "请填写仓库首页地址，例如 https://github.com/owner/repo。": "Enter the repository homepage, e.g. https://github.com/owner/repo.",
+  "GitHub 仓库名称包含不支持的字符。": "The GitHub repository name has unsupported characters.",
+  "GitHub 匿名 API 请求已被限流。": "GitHub's anonymous request limit has been reached. Try again later.",
+  "GitHub 返回的仓库文件树不完整。": "GitHub returned an incomplete file tree.",
+  "没有找到这个公开仓库。请检查地址；私有仓库在未登录时也会返回 404。": "Repository not found. Check the URL and make sure the repository is public.",
+  "这个仓库不是公开仓库；Web 只读入口不会请求私人仓库权限。": "This repository is not public. The web reader does not request private access.",
+  "GitHub 没有返回仓库默认分支。": "GitHub did not return a default branch.",
+  "GitHub 没有返回默认分支的有效提交。": "GitHub did not return a valid commit for the default branch.",
+  "仓库文件树超过 GitHub 递归接口上限，当前版本不会读取不完整的知识库。": "The file tree exceeds GitHub’s response limit. No partial knowledge base was opened.",
+  "公开知识库清单包含无效文件记录。": "The repository manifest contains an invalid entry.",
+  "GitHub 返回的文件清单超过网页端读取上限。": "The file manifest exceeds the web reader's size limit.",
+  "公开知识库的 .knowledge-agent-vault.json 不是有效 JSON。": "The repository manifest is not valid JSON.",
+  "公开知识库的 .knowledge-agent-vault.json 格式不受支持。": "The repository manifest has an unsupported format.",
   "导出画布副本": "Download a canvas copy",
   "导出副本": "Export copy",
   "重新载入画布": "Reload canvas",
@@ -859,9 +874,21 @@ export function translateText(source: string, locale: AppLocale, values?: Transl
 }
 
 export function translateRuntimeText(source: string, locale: AppLocale): string {
-  if (locale !== "en" || !source) return source;
+  if (locale === "zh-CN") {
+    if (source === "hidden or non-regular file") return "隐藏文件或非常规文件";
+    if (source === "environment secret file") return "环境密钥文件";
+    return source.replace(/^blocked directory: /, "已排除目录：")
+      .replace(/^hidden directory or file: /, "隐藏目录或文件：")
+      .replace(/^sensitive keyword: /, "敏感关键词：");
+  }
+  if (!source) return source;
   const exact = ENGLISH_MESSAGES[source];
   if (exact) return exact;
+
+  const githubError = "GitHub 公开库读取失败：";
+  if (source.startsWith(githubError)) {
+    return "Could not read the public GitHub repository: " + translateRuntimeText(source.slice(githubError.length), locale);
+  }
 
   const role = /^(问题|证据|决策|成果|参考)；被 (\d+) 篇文档引用，链接到 (\d+) 篇文档。$/.exec(source);
   if (role) return translateText(role[1], locale) + " · Incoming articles: " + role[2] + " · Outgoing articles: " + role[3];
@@ -875,7 +902,17 @@ export function translateRuntimeText(source: string, locale: AppLocale): string 
     [/^已以只读方式打开 (.+)。点击文件夹继续浏览，点击文件查看预览。$/, "Opened $1 read only. Open folders to browse and files to preview."],
     [/^无法打开 (.+)：(.+)$/, "Could not open $1: $2"],
     [/^只读预览：(.+) · (.+)。未修改原始文件。$/, "Read-only preview: $1 · $2. The original file was not changed."],
-    [/^GitHub 公开库读取失败：(.+)$/, "Could not read the public GitHub repository: $1"],
+    [/^GitHub 匿名 API 请求已被限流，可在 (.+) 后重试。$/, "GitHub's anonymous request limit has been reached. Try again after $1."],
+    [/^GitHub 返回了不完整的内容（HTTP (\d+)）。$/, "GitHub returned a partial response (HTTP $1)."],
+    [/^公开仓库包含 (\d+) 篇安全 Markdown，超过网页端 (\d+) 篇读取上限。$/, "The repository has $1 Markdown documents. The web reader supports up to $2."],
+    [/^公开仓库 Markdown 总量约 ([\d.]+) MiB，超过网页端 ([\d.]+) MiB 读取上限。$/, "The repository contains $1 MiB of Markdown. The limit is $2 MiB."],
+    [/^读取公开知识库清单失败（HTTP (\d+)）。$/, "Could not read the repository manifest (HTTP $1)."],
+    [/^读取 (.+) 失败（HTTP (\d+)）。$/, "Could not read $1 (HTTP $2)."],
+    [/^公开知识库清单包含不安全路径：(.+)。$/, "Unsafe path in the repository manifest: $1."],
+    [/^公开知识库清单包含重复路径：(.+)。$/, "Duplicate path in the repository manifest: $1."],
+    [/^GitHub 请求失败（HTTP (\d+)）。$/, "GitHub request failed (HTTP $1)."],
+    [/^(.+) 超过网页端 ([\d.]+) MiB 单篇读取上限。$/, "$1 exceeds the $2 MiB file size limit."],
+    [/^(.+) 的实际字节数与清单不符，请重新读取公开仓库。$/, "The size of $1 does not match the manifest. Reload the repository."],
     [/^公开仓库只读：允许 (\d+) \/ 排除 (\d+)$/, "Public repository read only: $1 allowed / $2 excluded"],
     [/^允许 (\d+) \/ 排除 (\d+)$/, "$1 allowed / $2 excluded"],
     [/^会话改动 (\d+) \/ 阻止 (\d+)$/, "Session changes $1 / blocked $2"],

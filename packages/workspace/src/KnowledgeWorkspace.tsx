@@ -4139,7 +4139,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             {runtime(`会话改动 ${dirtySafety.allowed.length} / 阻止 ${dirtySafety.excluded.length}`)}
           </p>
           {sourceSafety.excluded.slice(0, 3).map((item) => (
-            <small key={item.path}>{item.path} · {item.reason}</small>
+            <small key={item.path}>{item.path} · {runtime(item.reason ?? "")}</small>
           ))}
         </section>
       </aside>

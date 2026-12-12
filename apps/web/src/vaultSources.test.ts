@@ -608,9 +608,11 @@ describe("web vault adapter", () => {
     const adapter = createWebVaultAdapter(win, fetchMock);
     const opening = adapter.openPublicGitHubRepo("owner/repo");
     await adapter.openVault();
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
     response.resolve(publicManifest());
     await expect(opening).rejects.toMatchObject({ name: "AbortError" });
     expect(location.searchParams.has("repo")).toBe(false);
+    expect(fetchMock).toHaveBeenCalledOnce();
     await adapter.saveCanvasDocument(createEmptyCanvasDocument("Latest"));
     expect(local.canvas.createWritable).toHaveBeenCalledOnce();
   });

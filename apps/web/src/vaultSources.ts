@@ -47,8 +47,15 @@ function createVaultSession() {
   let canvas = { contents: null as string | null };
   let request = 0;
 
+  let pendingGitHub: AbortController | undefined;
+  function startSelection() {
+    pendingGitHub?.abort();
+    pendingGitHub = undefined;
+    return ++request;
+  }
+
   function clearBrowserDirectoryVault() {
-    request++;
+    startSelection();
     activeDirectory = null;
     canvas = { contents: null };
   }
@@ -62,7 +69,7 @@ function createVaultSession() {
   }
 
   async function loadBrowserDirectoryVault(win: Window = window, updateUrl?: () => void): Promise<LoadedVault> {
-    const id = ++request;
+    const id = startSelection();
     const pickerWindow = win as DirectoryPickerWindow;
     if (typeof pickerWindow.showDirectoryPicker !== "function") {
       const input = createLocalFileInput(win);
@@ -85,10 +92,16 @@ function createVaultSession() {
   }
 
   async function loadGitHubVault(repository: string, fetchImpl?: typeof fetch, updateUrl?: () => void) {
-    const id = ++request;
-    const vault = await loadPublicGitHubVault(repository, fetchImpl);
-    commit(id, null, updateUrl);
-    return vault;
+    const id = startSelection();
+    const controller = new AbortController();
+    pendingGitHub = controller;
+    try {
+      const vault = await loadPublicGitHubVault(repository, fetchImpl, controller.signal);
+      commit(id, null, updateUrl);
+      return vault;
+    } finally {
+      if (pendingGitHub === controller) pendingGitHub = undefined;
+    }
   }
 
   return {
