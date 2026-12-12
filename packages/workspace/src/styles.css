@@ -2151,7 +2151,7 @@ body.resizing-columns {
 
 .canvas-connection rect {
   fill: #242427;
-  pointer-events: none;
+  pointer-events: all;
   stroke: #3b3a40;
 }
 
@@ -2401,8 +2401,8 @@ body.resizing-columns {
 .canvas-table-wrap input {
   background: transparent;
   border: 0;
-  color: #c7c7ca;
-  font-size: 10px;
+  color: #dfdfe3;
+  font-size: 12px;
   height: 28px;
   outline: 0;
   padding: 0 7px;
@@ -2598,10 +2598,12 @@ body.resizing-columns {
 }
 
 .canvas-connection-inspector {
+  max-height: calc(100% - 78px);
+  overflow: auto;
   padding-bottom: 9px;
   right: 14px;
-  top: 58px;
-  width: 238px;
+  top: 62px;
+  width: min(238px, calc(100% - 28px));
 }
 
 .canvas-connection-inspector label {
@@ -2612,8 +2614,8 @@ body.resizing-columns {
 }
 
 .canvas-connection-inspector label span {
-  color: #7f7f85;
-  font-size: 9px;
+  color: #bfbfc5;
+  font-size: 11px;
 }
 
 .canvas-connection-inspector select,
@@ -8284,8 +8286,40 @@ body[data-theme="light"].resizing-columns .column-resizer::after {
   color: #543a77;
 }
 
-.obsidian-shell.theme-light .canvas-connection-line {
-  stroke: #a7a4ad;
+.obsidian-shell.theme-light .canvas-connection.is-relates:not(.is-selected) .canvas-connection-line {
+  stroke: #84818e;
+}
+
+.obsidian-shell.theme-light .canvas-table-wrap :is(th, td),
+.obsidian-shell.theme-light .canvas-note-picker-header,
+.obsidian-shell.theme-light .canvas-connection-inspector > div {
+  border-color: #d4d2dc;
+}
+
+.obsidian-shell.theme-light .canvas-table-wrap th {
+  background: #f1eff6;
+}
+
+.obsidian-shell.theme-light .canvas-connection-inspector :is(input, select),
+.obsidian-shell.theme-light .canvas-note-picker input {
+  background: white;
+  border-color: #d4d2dc;
+  color: #302e3b;
+}
+
+.obsidian-shell.theme-light .canvas-connection-inspector :is(input, select):focus {
+  border-color: #7043ad;
+}
+
+.obsidian-shell.theme-light .canvas-table-wrap input,
+.obsidian-shell.theme-light .canvas-connection-inspector strong,
+.obsidian-shell.theme-light .canvas-note-picker strong {
+  color: #302e3b;
+}
+
+.obsidian-shell.theme-light .canvas-connection-inspector label span,
+.obsidian-shell.theme-light .canvas-table-actions button {
+  color: #615e6b;
 }
 
 .obsidian-shell.theme-light .canvas-connection rect {

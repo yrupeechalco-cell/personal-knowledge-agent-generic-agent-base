@@ -679,12 +679,13 @@ function matchesArticle(article: SourceArticle, needle: string) {
   return article.title.toLowerCase().includes(needle) || article.path.toLowerCase().includes(needle);
 }
 
-function ArticleButtons({ articles, onSelectNote }: {
+function ArticleButtons({ articles, onSelectNote, pageSize = 3 }: {
   articles: SourceArticle[];
+  pageSize?: number;
   onSelectNote(path: string): void;
 }) {
   const { t } = useLocalization();
-  const [limit, setLimit] = useState(3);
+  const [limit, setLimit] = useState(pageSize);
   return (
     <div>
       {articles.slice(0, limit).map(({ path, title, score }) => (
@@ -721,7 +722,7 @@ function UntaggedNotes({ index, onSelectNote }: Pick<TagKnowledgeMapProps, "inde
     <div className="tag-untagged-notes">
       <TagSearch label={t("搜索笔记")} value={query} onQuery={setQuery} />
       <div className="tag-list-results" key={needle}>
-        {notes.length ? <ArticleButtons articles={notes} onSelectNote={onSelectNote} /> : <p role="status">{t("没有匹配结果")}</p>}
+        {notes.length ? <ArticleButtons articles={notes} pageSize={20} onSelectNote={onSelectNote} /> : <p role="status">{t("没有匹配结果")}</p>}
       </div>
     </div>
   );
