@@ -334,7 +334,7 @@ describe("independent agent conversations", () => {
 
   it("does not overwrite the editor when a user applies an outdated proposal", async () => {
     await openAgent();
-    send("/moc");
+    send("/organize");
     const apply = await screen.findByRole("button", { name: /确认应用|应用改动/ });
     fireEvent.click(screen.getByTitle("Second.md"));
     fireEvent.keyDown(window, { key: "e", ctrlKey: true });

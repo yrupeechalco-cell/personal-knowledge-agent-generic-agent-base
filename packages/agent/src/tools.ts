@@ -1,4 +1,5 @@
-import { buildNoteGraph, buildSafetyManifest, getNote, noteTitleFromPath } from "@knowledge-agent/core";
+import { buildNoteGraph, buildSafetyManifest, getNote } from "@knowledge-agent/core";
+import { createMocOutline } from "./offlineProposals";
 import type { AgentTool } from "./types";
 
 export const builtInTools: AgentTool[] = [
@@ -92,13 +93,7 @@ export const builtInTools: AgentTool[] = [
     description: "Create a simple map-of-content outline from related notes.",
     parameters: toolSchema({}),
     run(_input, context) {
-      const current = getNote(context.index, context.currentPath);
-      if (!current) return "No current note.";
-      const related = [
-        ...(context.index.outlinks.get(current.path) ?? []).map((edge) => edge.target),
-        ...(context.index.backlinks.get(current.path) ?? []).map((edge) => edge.source)
-      ];
-      return [`# ${current.title} MOC`, "", ...[...new Set(related)].map((path) => `- [[${path.replace(/\.md$/i, "")}|${noteTitleFromPath(path)}]]`)].join("\n");
+      return createMocOutline(context);
     }
   },
   {

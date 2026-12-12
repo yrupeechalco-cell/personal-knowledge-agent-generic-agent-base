@@ -1,6 +1,7 @@
 import { buildSafetyManifest, getNote } from "@knowledge-agent/core";
-import { classifyEdit, permissionRank } from "./permissions";
+import { permissionRank } from "./permissions";
 import { offlineAttachmentAnswer } from "./offlineAttachments";
+import { organizeCurrentNote, proposeMoc } from "./offlineProposals";
 import { OfflineModelProvider } from "./provider";
 import { builtInTools } from "./tools";
 import type {
@@ -41,11 +42,15 @@ export class NoteAgentKernel {
       content = await this.callTool("build_graph", "", context, toolCalls);
     } else if (shouldRunLocalShortcut(this.provider, normalized, "moc")) {
       const moc = await this.callTool("create_moc", "", context, toolCalls);
-      content = "已生成 MOC 提案。";
-      diffs.push(this.proposeNoteAppend(context, `\n\n${moc}\n`, "Append generated MOC section"));
+      const diff = proposeMoc(context, moc);
+      if (diff) content = "已生成 MOC 提案。";
+      else if (!getNote(context.index, context.currentPath)) content = "当前笔记不存在，无法生成目录。";
+      else content = moc ? "当前笔记无法追加 MOC 或已有目录。" : "没有可用于目录的关联笔记。";
+      if (diff) diffs.push(diff);
     } else if (shouldRunLocalShortcut(this.provider, normalized, "organize")) {
-      const diff = this.organizeCurrentNote(context);
-      content = diff ? "已生成当前笔记整理提案。" : "当前笔记不存在，无法整理。";
+      const diff = organizeCurrentNote(context);
+      content = diff ? "已生成当前笔记整理提案。" : getNote(context.index, context.currentPath)
+        ? "当前笔记没有可安全应用的整理改动。" : "当前笔记不存在，无法整理。";
       if (diff) diffs.push(diff);
     } else if (this.provider.generateTurn) {
       content = await this.runToolLoop(normalized, context, toolCalls);
@@ -137,39 +142,6 @@ export class NoteAgentKernel {
     if (!tool) return `Tool not found: ${name}`;
     toolCalls.push(name);
     return tool.run(input, context);
-  }
-
-  private proposeNoteAppend(context: AgentContext, append: string, summary: string): AgentDiff {
-    const current = getNote(context.index, context.currentPath);
-    const before = current?.content ?? "";
-    const after = `${before.trimEnd()}${append}`;
-    return {
-      path: context.currentPath,
-      before,
-      after,
-      summary,
-      ...classifyEdit(before, after, context.currentPath)
-    };
-  }
-
-  private organizeCurrentNote(context: AgentContext): AgentDiff | undefined {
-    const current = getNote(context.index, context.currentPath);
-    if (!current) return undefined;
-    const hasTitle = /^#\s+/m.test(current.content);
-    const hasLinksSection = /##\s+相关链接/m.test(current.content);
-    const related = (context.index.outlinks.get(current.path) ?? []).map((edge) => `- [[${edge.target.replace(/\.md$/i, "")}]]`);
-    const sections = [
-      hasTitle ? current.content.trim() : `# ${current.title}\n\n${current.content.trim()}`,
-      !hasLinksSection && related.length > 0 ? `\n\n## 相关链接\n${related.join("\n")}` : ""
-    ];
-    const after = sections.join("").trimEnd() + "\n";
-    return {
-      path: current.path,
-      before: current.content,
-      after,
-      summary: "Normalize title and add a related-links section",
-      ...classifyEdit(current.content, after, current.path)
-    };
   }
 }
 
