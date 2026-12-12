@@ -5069,6 +5069,67 @@ body.resizing-columns {
   animation: tag-cloud-pulse 1.05s ease-in-out infinite;
 }
 
+.tag-suggestions {
+  border-block: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  display: grid;
+  font-size: 12px;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.tag-suggestions :is(header, div, label, footer) {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tag-suggestions header {
+  justify-content: space-between;
+}
+
+.tag-suggestions label {
+  cursor: pointer;
+  flex-wrap: nowrap;
+  gap: 5px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding-block: 3px;
+}
+
+.tag-suggestions input {
+  accent-color: #8352bf;
+  flex: none;
+  margin: 0;
+}
+
+.tag-suggestions footer {
+  justify-content: flex-end;
+}
+
+.tag-suggestions button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: inherit;
+  cursor: pointer;
+  padding: 5px 9px;
+}
+
+.tag-suggestions button:last-child {
+  background: #7043ad;
+  color: white;
+}
+
+.tag-suggestions button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.tag-suggestions button:hover:not(:disabled) {
+  border-color: currentColor;
+}
+
 .tag-kind-filters {
   align-items: center;
   display: flex;

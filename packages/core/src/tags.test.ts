@@ -1,9 +1,37 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseNote } from "./parser";
 import { buildNoteTagCloud, setNoteTags, suggestLocalTags } from "./tags";
 
 describe("tag cloud", () => {
   const parse = (content: string) => parseNote({ path: "sample.md", content });
+
+  it("reserves space for every manual tag before limiting frequent terms", () => {
+    const body = "Prism Vector Quartz Orbit Tensor Kernel ".repeat(12);
+    for (const tags of [["光学/Prism", "方法"], ["A1", "A2", "A3", "A4", "A5", "A6"]]) {
+      const note = parse(`---\ntags: ${JSON.stringify(tags)}\n---\n${body}`);
+      const cloud = buildNoteTagCloud(note, 1);
+      expect(cloud).toHaveLength(Math.max(5, tags.length));
+      expect(cloud.filter((item) => item.existing).map((item) => item.name).sort()).toEqual([...tags].sort());
+      expect(cloud.filter((item) => !item.existing).every((item) => item.occurrences === 12)).toBe(true);
+    }
+  });
+
+  it("keeps specific bilingual terms even when generic words dominate the note", () => {
+    const filler = "本文 介绍 以下 方法 内容 笔记 the is of to and this with Method methods content document results notes ";
+    const note = parse(filler.repeat(8) + "折射 Refraction 折射 refraction");
+    expect(suggestLocalTags(note, 1).sort()).toEqual(["Refraction", "折射"]);
+    expect(suggestLocalTags(parse(filler.repeat(3)), 5)).toEqual([]);
+  });
+
+  it("can still extract delimited Chinese and English words without Intl.Segmenter", () => {
+    vi.stubGlobal("Intl", Object.create(Intl, { Segmenter: { value: undefined } }));
+    try {
+      const note = parse("折射Pulse，折射pulse。内容 content 内容 content。");
+      expect(suggestLocalTags(note, 3).sort()).toEqual(["Pulse", "折射"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("reads legacy keywords and consolidates only top-level tag fields on edit", () => {
     const other = "other:\r\n  tags: [nested]\r\n  keywords: [keep]\r\naliases:\r\n  - Keep\r\n";

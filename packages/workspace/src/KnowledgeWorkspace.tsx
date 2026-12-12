@@ -2,7 +2,7 @@ import {
   buildTagExtractionRequest,
   localExtractedTags,
   NoteAgentKernel,
-  parseExtractedTags,
+  readTagResponse,
   classifyRestore,
   type AgentDiff,
   type AgentAttachment,
@@ -23,8 +23,9 @@ import {
   ensureArticleProfile,
   getNote,
   normalizePath,
+  normalizeTagKey,
+  tagTargetCount,
   parseEditablePropertyValue,
-  parseNote,
   removeNoteProperty,
   setNoteProperty,
   setArticleProfile,
@@ -2260,29 +2261,38 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     if (!currentNote || isReadOnlyContent || tagExtractingPath) return;
     const targetPath = currentNote.path;
     const revision = sourceRevision.current;
+    if (currentNote.tags.length >= tagTargetCount(granularity, currentNote.content.length)) {
+      setStatus(t("当前颗粒度的标签已足够。"));
+      return;
+    }
     setTagExtractingPath(targetPath);
-    setStatus(`正在按 ${granularity}/5 颗粒度拆解资料标签…`);
+    setStatus(t("正在按 {level}/5 颗粒度拆解资料标签…", { level: granularity }));
     try {
-      let extracted = localExtractedTags(currentNote, granularity);
-      let usedOnlineAgent = false;
+      let source: "model" | "local" | "fallback" = "local";
+      let extracted: string[] | undefined;
       if (adapter.runModel && selectedAgentProvider !== "offline" && selectedModelConfigured) {
-        const response = await adapter.runModel(buildTagExtractionRequest(currentNote, granularity, selectedAgentModel));
-        if (sourceRevision.current !== revision || switchingRef.current) return;
-        if (filesRef.current.find((file) => file.path === targetPath)?.content !== currentNote.content) {
-          setStatus(t("原文已变化，请重新提取标签。"));
-          return;
+        try {
+          const response = await adapter.runModel(buildTagExtractionRequest(currentNote, granularity, selectedAgentModel));
+          extracted = readTagResponse(response, currentNote, granularity);
+          source = extracted ? "model" : "fallback";
+        } catch {
+          source = "fallback";
         }
-        extracted = parseExtractedTags(response, currentNote, granularity);
-        usedOnlineAgent = true;
       }
-      setFiles((current) => current.map((file) => {
-        if (file.path !== targetPath) return file;
-        const latestNote = parseNote(file);
-        const mergedTags = [...latestNote.tags, ...extracted];
-        return { ...file, content: setNoteTags(file.content, mergedTags), modifiedAt: new Date().toISOString() };
-      }));
-      markDirty(targetPath);
-      setStatus(`${usedOnlineAgent ? "Agent" : "本地分类器"} 已完成标签拆解：${extracted.length} 个标签，正在保存。`);
+      if (sourceRevision.current !== revision || switchingRef.current) return;
+      if (filesRef.current.find((file) => file.path === targetPath)?.content !== currentNote.content) {
+        setStatus(t("原文已变化，请重新提取标签。"));
+        return;
+      }
+      const existing = new Set(currentNote.tags.map(normalizeTagKey));
+      const tags = (extracted ?? localExtractedTags(currentNote, granularity))
+        .filter((tag) => !existing.has(normalizeTagKey(tag)));
+      setStatus(source === "fallback"
+        ? t("模型提取失败，已保留原有标签并改用本地候选。")
+        : tags.length
+          ? t("已找到 {count} 个候选标签，原文未修改。", { count: tags.length })
+          : t("未找到新的标签，原文未修改。"));
+      return { source, tags };
     } catch (error) {
       if (sourceRevision.current === revision) setStatus(`${t("标签拆解失败")}：${errorMessage(error)}`);
     } finally {
@@ -4416,7 +4426,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             mode={isReadOnlyContent ? "preview" : editorMode}
             note={currentNote}
             onChange={isReadOnlyContent ? () => undefined : updateCurrentNote}
-            onExtractTags={isReadOnlyContent ? undefined : (granularity) => void extractCurrentNoteTags(granularity)}
+            onExtractTags={isReadOnlyContent ? undefined : extractCurrentNoteTags}
             onModeChange={isReadOnlyContent ? () => undefined : setEditorMode}
             onProfileSave={isReadOnlyContent ? undefined : updateCurrentArticleProfile}
             onSelectGraphNode={(path, heading) => {

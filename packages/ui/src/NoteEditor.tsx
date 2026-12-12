@@ -5,7 +5,6 @@ import {
   type NoteGraph,
   type NoteLinkSpan,
   type ParsedNote,
-  type TagGranularity,
   type VaultIndex
 } from "@knowledge-agent/core";
 import {
@@ -19,7 +18,7 @@ import {
 } from "react";
 import { Network, PanelTopClose, PanelTopOpen } from "lucide-react";
 import { MiniStarGraph } from "./MiniStarGraph";
-import { NoteTagCloud } from "./NoteTagCloud";
+import { NoteTagCloud, type NoteTagCloudProps } from "./NoteTagCloud";
 import { ArticleProfileCard } from "./ArticleProfileCard";
 import { useLocalization } from "./localization";
 import {
@@ -38,7 +37,7 @@ export interface NoteEditorProps {
   mode: "edit" | "preview";
   readOnly?: boolean;
   tagExtracting?: boolean;
-  onExtractTags?(granularity: TagGranularity): void;
+  onExtractTags?: NoteTagCloudProps["onExtract"];
   onModeChange(mode: "edit" | "preview"): void;
   onChange(content: string): void;
   onProfileSave?(profile: EditableArticleProfile): void;

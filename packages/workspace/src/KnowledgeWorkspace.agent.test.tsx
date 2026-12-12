@@ -82,6 +82,45 @@ describe("independent agent conversations", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it("adds only the tags the user selects and preserves existing labels", async () => {
+    const first = { path: "Topic.md", content: "---\ntags: [Keep]\n---\n# Topic\nPrism and Vector" };
+    const { write } = await openAgent({
+      loadInitialVault: () => ({ ...vault("tags"), files: [first] }),
+      loadModelSettings: () => ({ provider: "codex", model: "codex:test", agentMode: "daily", deepSeekApiKeyConfigured: false }),
+      loadCodexStatus: () => ({ authenticated: true, available: true, models: [] }),
+      runModel: async () => '{"tags":["Prism","Invented","Vector"]}'
+    });
+    fireEvent.click(screen.getByTitle("Topic.md"));
+    fireEvent.click(button("使用 Agent 拆解标签"));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Vector" }));
+    expect(screen.queryByText("Invented")).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.click(button("加入 1 个标签"));
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(write).toHaveBeenCalledWith([expect.objectContaining({
+      path: "Topic.md", after: expect.stringMatching(/Keep.*Prism|Prism.*Keep/s)
+    })]);
+    expect(screen.queryByRole("checkbox", { name: "Prism" })).toBeNull();
+  });
+
+  it("distinguishes a failed model from valid empty tags and does not write on dismiss", async () => {
+    const first = { path: "Topic.md", content: "# Topic\nPrism Prism Prism" };
+    const runModel = vi.fn(async () => '{"tags":[]}').mockRejectedValueOnce(new Error("unavailable"));
+    const { write } = await openAgent({
+      loadInitialVault: () => ({ ...vault("tags"), files: [first] }),
+      loadModelSettings: () => ({ provider: "codex", model: "codex:test", agentMode: "daily", deepSeekApiKeyConfigured: false }),
+      loadCodexStatus: () => ({ authenticated: true, available: true, models: [] }),
+      runModel
+    });
+    fireEvent.click(screen.getByTitle("Topic.md"));
+    fireEvent.click(button("使用 Agent 拆解标签"));
+    await screen.findByText(/模型提取失败/);
+    fireEvent.click(button("放弃候选"));
+    fireEvent.click(button("使用 Agent 拆解标签"));
+    await screen.findByText("未找到新的标签，原文未修改。");
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("keeps tool follow-ups bound to the originating session, effort and attachments", async () => {
     const { turn } = await openAgent();
     const first = pending();

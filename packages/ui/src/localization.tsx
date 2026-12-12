@@ -6,6 +6,16 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "当前颗粒度的标签已足够。": "There are enough tags at this level of detail.",
+  "正在按 {level}/5 颗粒度拆解资料标签…": "Finding tags at detail level {level}/5…",
+  "模型提取失败，已保留原有标签并改用本地候选。": "Model unavailable. Existing tags are unchanged. Using local suggestions.",
+  "已找到 {count} 个候选标签，原文未修改。": "Found {count} suggestions. The note is unchanged.",
+  "未找到新的标签，原文未修改。": "No new tags found. The note is unchanged.",
+  "候选标签": "Suggested tags",
+  "模型提取": "From model",
+  "本地提取": "On device",
+  "放弃候选": "Discard",
+  "加入 {count} 个标签": "Add selected ({count})",
   "已自动保存 {count} 个本地改动。": "Saved {count} local changes.",
   "收起资料和标签": "Collapse details and tags",
   "展开资料和标签": "Expand details and tags",

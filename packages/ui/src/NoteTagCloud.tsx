@@ -9,11 +9,16 @@ import { Check, PencilLine, Plus, Sparkles, Tags, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useLocalization } from "./localization";
 
+export interface TagSuggestions {
+  tags: string[];
+  source: "model" | "local" | "fallback";
+}
+
 export interface NoteTagCloudProps {
   note: ParsedNote;
   readOnly?: boolean;
   extracting?: boolean;
-  onExtract?(granularity: TagGranularity): void;
+  onExtract?(granularity: TagGranularity): void | Promise<TagSuggestions | undefined>;
   onTagsChange?(tags: string[]): void;
 }
 
@@ -36,6 +41,8 @@ const TAG_KIND_FILTERS: Array<{ id: "all" | KnowledgeTagKind; label: string }> =
 export function NoteTagCloud({ note, readOnly = false, extracting = false, onExtract, onTagsChange }: NoteTagCloudProps) {
   const { runtime, t } = useLocalization();
   const [granularity, setGranularity] = useState<TagGranularity>(3);
+  const [review, setReview] = useState<(TagSuggestions & { content: string; selected: string[] }) | undefined>();
+  const suggestions = review?.content === note.content && !readOnly ? review : undefined;
   const [editing, setEditing] = useState(false);
   const [draftTag, setDraftTag] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | KnowledgeTagKind>("all");
@@ -43,10 +50,17 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
   const [renameValue, setRenameValue] = useState("");
   const cloud = useMemo(() => buildNoteTagCloud(note, 5).filter((item) => item.existing), [note]);
   const visibleLimit = tagTargetCount(granularity, note.content.length);
-  const visible = (editing ? cloud : cloud.slice(0, visibleLimit))
-    .filter((item) => kindFilter === "all" || item.kind === kindFilter);
+  const filtered = cloud.filter((item) => kindFilter === "all" || item.kind === kindFilter);
+  const visible = editing ? filtered : filtered.slice(0, visibleLimit);
+
+  async function requestSuggestions() {
+    setReview(undefined);
+    const result = await onExtract?.(granularity);
+    if (result?.tags.length) setReview({ ...result, content: note.content, selected: result.tags });
+  }
 
   function commitTags(tags: string[]) {
+    setReview(undefined);
     onTagsChange?.(tags);
   }
 
@@ -89,7 +103,11 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
             aria-label={t("标签拆解颗粒度")}
             max="5"
             min="1"
-            onChange={(event) => setGranularity(Number(event.target.value) as TagGranularity)}
+            disabled={extracting}
+            onChange={(event) => {
+              setReview(undefined);
+              setGranularity(Number(event.target.value) as TagGranularity);
+            }}
             step="1"
             type="range"
             value={granularity}
@@ -101,7 +119,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
               aria-label={t("使用 Agent 拆解标签")}
               className={extracting ? "extracting" : ""}
               disabled={extracting || readOnly}
-              onClick={() => onExtract(granularity)}
+              onClick={() => void requestSuggestions()}
               title={t("使用 Agent 拆解标签")}
               type="button"
             >
@@ -124,6 +142,42 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
           ) : null}
         </div>
       </header>
+
+      {suggestions && (
+        <section className="tag-suggestions" aria-label={t("候选标签")}>
+          <header>
+            <strong>{t("候选标签")}</strong>
+            <span>{suggestions.source === "model" ? t("模型提取") : t("本地提取")}</span>
+          </header>
+          <div>
+            {suggestions.tags.map((tag) => (
+              <label key={tag}>
+                <input
+                  type="checkbox"
+                  checked={suggestions.selected.includes(tag)}
+                  onChange={(event) => {
+                    const selected = event.target.checked
+                      ? [...suggestions.selected, tag]
+                      : suggestions.selected.filter((value) => value !== tag);
+                    setReview({ ...suggestions, selected });
+                  }}
+                />
+                {tag}
+              </label>
+            ))}
+          </div>
+          <footer>
+            <button type="button" onClick={() => setReview(undefined)}>{t("放弃候选")}</button>
+            <button
+              type="button"
+              disabled={!suggestions.selected.length}
+              onClick={() => commitTags([...note.tags, ...suggestions.selected])}
+            >
+              {t("加入 {count} 个标签", { count: suggestions.selected.length })}
+            </button>
+          </footer>
+        </section>
+      )}
 
       <div className="tag-kind-filters" aria-label={t("标签类型筛选")}>
         {TAG_KIND_FILTERS.map((filter) => (
@@ -150,7 +204,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
                   autoFocus
                   onChange={(event) => setRenameValue(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") commitRename();
+                    if (!event.nativeEvent.isComposing && event.key === "Enter") commitRename();
                     if (event.key === "Escape") setRenaming(null);
                   }}
                   value={renameValue}
@@ -172,7 +226,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
             </span>
           );
         })}
-        {cloud.length === 0 && !editing ? <span className="tag-cloud-empty">{t("尚无标签，使用 Agent 拆解或手动添加。")}</span> : null}
+        {cloud.length === 0 && !editing && !suggestions ? <span className="tag-cloud-empty">{t("尚无标签，使用 Agent 拆解或手动添加。")}</span> : null}
         {cloud.length > 0 && visible.length === 0 && !editing ? <span className="tag-cloud-empty">{t("当前类型下没有标签。")}</span> : null}
         {editing ? (
           <span className="tag-cloud-add">
@@ -180,7 +234,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
               aria-label={t("新标签")}
               onChange={(event) => setDraftTag(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") addTag();
+                if (!event.nativeEvent.isComposing && event.key === "Enter") addTag();
               }}
               placeholder={t("添加标签")}
               value={draftTag}
