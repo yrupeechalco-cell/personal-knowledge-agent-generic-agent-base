@@ -6953,6 +6953,70 @@ body.resizing-columns {
   white-space: pre-wrap;
 }
 
+.agent-answer {
+  --answer-edge: #45434a;
+  --answer-surface: #1c1b1e;
+  --answer-link: #c6a7ff;
+  max-width: 100%;
+  white-space: normal;
+}
+.theme-light .agent-answer {
+  --answer-edge: #d8d6df;
+  --answer-surface: #fcfcfd;
+  --answer-link: #684499;
+}
+.agent-answer :is(h1, h2, h3, h4, h5, h6) {
+  color: inherit;
+  font-size: 15px;
+  line-height: 1.45;
+  margin: 1em 0 .4em;
+}
+.agent-answer p { margin: .55em 0; }
+.agent-answer :is(ul, ol) { margin: .4em 0; padding-inline-start: 1.5em; }
+.agent-answer li + li { margin-block-start: .4em; }
+.agent-answer blockquote {
+  margin: .7em 0;
+  border-inline-start: 2px solid var(--answer-link);
+  padding-inline-start: 10px;
+}
+.agent-answer pre, .agent-answer .markdown-table-wrapper {
+  margin: 9px 0;
+  overflow: auto;
+  border: 1px solid var(--answer-edge);
+  border-radius: 5px;
+  background: var(--answer-surface);
+}
+.agent-answer code {
+  font: 12px/1.65 Consolas, monospace;
+  background: var(--answer-surface);
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+.agent-answer pre { padding: 9px 11px; white-space: pre; }
+.agent-answer pre code { padding: 0; }
+.agent-answer table { width: 100%; border-collapse: collapse; text-align: left; }
+.agent-answer :is(th, td) { min-width: 5em; padding: 5px 8px; }
+.agent-answer td { border-top: 1px solid var(--answer-edge); }
+.agent-answer [data-align="right"] { text-align: right; }
+.agent-answer [data-align="center"] { text-align: center; }
+.agent-answer > :first-child { margin-top: 0; }
+.agent-answer > :last-child { margin-bottom: 0; }
+.agent-answer .agent-citation {
+  display: inline;
+  color: var(--answer-link);
+  background: transparent;
+  padding: 0;
+  border: none;
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.agent-answer .agent-citation:hover { text-decoration-thickness: 2px; }
+.agent-answer .agent-citation:focus-visible { outline: 1px solid currentColor; }
+
 @keyframes agent-thinking-pulse {
   0%,
   100% {

@@ -42,8 +42,7 @@ export function markdownBodyStart(content: string): number {
   return header?.[0].length ?? (content.startsWith("\uFEFF") ? 1 : 0);
 }
 
-function sourceLines(content: string, links: NoteLinkSpan[]): PreviewLine[] {
-  let start = markdownBodyStart(content);
+function sourceLines(content: string, links: NoteLinkSpan[], start: number): PreviewLine[] {
   const firstLine = content.slice(0, start).split("\n").length;
   let nextLink = 0;
   return content.slice(start).split("\n").map((raw, index) => {
@@ -74,9 +73,9 @@ export function insideCodeFence(content: string, position: number): boolean {
   return !!marker;
 }
 
-export function parseMarkdownPreview(content: string, links: NoteLinkSpan[] = []) {
+export function parseMarkdownPreview(content: string, links: NoteLinkSpan[] = [], start = markdownBodyStart(content)) {
   const definitions = new Map<string, PreviewLine[]>();
-  const blocks = parseBlocks(sourceLines(content, links), definitions);
+  const blocks = parseBlocks(sourceLines(content, links, start), definitions);
   const footnotes = new Map<string, string>();
   for (const [id, parts] of definitions) {
     footnotes.set(id, parts.map((part) => part.text.trim()).join(" ").trim());
@@ -219,7 +218,7 @@ function withCodeSpans(tokens: RegExp): RegExp {
   return new RegExp(`${code.source}|${tokens.source}`, "g");
 }
 
-export const INLINE_TOKEN = withCodeSpans(/\\\||\[\^(?<id>[^\]]+)\]/);
+export const INLINE_TOKEN = withCodeSpans(/\\\||\[\^(?<id>[^\]]+)\]|\*\*(?<strong>[^*`\n]+)\*\*|~~(?<strike>[^~`\n]+)~~/);
 const CELL_TOKEN = withCodeSpans(/\\[\\|]|\[\[[^\[\]]+\]\]|\|/);
 
 function tableRow(line: PreviewLine): PreviewLine[] | undefined {

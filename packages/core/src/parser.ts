@@ -21,7 +21,7 @@ export function parseNote(file: NoteFile): ParsedNote {
   const { tags, outsideBlocks } = scanNoteTags(body, frontmatter);
   const title = titleFromBodyOrPath(outsideBlocks, normalizedPath);
   const headings = [...outsideBlocks.matchAll(HEADING_RE)].map((match) => match[1].trim());
-  const links = scanLinks(body, file.content.length - body.length);
+  const links = scanMarkdownLinks(body, file.content.length - body.length);
   const excerpt = firstProseLine(outsideBlocks);
 
   return {
@@ -64,10 +64,10 @@ function titleFromBodyOrPath(body: string, path: string): string {
 export function noteLinkSpans(note: ParsedNote): NoteLinkSpan[] {
   if (note.links.every((link): link is NoteLinkSpan => "start" in link && "end" in link)) return note.links;
   const { body } = parseFrontmatter(note.content);
-  return scanLinks(body, note.content.length - body.length);
+  return scanMarkdownLinks(body, note.content.length - body.length);
 }
 
-function scanLinks(body: string, offset: number): NoteLinkSpan[] {
+export function scanMarkdownLinks(body: string, offset = 0): NoteLinkSpan[] {
   const links: NoteLinkSpan[] = [];
   for (const match of body.matchAll(LINK_TOKEN)) {
     const { wiki, embed, href, label } = match.groups!;

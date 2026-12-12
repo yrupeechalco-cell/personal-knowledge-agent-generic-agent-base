@@ -14,7 +14,9 @@ import {
   Trash2,
   X
 } from "lucide-react";
-import { useEffect, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { VaultIndex } from "@knowledge-agent/core";
+import { AgentAnswer, citationLookup } from "./AgentAnswer";
+import { useEffect, useMemo, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { ChangePreview } from "./ChangePreview";
 import { useLocalization, type TranslationValues } from "./localization";
@@ -29,6 +31,8 @@ export interface AgentConsoleProps {
   sessions?: AgentSessionTab[];
   activeSessionId?: string;
   messages: AgentMessage[];
+  index?: VaultIndex;
+  onOpenCitation?(path: string, heading?: string, line?: number): void;
   diffs: AgentDiff[];
   input: string;
   running: boolean;
@@ -90,6 +94,8 @@ export function AgentConsole({
   sessions = [],
   activeSessionId,
   messages,
+  index,
+  onOpenCitation,
   diffs,
   input,
   running,
@@ -134,6 +140,7 @@ export function AgentConsole({
   onDismiss
 }: AgentConsoleProps) {
   const messagesRef = useRef<HTMLDivElement>(null);
+  const lookup = useMemo(() => index && !readOnly ? citationLookup(index) : undefined, [index, readOnly]);
   const { runtime, t } = useLocalization();
   const visibleModelLabel = localizedModelLabel(modelLabel, t);
   const offline = /^offline(?::offline)?$/i.test(modelLabel);
@@ -211,7 +218,9 @@ export function AgentConsole({
         {readOnly ? <article className="agent-message tool">{t("只读磁盘结构模式：Agent 已暂停，不会读取正文、创建草稿或执行本地操作。")}</article> : null}
         {messages.map((message) => (
           <article className={`agent-message ${message.role}${message.status ? ` ${message.status}` : ""}`} key={message.id}>
-            {message.role === "tool" || message.status === "thinking" ? runtime(message.content) : message.content}
+            {message.role === "assistant" && !message.status
+              ? <AgentAnswer content={message.content} lookup={lookup} onOpen={onOpenCitation} />
+              : message.role === "user" ? message.content : runtime(message.content)}
           </article>
         ))}
       </div>

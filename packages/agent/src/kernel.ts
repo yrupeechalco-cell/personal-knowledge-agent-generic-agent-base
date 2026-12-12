@@ -2,6 +2,7 @@ import { buildSafetyManifest, getNote } from "@knowledge-agent/core";
 import { permissionRank } from "./permissions";
 import { offlineAttachmentAnswer } from "./offlineAttachments";
 import { organizeCurrentNote, proposeMoc } from "./offlineProposals";
+import { graphOverview, offlineSearchTool, offlineShortcut } from "./offlineRetrieval";
 import { OfflineModelProvider } from "./provider";
 import { builtInTools } from "./tools";
 import type {
@@ -32,26 +33,35 @@ export class NoteAgentKernel {
     const diffs: AgentDiff[] = [];
     let content = "";
 
-    if (this.provider instanceof OfflineModelProvider && context.attachments?.length) {
+    const offline = this.provider instanceof OfflineModelProvider;
+    const command = offline ? offlineShortcut(normalized) : undefined;
+    const shortcut = (name: string) => offline ? command === name : shouldRunLocalShortcut(this.provider, normalized, name);
+
+    if (offline && context.attachments?.length) {
       content = offlineAttachmentAnswer(normalized, context.attachments, context.locale ?? "zh-CN");
-    } else if (shouldRunLocalShortcut(this.provider, normalized, "summarize")) {
+    } else if (shortcut("summarize")) {
       content = await this.callTool("summarize_note", "", context, toolCalls);
-    } else if (shouldRunLocalShortcut(this.provider, normalized, "links")) {
+    } else if (shortcut("links")) {
       content = await this.callTool("suggest_links", "", context, toolCalls);
-    } else if (shouldRunLocalShortcut(this.provider, normalized, "graph")) {
-      content = await this.callTool("build_graph", "", context, toolCalls);
-    } else if (shouldRunLocalShortcut(this.provider, normalized, "moc")) {
+    } else if (shortcut("graph")) {
+      const current = getNote(context.index, context.currentPath);
+      const graph = await this.callTool("build_graph", "", current ? { ...context, currentPath: current.path } : context, toolCalls);
+      content = graphOverview(graph, context);
+    } else if (shortcut("moc")) {
       const moc = await this.callTool("create_moc", "", context, toolCalls);
       const diff = proposeMoc(context, moc);
       if (diff) content = "已生成 MOC 提案。";
       else if (!getNote(context.index, context.currentPath)) content = "当前笔记不存在，无法生成目录。";
       else content = moc ? "当前笔记无法追加 MOC 或已有目录。" : "没有可用于目录的关联笔记。";
       if (diff) diffs.push(diff);
-    } else if (shouldRunLocalShortcut(this.provider, normalized, "organize")) {
+    } else if (shortcut("organize")) {
       const diff = organizeCurrentNote(context);
       content = diff ? "已生成当前笔记整理提案。" : getNote(context.index, context.currentPath)
         ? "当前笔记没有可安全应用的整理改动。" : "当前笔记不存在，无法整理。";
       if (diff) diffs.push(diff);
+    } else if (offline) {
+      toolCalls.push(offlineSearchTool.name);
+      content = await offlineSearchTool.run(normalized, context);
     } else if (this.provider.generateTurn) {
       content = await this.runToolLoop(normalized, context, toolCalls);
     } else {
@@ -62,6 +72,10 @@ export class NoteAgentKernel {
         thinking: true,
         reasoningEffort: "high"
       });
+    }
+
+    if (offline && !context.attachments?.length) {
+      content = (context.locale === "en" ? "Offline · " : "离线模式 · ") + content;
     }
 
     const changedPaths = diffs.map((diff) => diff.path);

@@ -3,9 +3,8 @@ import type { AgentMessage, ModelProvider, ModelRequest } from "./types";
 export class OfflineModelProvider implements ModelProvider {
   name = "offline";
 
-  async generate(request: ModelRequest): Promise<string> {
-    const lastUserMessage = [...request.messages].reverse().find((message) => message.role === "user");
-    return `离线模式已接收任务：${lastUserMessage?.content ?? "无输入"}。我会优先使用本地工具完成摘要、搜索、建链和提案。`;
+  async generate(_request: ModelRequest): Promise<string> {
+    return "离线模式：没有可供检索的资料索引，无法依据原文作答。请在资料库中使用 /search 关键词。";
   }
 }
 
