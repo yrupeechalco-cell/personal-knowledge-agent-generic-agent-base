@@ -1,11 +1,19 @@
-import { ensureMarkdownPath, isMarkdownFile, normalizePath, noteTitleFromPath } from "./path";
-import { scanNoteTags } from "./parserTags";
+import { isMarkdownFile, normalizePath, noteTitleFromPath } from "./path";
+import { markdownTokenPattern, scanNoteTags } from "./parserTags";
 import { parseFrontmatter } from "./propertiesFrontmatter";
 import type { NoteFile, ParsedLink, ParsedNote } from "./types";
 
-const WIKILINK_RE = /(!)?\[\[([^\]\n]+)\]\]/g;
-const MARKDOWN_LINK_RE = /(?<!!)\[[^\]\n]+\]\(([^)\n]+?\.md(?:#[^)]+)?)\)/g;
+const WIKILINK_RE = /(?<embed>!)?\[\[(?<wiki>[^\]\r\n]+)\]\]/g;
+const MARKDOWN_LINK_RE = /(?<!!)\[(?<label>[^\[\]\r\n]+)\]\((?<href>(?:[^()\r\n]|\([^()\r\n]*\))+)\)/;
+const LINK_TOKEN = markdownTokenPattern(/\\[\\\[]/, WIKILINK_RE, MARKDOWN_LINK_RE);
+const EXTERNAL = /^(?:[a-z][a-z\d+.-]*:|[/\\]{2})/i;
 const HEADING_RE = /^#{1,6}\s+(.+)$/gm;
+
+export interface NoteLinkSpan extends ParsedLink {
+  start: number;
+  end: number;
+  unresolved?: "missing-name" | "ambiguous" | "path";
+}
 
 export function parseNote(file: NoteFile): ParsedNote {
   const normalizedPath = normalizePath(file.path);
@@ -13,7 +21,7 @@ export function parseNote(file: NoteFile): ParsedNote {
   const { tags, outsideBlocks } = scanNoteTags(body, frontmatter);
   const title = titleFromBodyOrPath(outsideBlocks, normalizedPath);
   const headings = [...outsideBlocks.matchAll(HEADING_RE)].map((match) => match[1].trim());
-  const links = [...parseWikiLinks(body), ...parseMarkdownLinks(body)];
+  const links = scanLinks(body, file.content.length - body.length);
   const excerpt = body
     .replace(HEADING_RE, "")
     .replace(WIKILINK_RE, "$2")
@@ -38,30 +46,49 @@ function titleFromBodyOrPath(body: string, path: string): string {
   return heading?.[1].trim() || noteTitleFromPath(path);
 }
 
-function parseWikiLinks(content: string): ParsedLink[] {
-  return [...content.matchAll(WIKILINK_RE)].map((match) => {
-    const raw = match[2].trim();
-    const [targetAndHeading, alias] = raw.split("|").map((part) => part.trim());
-    const [target, heading] = targetAndHeading.split("#").map((part) => part.trim());
-    return {
-      type: match[1] ? "embed" : "wikilink",
-      raw,
-      target: normalizePath(target),
-      alias: alias || undefined,
-      heading: heading || undefined
-    };
-  });
+// Positions refer to the original content, including any frontmatter and CRLFs.
+export function noteLinkSpans(note: ParsedNote): NoteLinkSpan[] {
+  if (note.links.every((link): link is NoteLinkSpan => "start" in link && "end" in link)) return note.links;
+  const { body } = parseFrontmatter(note.content);
+  return scanLinks(body, note.content.length - body.length);
 }
 
-function parseMarkdownLinks(content: string): ParsedLink[] {
-  return [...content.matchAll(MARKDOWN_LINK_RE)].map((match) => {
-    const raw = decodeURIComponent(match[1].trim());
-    const [target, heading] = raw.split("#").map((part) => part.trim());
-    return {
-      type: "markdown",
-      raw,
-      target: isMarkdownFile(target) ? normalizePath(target) : ensureMarkdownPath(target),
+function scanLinks(body: string, offset: number): NoteLinkSpan[] {
+  const links: NoteLinkSpan[] = [];
+  for (const match of body.matchAll(LINK_TOKEN)) {
+    const { wiki, embed, href, label } = match.groups!;
+    if (!wiki && !href) continue;
+    const raw = (wiki ?? href).trim();
+    const [destination, alias] = wiki ? raw.split("|", 2) : [raw, label];
+    const hash = destination.indexOf("#");
+    const path = (hash < 0 ? destination : destination.slice(0, hash)).trim();
+    const fragment = hash < 0 ? "" : destination.slice(hash + 1).trim();
+    const target = wiki ? path : decodeLinkPart(path);
+    const heading = wiki ? fragment : decodeLinkPart(fragment);
+    if (EXTERNAL.test(target) || (!target && !heading)) continue;
+    if (href && target && !isMarkdownFile(target)) continue;
+
+    const start = offset + match.index;
+    links.push({
+      start,
+      end: start + match[0].length,
+      type: wiki ? (embed ? "embed" : "wikilink") : "markdown",
+      raw: wiki ? raw : target + (hash < 0 ? "" : "#" + heading),
+      target: normalizePath(target),
+      alias: alias?.trim() || undefined,
       heading: heading || undefined
-    };
+    });
+  }
+  return links;
+}
+
+function decodeLinkPart(value: string): string {
+  // Decode each run separately: a literal '%' must not invalidate unrelated escapes.
+  return value.replace(/(?:%[\da-f]{2})+/gi, (bytes) => {
+    try {
+      return decodeURIComponent(bytes);
+    } catch {
+      return bytes;
+    }
   });
 }

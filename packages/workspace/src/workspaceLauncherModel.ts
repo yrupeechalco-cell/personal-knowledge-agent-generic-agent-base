@@ -1,4 +1,4 @@
-import type { ParsedNote } from "@knowledge-agent/core";
+import { articleProfileFromNote, ensureMarkdownPath, normalizePath, type ParsedNote } from "@knowledge-agent/core";
 
 export type WorkspaceLauncherItemKind = "command" | "note" | "search" | "create";
 
@@ -28,7 +28,7 @@ export function filterLauncherItems(
         .toLocaleLowerCase();
       const fuzzyScore = normalized ? fuzzyMatchScore(searchable, normalized) : 1;
       const recent = recentRank.has(item.id) ? Math.max(0, 12 - (recentRank.get(item.id) ?? 12)) : 0;
-      return { item, index, score: fuzzyScore + recent };
+      return { item, index, score: fuzzyScore ? fuzzyScore + recent : 0 };
     })
     .filter((entry) => entry.score > 0)
     .sort((left, right) => right.score - left.score || left.index - right.index)
@@ -41,29 +41,44 @@ export function buildQuickSwitcherItems(
   writable: boolean,
   recentPaths: string[] = []
 ): WorkspaceLauncherItem[] {
-  const noteItems = notes.map((note) => ({
-    id: `note:${note.path}`,
-    kind: "note" as const,
-    label: note.title,
-    detail: note.path,
-    path: note.path,
-    keywords: aliasesForNote(note)
-  }));
-  const filtered = filterLauncherItems(
-    noteItems,
-    query,
-    recentPaths.map((path) => `note:${path}`)
-  );
-  const exactPath = ensureMarkdownName(query);
-  const exactExists = notes.some((note) => {
-    const loweredQuery = query.trim().toLocaleLowerCase();
-    return (
-      note.path.toLocaleLowerCase() === exactPath.toLocaleLowerCase()
-      || note.title.toLocaleLowerCase() === loweredQuery
-      || aliasesForNote(note).some((alias) => alias.toLocaleLowerCase() === loweredQuery)
-    );
-  });
-  if (writable && query.trim() && !exactExists) {
+  const term = query.trim().toLocaleLowerCase();
+  const pathTerm = normalizePath(term);
+  const exactPath = ensureMarkdownPath(query.trim());
+  const loweredPath = exactPath.toLocaleLowerCase();
+  const recent = new Map(recentPaths.map((path, index) => [path, index]));
+  let exactExists = false;
+  const filtered: WorkspaceLauncherItem[] = notes
+    .map((note) => {
+      const sources = noteFields(note);
+      let score = term ? 0 : 1;
+      for (const source of sources) {
+        if (!term) break;
+        const needle = source.field === "path" ? pathTerm : term;
+        if (!needle) continue;
+        const value = source.value.toLocaleLowerCase();
+        if (source.field === "path" ? value === loweredPath
+          : (source.field === "title" || source.field === "alias") && value === term) {
+          exactExists = true;
+        }
+        const rank = value.includes(needle)
+          ? fieldScore(source, needle)
+          : Math.min(99, fuzzyMatchScore(value, needle));
+        score = Math.max(score, rank);
+      }
+      return { note, sources, score, recent: recent.get(note.path) ?? recentPaths.length };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.recent - b.recent || (term ? compareNotes(a.note, b.note) : 0))
+    .slice(0, 80)
+    .map(({ note, sources }) => ({
+      id: `note:${note.path}`,
+      kind: "note",
+      label: note.title,
+      detail: note.path,
+      path: note.path,
+      keywords: sources.filter(({ field }) => field !== "title" && field !== "path").map(({ value }) => value)
+    }));
+  if (writable && term && !exactExists) {
     filtered.push({
       id: `create:${exactPath}`,
       kind: "create",
@@ -73,6 +88,50 @@ export function buildQuickSwitcherItems(
     });
   }
   return filtered.slice(0, 80);
+}
+
+const fieldWeights = { title: 600, alias: 500, path: 400, tag: 300, metadata: 200, content: 100 };
+
+interface SearchSource {
+  field: keyof typeof fieldWeights;
+  value: string;
+  key?: string;
+}
+
+function noteFields(note: ParsedNote): SearchSource[] {
+  const aliases = aliasesForNote(note);
+  const fields: SearchSource[] = [
+    { field: "title", value: note.title },
+    { field: "path", value: note.path },
+    ...aliases.map((value) => ({ field: "alias" as const, value })),
+    ...note.tags.map((tag) => ({ field: "tag" as const, value: `#${tag}` }))
+  ];
+  if (!Object.keys(note.frontmatter).length) return fields;
+
+  // Include normalized card values (e.g. calendar dates) as well as custom properties.
+  const seen = new Set([...aliases, ...note.tags, ...note.tags.map((tag) => `#${tag}`)]);
+  for (const [key, raw] of [...Object.entries(note.frontmatter), ...Object.entries(articleProfileFromNote(note))]) {
+    const values = Array.isArray(raw) ? raw : [String(raw)];
+    if (values.every((value) => seen.has(value))) continue;
+    const value = values.join(" / ").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    fields.push({ field: "metadata", value, key });
+  }
+  return fields;
+}
+
+function fieldScore({ field, value }: SearchSource, term: string): number {
+  const weight = fieldWeights[field];
+  if (field === "content" || !term) return weight;
+  const text = value.toLocaleLowerCase();
+  if (field === "path" && text.replace(/\.md$/, "") === term) return weight + 300;
+  if (text !== term && !(field === "tag" && text.slice(1) === term)) return weight;
+  return weight + (field === "tag" || field === "metadata" ? 25 : 300);
+}
+
+function compareNotes(a: ParsedNote, b: ParsedNote): number {
+  return a.title.localeCompare(b.title) || a.path.localeCompare(b.path);
 }
 
 export interface VaultSearchMatch {
@@ -85,12 +144,15 @@ export interface VaultSearchMatch {
 export function searchVaultNotes(notes: ParsedNote[], rawQuery: string): VaultSearchMatch[] {
   const query = rawQuery.trim();
   if (!query) return [];
-  const groups = splitOrGroups(query).map(tokenizeSearchGroup).filter((group) => group.length > 0);
+  const groups = tokenizeSearch(query);
   if (groups.length === 0) return [];
 
   return notes
     .map((note) => {
-      const evaluations = groups.map((group) => evaluateSearchGroup(note, group));
+      const body = note.content.replace(/^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?---[ \t]*(?:\r?\n|$)/, "");
+      const fields = noteFields(note);
+      fields.push({ field: "content", value: body });
+      const evaluations = groups.map((group) => evaluateSearchGroup(note, fields, body, group));
       const best = evaluations
         .filter((evaluation) => evaluation.matches)
         .sort((left, right) => right.score - left.score)[0];
@@ -99,11 +161,11 @@ export function searchVaultNotes(notes: ParsedNote[], rawQuery: string): VaultSe
         note,
         matchCount: best.matchCount,
         score: best.score,
-        snippet: searchSnippet(note.content, best.firstNeedle)
+        snippet: searchSnippet(best.context, best.firstNeedle)
       };
     })
     .filter((match): match is VaultSearchMatch => Boolean(match))
-    .sort((left, right) => right.score - left.score || left.note.title.localeCompare(right.note.title))
+    .sort((left, right) => right.score - left.score || compareNotes(left.note, right.note))
     .slice(0, 200);
 }
 
@@ -115,130 +177,129 @@ interface SearchToken {
   property?: { key: string; value?: string };
 }
 
-function splitOrGroups(query: string): string[] {
-  const groups: string[] = [];
-  let current = "";
-  let quote = false;
-  let regex = false;
-  for (let index = 0; index < query.length; index += 1) {
-    const char = query[index];
-    const previous = query[index - 1];
-    if (char === "\"" && previous !== "\\") quote = !quote;
-    if (char === "/" && previous !== "\\" && !quote) regex = !regex;
-    if (!quote && !regex && query.slice(index, index + 4).toUpperCase() === " OR ") {
-      groups.push(current.trim());
-      current = "";
-      index += 3;
+function tokenizeSearch(query: string): SearchToken[][] {
+  // Only a standalone OR separates groups. Slashes in paths are not regex delimiters.
+  const rawTokens = query.match(/-?(?:[a-z-]+:)?(?:"(?:\\.|[^"\\])*"|\/(?:\\.|[^/\\])+\/[gimsuy]*|\[[^\]]+\]|\S+)(?=\s|$)/gi) ?? [];
+  const groups: SearchToken[][] = [];
+  let group: SearchToken[] = [];
+  for (const raw of rawTokens) {
+    if (raw.toUpperCase() === "OR" && group.length) {
+      groups.push(group);
+      group = [];
       continue;
     }
-    current += char;
+    group.push(parseSearchToken(raw));
   }
-  if (current.trim()) groups.push(current.trim());
+  if (group.length) groups.push(group);
   return groups;
 }
 
-function tokenizeSearchGroup(group: string): SearchToken[] {
-  const rawTokens = group.match(/-?(?:[a-z-]+:)?(?:"(?:\\.|[^"])*"|\/(?:\\.|[^/])+\/[gimsuy]*|\[[^\]]+\]|\S+)/gi) ?? [];
-  return rawTokens.map((raw) => {
-    const negative = raw.startsWith("-");
-    const token = negative ? raw.slice(1) : raw;
-    if (token.startsWith("[") && token.endsWith("]")) {
-      const [key, ...rest] = token.slice(1, -1).split(":");
-      return {
-        negative,
-        value: token,
-        property: { key: key.trim(), value: rest.join(":").trim() || undefined }
-      };
+function parseSearchToken(raw: string): SearchToken {
+  const negative = raw.startsWith("-");
+  const token = negative ? raw.slice(1) : raw;
+  if (token.startsWith("[") && token.endsWith("]")) {
+    const [key, ...rest] = token.slice(1, -1).split(":");
+    return {
+      negative,
+      value: token,
+      property: { key: key.trim(), value: stripSearchQuotes(rest.join(":").trim()) || undefined }
+    };
+  }
+  const fieldMatch = /^(file|path|content|tag|task|task-todo|task-done):(.*)$/i.exec(token);
+  const field = fieldMatch?.[1].toLowerCase();
+  const value = stripSearchQuotes(fieldMatch?.[2] ?? token);
+  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(value);
+  let regex: RegExp | undefined;
+  if (regexMatch) {
+    try {
+      regex = new RegExp(regexMatch[1], regexMatch[2].replace("g", ""));
+    } catch {
+      regex = undefined;
     }
-    const fieldMatch = /^([a-z-]+):(.*)$/i.exec(token);
-    const field = fieldMatch?.[1].toLowerCase();
-    const value = stripSearchQuotes(fieldMatch?.[2] ?? token);
-    const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(value);
-    let regex: RegExp | undefined;
-    if (regexMatch) {
-      try {
-        regex = new RegExp(regexMatch[1], regexMatch[2].replace("g", ""));
-      } catch {
-        regex = undefined;
-      }
-    }
-    return { negative, field, value, regex };
-  });
+  }
+  return { negative, field, value, regex };
 }
 
-function evaluateSearchGroup(note: ParsedNote, tokens: SearchToken[]) {
+function evaluateSearchGroup(note: ParsedNote, fields: SearchSource[], body: string, tokens: SearchToken[]) {
   let score = 0;
   let matchCount = 0;
   let firstNeedle = "";
+  let context = body;
   for (const token of tokens) {
-    const result = evaluateSearchToken(note, token);
-    if (token.negative ? result.matches : !result.matches) {
-      return { matches: false, score: 0, matchCount: 0, firstNeedle: "" };
+    const result = evaluateSearchToken(note, fields, body, token);
+    if (token.negative ? result.count > 0 : result.count === 0) {
+      return { matches: false, score: 0, matchCount: 0, firstNeedle: "", context: "" };
     }
     if (!token.negative) {
       score += result.score;
       matchCount += result.count;
-      if (!firstNeedle) firstNeedle = result.needle;
+      if (!firstNeedle && result.context) {
+        firstNeedle = result.needle;
+        context = result.context;
+      }
     }
   }
-  return { matches: true, score, matchCount, firstNeedle };
+  return { matches: true, score, matchCount, firstNeedle, context };
 }
 
-function evaluateSearchToken(note: ParsedNote, token: SearchToken) {
+function evaluateSearchToken(note: ParsedNote, fields: SearchSource[], body: string, token: SearchToken) {
   if (token.property) {
-    const value = note.frontmatter[token.property.key];
-    if (value === undefined) return emptyTokenResult();
-    if (!token.property.value) return { matches: true, score: 5, count: 1, needle: token.property.key };
+    const { key, value: needle } = token.property;
+    if (!Object.hasOwn(note.frontmatter, key)) return emptyTokenResult();
+    const value = note.frontmatter[key];
     const values = Array.isArray(value) ? value.map(String) : [String(value)];
-    const count = values.filter((item) => includesSearchValue(item, token.property?.value ?? "")).length;
-    return { matches: count > 0, score: count * 5, count, needle: token.property.value };
+    const count = needle ? values.filter((item) => includesSearchValue(item, needle)).length : 1;
+    return { score: fieldWeights.metadata, count, needle: needle ?? key, context: `${key}: ${values.join(", ")}` };
   }
 
   const field = token.field;
   if (field === "task" || field === "task-todo" || field === "task-done") {
-    const taskLines = note.content.split(/\r?\n/).filter((line) => {
+    const taskLines = body.split(/\r?\n/).filter((line) => {
       if (field === "task-todo") return /^\s*[-*]\s+\[ \]/.test(line);
       if (field === "task-done") return /^\s*[-*]\s+\[[xX]\]/.test(line);
       return /^\s*[-*]\s+\[[ xX]\]/.test(line);
     });
-    const count = taskLines.filter((line) => tokenMatches(line, token)).length;
-    return { matches: count > 0, score: count * 4, count, needle: token.value };
+    const matches = taskLines.filter((line) =>
+      token.regex ? regexMatch(line, token.regex) !== undefined : includesSearchValue(line, token.value));
+    return { score: fieldWeights.content, count: matches.length, needle: token.value, context: matches[0] ?? "" };
   }
 
-  const sources =
-    field === "file"
-      ? [{ value: leafName(note.path), weight: 7 }]
-      : field === "path"
-        ? [{ value: note.path, weight: 6 }]
-        : field === "content"
-          ? [{ value: note.content, weight: 2 }]
-          : field === "tag"
-            ? note.tags.map((tag) => ({ value: `#${tag}`, weight: 6 }))
-            : [
-                { value: note.title, weight: 8 },
-                { value: note.path, weight: 5 },
-                ...aliasesForNote(note).map((alias) => ({ value: alias, weight: 7 })),
-                { value: note.content, weight: 1 }
-              ];
+  const sources: SearchSource[] = field === "file"
+    ? [{ field: "path", value: leafName(note.path) }]
+    : field ? fields.filter((source) => source.field === field) : fields;
   let count = 0;
   let score = 0;
+  let context = "";
+  let needle = token.value;
   for (const source of sources) {
-    const sourceCount = tokenMatchCount(source.value, token);
+    const term = source.field === "path" ? normalizePath(token.value) : token.value;
+    const match = token.regex ? regexMatch(source.value, token.regex) : term;
+    if (match === undefined) continue;
+    const sourceCount = token.regex ? 1 : tokenMatchCount(source.value, term);
+    if (!sourceCount) continue;
     count += sourceCount;
-    score += sourceCount * source.weight;
+    const rank = fieldScore(source, token.regex ? "" : term.toLocaleLowerCase());
+    if (rank > score) {
+      score = rank;
+      // The launcher already displays title and path. Leave room for another term or a body preview.
+      context = source.field === "path" || source.field === "title" ? ""
+        : source.key ? `${source.key}: ${source.value}` : source.value;
+      needle = match;
+    }
   }
-  return { matches: count > 0, score, count, needle: token.value };
+  // Repetition breaks ties, but cannot move a body match above a stronger field.
+  return { score: score + Math.min(20, count), count, needle, context };
 }
 
-function tokenMatches(source: string, token: SearchToken): boolean {
-  return token.regex ? token.regex.test(source) : includesSearchValue(source, token.value);
+function regexMatch(source: string, regex: RegExp): string | undefined {
+  regex.lastIndex = 0;
+  return regex.exec(source)?.[0];
 }
 
-function tokenMatchCount(source: string, token: SearchToken): number {
-  if (!token.value) return 0;
-  if (token.regex) return token.regex.test(source) ? 1 : 0;
+function tokenMatchCount(source: string, value: string): number {
+  if (!value) return 0;
   const haystack = source.toLocaleLowerCase();
-  const needle = token.value.toLocaleLowerCase();
+  const needle = value.toLocaleLowerCase();
   let count = 0;
   let offset = 0;
   while (offset < haystack.length) {
@@ -257,7 +318,7 @@ function aliasesForNote(note: ParsedNote): string[] {
 }
 
 function searchSnippet(content: string, needle: string): string {
-  const compact = content.replace(/^---[\s\S]*?\n---\s*/m, "").replace(/\s+/g, " ").trim();
+  const compact = content.replace(/\s+/g, " ").trim();
   if (!compact) return "（空笔记）";
   const index = needle ? compact.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase()) : -1;
   if (index < 0) return compact.slice(0, 180);
@@ -272,11 +333,6 @@ function includesSearchValue(source: string, query: string): boolean {
 
 function stripSearchQuotes(value: string): string {
   return value.replace(/^"(.*)"$/, "$1").replace(/\\"/g, "\"");
-}
-
-function ensureMarkdownName(value: string): string {
-  const normalized = value.trim().replace(/\\/g, "/").replace(/^\/+/, "");
-  return /\.md$/i.test(normalized) ? normalized : `${normalized}.md`;
 }
 
 function leafName(path: string): string {
@@ -303,5 +359,5 @@ function fuzzyMatchScore(source: string, query: string): number {
 }
 
 function emptyTokenResult() {
-  return { matches: false, score: 0, count: 0, needle: "" };
+  return { score: 0, count: 0, needle: "", context: "" };
 }

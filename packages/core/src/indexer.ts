@@ -1,7 +1,13 @@
 import { ensureMarkdownPath, isMarkdownFile, normalizePath, pathStem } from "./path";
-import { parseNote } from "./parser";
+import { parseNote, type NoteLinkSpan } from "./parser";
 import { safetyDecisionForPath } from "./safety";
 import type { GraphEdge, GraphNode, NoteFile, NoteGraph, ParsedLink, ParsedLinkEdge, ParsedNote, VaultIndex } from "./types";
+
+interface LinkLookup {
+  noteByPath: VaultIndex["noteByPath"];
+  byStem: Map<string, string | undefined>;
+  byTitle: Map<string, string | undefined>;
+}
 
 export function buildVaultIndex(files: NoteFile[], options: { includeExcludedPaths?: boolean } = {}): VaultIndex {
   const notes = files
@@ -11,11 +17,14 @@ export function buildVaultIndex(files: NoteFile[], options: { includeExcludedPat
     .sort((a, b) => a.path.localeCompare(b.path));
 
   const noteByPath = new Map(notes.map((note) => [note.path.toLowerCase(), note]));
-  const byStem = new Map<string, ParsedNote[]>();
+  const lookup: LinkLookup = { noteByPath, byStem: new Map(), byTitle: new Map() };
 
   for (const note of notes) {
     const stem = pathStem(note.path);
-    byStem.set(stem, [...(byStem.get(stem) ?? []), note]);
+    const title = note.title.toLowerCase();
+    // A present key with no path is ambiguous, not a missing name.
+    lookup.byStem.set(stem, lookup.byStem.has(stem) ? undefined : note.path);
+    lookup.byTitle.set(title, lookup.byTitle.has(title) ? undefined : note.path);
   }
 
   const backlinks = new Map<string, ParsedLinkEdge[]>();
@@ -23,7 +32,7 @@ export function buildVaultIndex(files: NoteFile[], options: { includeExcludedPat
   const unresolvedLinks: ParsedLinkEdge[] = [];
 
   for (const note of notes) {
-    const edges = note.links.map((link) => linkToEdge(note.path, link, noteByPath, byStem));
+    const edges = note.links.map((link) => linkToEdge(note.path, link, lookup));
     outlinks.set(note.path, edges);
     for (const edge of edges) {
       if (!edge.resolved) {
@@ -49,13 +58,16 @@ export function buildNoteGraph(index: VaultIndex, centerPath: string): NoteGraph
   addNode(nodes, center, 0, "center");
   const firstHop = [
     ...(index.outlinks.get(center) ?? []).map((edge) => ({ edge, direction: "out" as const })),
-    ...(index.backlinks.get(center) ?? []).map((edge) => ({ edge, direction: "back" as const }))
+    ...(index.backlinks.get(center) ?? [])
+      .filter((edge) => edge.source !== center)
+      .map((edge) => ({ edge, direction: "back" as const }))
   ];
 
   for (const item of firstHop) {
     const target = item.direction === "out" ? item.edge.target : item.edge.source;
     addNode(nodes, target, 1, item.direction, item.edge.resolved);
     edges.push(toGraphEdge(item.edge));
+    if (!item.edge.resolved || target === center) continue;
 
     const secondHop = index.outlinks.get(target) ?? [];
     for (const related of secondHop.slice(0, 6)) {
@@ -92,10 +104,10 @@ export function buildVaultGraph(index: VaultIndex): NoteGraph {
 function linkToEdge(
   source: string,
   link: ParsedLink,
-  noteByPath: Map<string, ParsedNote>,
-  byStem: Map<string, ParsedNote[]>
+  lookup: LinkLookup
 ): ParsedLinkEdge {
-  const resolvedPath = resolveLink(link, noteByPath, byStem);
+  // Keep the same resolution on the freshly parsed span for preview and navigation.
+  const { resolvedPath } = Object.assign(link, resolveLink(source, link, lookup));
   return {
     source,
     target: resolvedPath ?? link.target,
@@ -107,19 +119,34 @@ function linkToEdge(
   };
 }
 
-function resolveLink(
-  link: ParsedLink,
-  noteByPath: Map<string, ParsedNote>,
-  byStem: Map<string, ParsedNote[]>
-): string | undefined {
+function resolveLink(source: string, link: ParsedLink, lookup: LinkLookup): Pick<NoteLinkSpan, "resolvedPath" | "unresolved"> {
   const target = normalizePath(link.target);
-  const exact = ensureMarkdownPath(target).toLowerCase();
-  const exactMatch = noteByPath.get(exact);
-  if (exactMatch) return exactMatch.path;
+  if (!target) return link.heading ? { resolvedPath: source } : { unresolved: "path" };
+  if (/(?:^|\/)\.{0,2}$/.test(target)) return { unresolved: "path" };
+
+  // The parser normalizes away leading slashes; raw retains a vault-root reference.
+  const rooted = /^[/\\]/.test(link.raw);
+  const bare = !rooted && !target.includes("/") && link.type !== "markdown";
+  const relative = !rooted && (bare || link.type === "markdown" || /^\.{1,2}\//.test(target));
+  const parts = relative ? source.split("/").slice(0, -1) : [];
+  for (const part of target.split("/")) {
+    if (part === ".") continue;
+    if (part === "..") {
+      if (!parts.length) return { unresolved: "path" };
+      parts.pop();
+    } else {
+      parts.push(part);
+    }
+  }
+  const exact = lookup.noteByPath.get(ensureMarkdownPath(parts.join("/")).toLowerCase());
+  if (exact) return { resolvedPath: exact.path };
+  if (!bare) return { unresolved: "path" };
 
   const stem = pathStem(target);
-  const stemMatches = byStem.get(stem) ?? [];
-  return stemMatches.length === 1 ? stemMatches[0].path : undefined;
+  const names = lookup.byStem.has(stem) || isMarkdownFile(target) ? lookup.byStem : lookup.byTitle;
+  const resolvedPath = names.get(stem);
+  if (resolvedPath) return { resolvedPath };
+  return { unresolved: names.has(stem) ? "ambiguous" : "missing-name" };
 }
 
 function addNode(

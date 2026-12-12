@@ -34,9 +34,15 @@ export function uniqueTags(tags: string[]): string[] {
 const FENCE = /^(?: {0,3}> ?)* {0,3}(?<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^(?: {0,3}> ?)* {0,3}\k<fence>[`~]*[ \t]*$|(?![\s\S]))/;
 const CODE_SPAN = /(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/;
 const BLOCK = /^(?: {4}|\t)[^\n]*|<!--[\s\S]*?(?:-->|(?![\s\S]))|%%[\s\S]*?%%|<pre\b[^>]*>[\s\S]*?<\/pre>/;
-const INLINE = /<code\b[^>]*>[\s\S]*?<\/code>|\[\[[^\]\n]*\]\]|\]\([^\n)]*\)/;
+const HTML_CODE = /<code\b[^>]*>[\s\S]*?<\/code>/;
+const INLINE = /\[\[[^\]\n]*\]\]|\]\([^\n)]*\)/;
 const HASHTAG = /(?<=^|[\s,，。！？、；：;（【“「])#[\p{L}\p{M}\p{N}_/-]+/u;
-const TOKEN = new RegExp([FENCE, BLOCK, CODE_SPAN, INLINE, HASHTAG].map((part) => part.source).join("|"), "gimu");
+const TOKEN = markdownTokenPattern(INLINE, HASHTAG);
+
+export function markdownTokenPattern(...tokens: RegExp[]): RegExp {
+  const parts = [FENCE, BLOCK, CODE_SPAN, HTML_CODE, ...tokens];
+  return new RegExp(parts.map((part) => part.source).join("|"), "gimu");
+}
 
 function inlineTag(token: string): string {
   if (!token.startsWith("#")) return "";

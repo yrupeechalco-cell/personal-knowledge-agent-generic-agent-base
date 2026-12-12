@@ -45,4 +45,98 @@ describe("workspace launcher model", () => {
     expect(searchVaultNotes(notes, "矩阵 -机油")).toHaveLength(1);
     expect(searchVaultNotes(notes, "润滑 OR 特征值")).toHaveLength(2);
   });
+
+  it("only promotes recent entries that actually match", () => {
+    const items: WorkspaceLauncherItem[] = [{ id: "open", kind: "command", label: "打开" }];
+    expect(filterLauncherItems(items, "无匹配", ["open"])).toEqual([]);
+    expect(buildQuickSwitcherItems(notes, "动力", false, ["学习/线性代数.md"]).map((item) => item.path))
+      .toEqual(["项目/发动机.md"]);
+  });
+
+  it("finds the displayed card fields and #keywords even when the body contains none of them", () => {
+    const card = parseNote({ path: "卡片.md", content: [
+      "---", "摘要: 海面观测", "type: 实验记录", "domain: 海洋学", "authors: [李明, 张三]",
+      "source: https://example.org/study", "created: 2024-01-23", "published: 2025-04-17",
+      "关键词: [潮汐, 水文]", "status: draft", "---", "# 记录", "无关正文"
+    ].join("\n") });
+    for (const query of ["海面观测", "实验记录", "海洋学", "李明", "https://example.org/study",
+      "2024-01-23", "2025-04-17", "潮汐", "#水文", "draft"]) {
+      expect(searchVaultNotes([card], query), query).toMatchObject([{ snippet: expect.stringContaining(query) }]);
+      expect(buildQuickSwitcherItems([card], query, false), query).toMatchObject([{ path: card.path }]);
+    }
+    expect(buildQuickSwitcherItems([card], "潮汐", true).at(-1)?.kind).toBe("create");
+    expect(buildQuickSwitcherItems(notes, "动力核心", true).map((item) => item.kind)).toEqual(["note"]);
+  });
+
+  it("keeps duplicate titles distinct and ranks exact title, title, path, tag and metadata above body frequency", () => {
+    const ranked = [
+      { path: "正文.md", content: "# 长文\n" + "潮汐".repeat(150) },
+      { path: "作者.md", content: "---\nauthor: 潮汐\n---\n# 观测" },
+      { path: "标签.md", content: "---\ntags: [潮汐]\n---\n# 主题" },
+      { path: "潮汐/图.md", content: "# 示意图" },
+      { path: "手册.md", content: "# 潮汐预报" },
+      { path: "B/资料.md", content: "# 潮汐" },
+      { path: "A/资料.md", content: "# 潮汐" }
+    ].map(parseNote);
+    const order = ["A/资料.md", "B/资料.md", "手册.md", "潮汐/图.md", "标签.md", "作者.md", "正文.md"];
+    const results = searchVaultNotes(ranked, "潮汐");
+    expect(results.map((item) => item.note.path)).toEqual(order);
+    expect(results.at(-1)?.matchCount).toBe(150);
+    expect(buildQuickSwitcherItems(ranked, "潮汐", false, ["作者.md"]).map((item) => item.path))
+      .toEqual(order.slice(0, -1));
+  });
+
+  it("keeps content and task filters in the body and applies exclusions to the correct source", () => {
+    const card = parseNote({ path: "文献/a.md", content: [
+      "---", "author: 陈文", "tags: [流量]", "description: |", "  - [ ] 元数据", "---",
+      "# 文章", "资料", "---", "保留这一行", "---", "- [x] 校核"
+    ].join("\r\n") });
+    expect(searchVaultNotes([card], "content:陈文")).toEqual([]);
+    expect(searchVaultNotes([card], "task-todo:元数据")).toEqual([]);
+    expect(searchVaultNotes([card], "资料 -content:陈文 -task-todo:元数据")).toHaveLength(1);
+    expect(searchVaultNotes([card], "资料 -#流量")).toEqual([]);
+    expect(searchVaultNotes([card], "-[author:陈文]")).toEqual([]);
+    expect(searchVaultNotes([card], "content:保留")).toMatchObject([{ snippet: expect.stringContaining("保留这一行") }]);
+  });
+
+  it("combines slash paths, quoted phrases and regexes with OR and scoped exclusions", () => {
+    expect(searchVaultNotes(notes, 'path:项目/发动机 OR content:"矩阵、向量"')).toHaveLength(2);
+    expect(searchVaultNotes(notes, "path:项目/发动机 -tag:#车辆 OR content:/特征.值|特征值/"))
+      .toMatchObject([{ note: { path: "学习/线性代数.md" } }]);
+    expect(searchVaultNotes(notes, 'content:"矩阵 OR 向量"')).toEqual([]);
+    expect(searchVaultNotes(notes, "content:/矩阵 OR 向量/")).toEqual([]);
+  });
+
+  it("shows evidence for the matched text or property instead of repeating a path filter", () => {
+    const note = parseNote({
+      path: "资料/读书.md",
+      content: "---\nauthor: 林晓\n---\n# 读书\n" + "序言".repeat(120) + "章节末尾"
+    });
+    expect(searchVaultNotes([note], 'path:资料 content:"章节末尾"')[0].snippet).toContain("章节末尾");
+    expect(searchVaultNotes([note], "file:读书 [author:林晓]")[0].snippet).toContain("林晓");
+    expect(searchVaultNotes([note], "path:资料")[0].snippet).toContain("序言");
+  });
+
+  it("searches normalized profile dates, parsed keywords and both spellings of an exact path", () => {
+    const note = parseNote({
+      path: "集合/记录.md",
+      content: "---\npublished: 2024/3/7\nkeywords: [海流]\n---\n# 观测"
+    });
+    for (const query of ["2024-03-07", "#海流", "集合/记录", "集合\\记录"]) {
+      expect(searchVaultNotes([note], query), query).toMatchObject([{ note }]);
+      expect(buildQuickSwitcherItems([note], query, false), query).toMatchObject([{ path: note.path }]);
+    }
+    expect(buildQuickSwitcherItems([note], "/集合/记录", true)).toMatchObject([{ kind: "note", path: note.path }]);
+  });
+
+  it("preserves text between an empty header and the next horizontal rule", () => {
+    const reports = ["A.md", "B.md"].map((path) => parseNote({ path, content: "---\n---\n观观\n---\n正文" }));
+    expect(searchVaultNotes(reports, "content:观观")).toHaveLength(2);
+  });
+
+  it("keeps regex state local to each source", () => {
+    const plain = ["A.md", "B.md"].map((path) => parseNote({ path, content: "观观" }));
+    expect(searchVaultNotes(plain, "content:/观/y")).toHaveLength(2);
+    expect(searchVaultNotes(plain, "-content:/观/y")).toEqual([]);
+  });
 });
