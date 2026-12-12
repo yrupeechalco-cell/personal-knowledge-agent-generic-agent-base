@@ -23,6 +23,9 @@ mod note_move_tests;
 mod note_write;
 #[cfg(test)]
 mod note_write_tests;
+mod settings_store;
+#[cfg(test)]
+mod settings_store_tests;
 mod trash;
 #[cfg(test)]
 mod trash_reliability_tests;
@@ -641,43 +644,18 @@ fn git_push(root: String) -> Result<String, String> {
 
 #[tauri::command]
 fn load_app_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    let path = settings_path(&app)?;
-    if !path.exists() {
-        return Ok(AppSettings::default());
-    }
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    parse_json_document(&text)
+    settings_store::load(&settings_path(&app)?)
 }
 
 #[tauri::command]
 fn save_app_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
-    let existing = load_app_settings(app.clone()).unwrap_or_default();
-    let merged = AppSettings {
-        vault_path: settings.vault_path.or(existing.vault_path),
-        github_repo: settings.github_repo.or(existing.github_repo),
-        model_provider: settings.model_provider.or(existing.model_provider),
-        model: settings.model.or(existing.model),
-        agent_mode: settings.agent_mode.or(existing.agent_mode),
-        deep_seek_api_key_configured: settings
-            .deep_seek_api_key_configured
-            .or(existing.deep_seek_api_key_configured),
-        deep_seek_api_key_updated_at_ms: settings
-            .deep_seek_api_key_updated_at_ms
-            .or(existing.deep_seek_api_key_updated_at_ms),
-        deep_seek_api_key_status: settings
-            .deep_seek_api_key_status
-            .or(existing.deep_seek_api_key_status),
-        deep_seek_api_key_validated_at_ms: settings
-            .deep_seek_api_key_validated_at_ms
-            .or(existing.deep_seek_api_key_validated_at_ms),
-    };
-    write_app_settings(&app, &merged)
+    settings_store::save(&settings_path(&app)?, settings)
 }
 
 #[tauri::command]
 fn load_model_settings(app: tauri::AppHandle) -> Result<ModelSettings, String> {
-    let settings = load_app_settings(app.clone()).unwrap_or_default();
-    let credential = deepseek_credential_info(&app)?;
+    let (settings, credential) =
+        settings_store::snapshot(&settings_path(&app)?, || deepseek_credential_info(&app))?;
     Ok(ModelSettings {
         provider: settings
             .model_provider
@@ -702,15 +680,7 @@ fn save_model_settings(
     model: String,
     agent_mode: String,
 ) -> Result<ModelSettings, String> {
-    let mut settings = load_app_settings(app.clone()).unwrap_or_default();
-    settings.model_provider = Some(if provider.trim().is_empty() {
-        "deepseek".to_string()
-    } else {
-        provider
-    });
-    settings.model = Some(normalize_model_name(Some(model)));
-    settings.agent_mode = Some(normalize_agent_mode(Some(agent_mode)));
-    save_app_settings(app.clone(), settings)?;
+    settings_store::save_model(&settings_path(&app)?, provider, model, agent_mode)?;
     load_model_settings(app)
 }
 
@@ -720,64 +690,60 @@ fn save_deepseek_api_key(app: tauri::AppHandle, api_key: String) -> Result<Model
     if trimmed.is_empty() {
         return Err("DeepSeek API key cannot be empty".to_string());
     }
-    save_protected_deepseek_api_key(&app, trimmed)?;
-    let mut settings = load_app_settings(app.clone()).unwrap_or_default();
-    settings.model_provider = Some("deepseek".to_string());
-    settings.deep_seek_api_key_configured = Some(true);
-    settings.deep_seek_api_key_updated_at_ms = Some(now_ms()?);
-    settings.deep_seek_api_key_status = Some("unchecked".to_string());
-    settings.deep_seek_api_key_validated_at_ms = None;
-    write_app_settings(&app, &settings)?;
+    settings_store::change_key(&settings_path(&app)?, true, || {
+        save_protected_deepseek_api_key(&app, trimmed)
+    })?;
     load_model_settings(app)
 }
 
 #[tauri::command]
 fn delete_deepseek_api_key(app: tauri::AppHandle) -> Result<ModelSettings, String> {
-    for path in [protected_secrets_path(&app)?, legacy_secrets_path(&app)?] {
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| error.to_string())?;
+    settings_store::change_key(&settings_path(&app)?, false, || {
+        for path in [protected_secrets_path(&app)?, legacy_secrets_path(&app)?] {
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error.to_string());
+                }
+            }
         }
-    }
-    let mut settings = load_app_settings(app.clone()).unwrap_or_default();
-    settings.deep_seek_api_key_configured = Some(false);
-    settings.deep_seek_api_key_updated_at_ms = None;
-    settings.deep_seek_api_key_status = Some("unchecked".to_string());
-    settings.deep_seek_api_key_validated_at_ms = None;
-    write_app_settings(&app, &settings)?;
+        Ok(())
+    })?;
     load_model_settings(app)
 }
 
 #[tauri::command]
 async fn validate_deepseek_api_key(app: tauri::AppHandle) -> Result<ModelSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let api_key = load_deepseek_api_key(&app)?
-            .ok_or_else(|| "DeepSeek API key is not configured".to_string())?;
-        let response = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|error| error.to_string())?
-            .get("https://api.deepseek.com/models")
-            .bearer_auth(api_key)
-            .send()
-            .map_err(|error| format!("API key validation request failed: {error}"))?;
-        let status = if response.status().is_success() {
-            "valid".to_string()
-        } else if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
-            "invalid".to_string()
-        } else {
-            return Err(format!(
-                "API key validation service returned HTTP {}",
-                response.status()
-            ));
-        };
-        let mut persisted = load_app_settings(app.clone()).unwrap_or_default();
-        persisted.deep_seek_api_key_status = Some(status);
-        persisted.deep_seek_api_key_validated_at_ms = Some(now_ms()?);
-        write_app_settings(&app, &persisted)?;
+        settings_store::validate(
+            &settings_path(&app)?,
+            || load_deepseek_api_key(&app),
+            check_deepseek_api_key,
+        )?;
         load_model_settings(app)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn check_deepseek_api_key(api_key: &str) -> Result<String, String> {
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| error.to_string())?
+        .get("https://api.deepseek.com/models")
+        .bearer_auth(api_key)
+        .send()
+        .map_err(|error| format!("API key validation request failed: {error}"))?;
+    if response.status().is_success() {
+        Ok("valid".to_string())
+    } else if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
+        Ok("invalid".to_string())
+    } else {
+        Err(format!(
+            "API key validation service returned HTTP {}",
+            response.status()
+        ))
+    }
 }
 
 #[tauri::command]
@@ -827,9 +793,8 @@ fn deepseek_tool_completion_blocking(
     app: tauri::AppHandle,
     request: ModelRequest,
 ) -> Result<ModelTurnResponse, String> {
-    let api_key = load_deepseek_api_key(&app)?
-        .ok_or_else(|| "DeepSeek API key is not configured".to_string())?;
-    let settings = load_app_settings(app.clone()).unwrap_or_default();
+    let (settings, api_key) =
+        settings_store::key_snapshot(&settings_path(&app)?, || load_deepseek_api_key(&app))?;
     let messages = std::iter::once(json!({
         "role": "system",
         "content": request.system
@@ -944,9 +909,8 @@ fn deepseek_chat_completion_blocking(
     app: tauri::AppHandle,
     request: ModelRequest,
 ) -> Result<String, String> {
-    let api_key = load_deepseek_api_key(&app)?
-        .ok_or_else(|| "DeepSeek API key is not configured".to_string())?;
-    let settings = load_app_settings(app.clone()).unwrap_or_default();
+    let (settings, api_key) =
+        settings_store::key_snapshot(&settings_path(&app)?, || load_deepseek_api_key(&app))?;
     let messages = std::iter::once(json!({
         "role": "system",
         "content": request.system
@@ -2149,7 +2113,10 @@ struct CredentialInfo {
 
 fn deepseek_credential_info(app: &tauri::AppHandle) -> Result<CredentialInfo, String> {
     let configured = load_deepseek_api_key(app)?.is_some();
-    let storage = if protected_secrets_path(app)?.exists() {
+    let storage = if protected_secrets_path(app)?
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
         "windows-dpapi"
     } else if env::var("DEEPSEEK_API_KEY")
         .ok()
@@ -2168,22 +2135,12 @@ fn deepseek_credential_info(app: &tauri::AppHandle) -> Result<CredentialInfo, St
 fn save_protected_deepseek_api_key(app: &tauri::AppHandle, key: &str) -> Result<(), String> {
     let encrypted = protect_secret(key.as_bytes())?;
     let path = protected_secrets_path(app)?;
-    let temp_path = path.with_extension("dat.tmp");
-    fs::write(&temp_path, encrypted).map_err(|error| error.to_string())?;
-    replace_file_atomic(&temp_path, &path)?;
+    settings_store::write_atomic(&path, &encrypted)?;
     let legacy_path = legacy_secrets_path(app)?;
-    if legacy_path.exists() {
+    if legacy_path.try_exists().map_err(|error| error.to_string())? {
         fs::remove_file(legacy_path).map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-fn write_app_settings(app: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    let temp_path = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-    fs::write(&temp_path, text).map_err(|error| error.to_string())?;
-    replace_file_atomic(&temp_path, &path)
 }
 
 #[cfg(windows)]
@@ -2235,7 +2192,10 @@ fn replace_file_atomic(source: &Path, destination: &Path) -> Result<(), String> 
 
 fn load_deepseek_api_key(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     let protected_path = protected_secrets_path(app)?;
-    if protected_path.exists() {
+    if protected_path
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
         let encrypted = fs::read(protected_path).map_err(|error| error.to_string())?;
         let decrypted = unprotect_secret(&encrypted)?;
         let key = String::from_utf8(decrypted).map_err(|error| error.to_string())?;
@@ -2244,7 +2204,7 @@ fn load_deepseek_api_key(app: &tauri::AppHandle) -> Result<Option<String>, Strin
     }
 
     let legacy_path = legacy_secrets_path(app)?;
-    if legacy_path.exists() {
+    if legacy_path.try_exists().map_err(|error| error.to_string())? {
         let text = fs::read_to_string(&legacy_path).map_err(|error| error.to_string())?;
         let secrets: AppSecrets = parse_json_document(&text)?;
         if let Some(key) = secrets
