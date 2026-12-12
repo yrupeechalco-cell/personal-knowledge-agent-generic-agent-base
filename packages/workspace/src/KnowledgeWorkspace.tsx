@@ -515,7 +515,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const [trashEntries, setTrashEntries, trashEntriesRef] = useLiveValue<TrashEntry[]>([]);
   const trashRequest = useRef(0);
   const previewRequest = useRef(0);
-  const [removedFromSession, setRemovedFromSession] = useState<NoteFile[]>([]);
+  const [removedFromSession, setRemovedFromSession, sessionRemovalsRef] = useLiveValue<NoteFile[][]>([]);
   const [trashPreview, setTrashPreview] = useState<TrashEntryPreview | null>(null);
   const [trashPreviewLoadingId, setTrashPreviewLoadingId] = useState<string | null>(null);
   const [trashAuthorizations, setTrashAuthorizations] = useState<Record<string, TrashAuthorization>>({});
@@ -1281,6 +1281,9 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const isReadOnlyStructure = sourceKind === "structure";
   const isReadOnlyRepository = sourceKind === "github-public";
   const isReadOnlyContent = isReadOnlyStructure || isReadOnlyRepository;
+  const sessionTrash = sourceKind === "browser-directory" || (sourceKind === "empty" && !adapter.windowControls);
+  const canOpenTrash = sourceKind === "desktop" || (sessionTrash && (sourceKind !== "empty" || removedFromSession.length > 0));
+  const trashLabel = t(sessionTrash ? "最近移除" : "回收站");
   const indexCache = useRef<{ source: number; files: NoteFile[]; index: VaultIndex } | null>(null);
   const index = useMemo(() => {
     const cached = indexCache.current?.source === loadedSourceId ? indexCache.current : null;
@@ -1356,8 +1359,11 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const agentContextUsage = reportedUsage(activeAgentSession?.usage, selectedAgentModel, locale);
   const deferredLauncherQuery = useDeferredValue(launcherQuery);
   const workspaceCommands = useMemo(
-    () => workspaceCommandItems(t, shortcutMap),
-    [shortcutMap, t]
+    () => workspaceCommandItems(t, shortcutMap).map((command) =>
+      command.id === "trash" && sessionTrash
+        ? { ...command, label: t("查看最近移除"), detail: t("恢复本次会话中移除的文档"), keywords: [...(command.keywords ?? []), "最近移除", "removed"] }
+        : command),
+    [shortcutMap, t, sessionTrash]
   );
   const settingsShortcutCommands = useMemo(
     () => SHORTCUT_COMMANDS.map((definition): SettingsShortcutCommand => {
@@ -1376,7 +1382,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const launcherItems = useMemo(() => {
     if (!launcherOpen) return [];
     if (launcherMode === "commands") {
-      return filterLauncherItems(workspaceCommands, deferredLauncherQuery, recentCommandIds).slice(0, 80);
+      return filterLauncherItems(canOpenTrash ? workspaceCommands : workspaceCommands.filter((item) => item.id !== "trash"), deferredLauncherQuery, recentCommandIds).slice(0, 80);
     }
     if (launcherMode === "notes") {
       return buildQuickSwitcherItems(index.notes, deferredLauncherQuery, !isReadOnlyContent, recentNotePaths);
@@ -1447,6 +1453,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     recentNotePaths,
     t,
     templateNotes,
+    canOpenTrash,
     workspaceCommands
   ]);
 
@@ -3458,11 +3465,12 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   }
 
   function openTrashTab() {
-    if (sourceKind !== "desktop") {
-      setStatus("回收站只属于当前打开的本地桌面知识库。");
+    if (!canOpenTrash) {
+      setStatus(t("当前来源没有可用的回收站。"));
       return;
     }
-    if (centerMode === "trash") void refreshTrash();
+    setDrawer(null);
+    if (!sessionTrash && centerMode === "trash") void refreshTrash();
     setWorkspaceTabs((current) =>
       current.some((tab) => tab.id === TRASH_TAB_ID) ? current : [...current, { id: TRASH_TAB_ID, mode: "trash" }]
     );
@@ -3592,7 +3600,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   }
 
   function hasPendingDrafts() {
-    return canvasDirtyRef.current || conflictsRef.current.size > 0 || buildDraftChanges(baseRef.current, filesRef.current).length > 0;
+    return canvasDirtyRef.current || sessionRemovalsRef.current.length > 0 || conflictsRef.current.size > 0 || buildDraftChanges(baseRef.current, filesRef.current).length > 0;
   }
 
   async function flushWorkspace() {
@@ -3731,15 +3739,23 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     }
   }
 
-  function undoSessionRemoval() {
-    const existing = new Set(filesRef.current.map((note) => note.path.toLowerCase()));
-    if (removedFromSession.some((note) => existing.has(note.path.toLowerCase()))) {
-      setStatus(t("已存在同名文档，无法撤销移除。请先重命名。"));
-      return;
+  function restoreSessionNotes(notes: NoteFile[]) {
+    if (switchingRef.current || !sessionTrash || !notes.length) return;
+    const batches = sessionRemovalsRef.current;
+    const restored = new Set(notes);
+    const pending = batches.map((batch) => batch.filter((note) => !restored.has(note))).filter((batch) => batch.length);
+    const files = [...filesRef.current];
+    const paths = new Set(files.map((file) => file.path.toLowerCase()));
+    let renamed = 0;
+    for (const note of notes) {
+      const path = paths.has(note.path.toLowerCase()) ? uniqueNotePath(files, note.path) : note.path;
+      if (path !== note.path) renamed++;
+      files.push({ ...note, path });
+      paths.add(path.toLowerCase());
     }
-    setFiles((current) => [...current, ...removedFromSession]);
-    setRemovedFromSession([]);
-    setStatus(t("已撤销移除。磁盘文件未改动。"));
+    setFiles(files);
+    setRemovedFromSession(pending);
+    setStatus(renamed ? t("已恢复，{count} 篇同名文档另存为副本。", { count: renamed }) : t("已撤销移除。磁盘文件未改动。"));
   }
 
   async function confirmGraphDelete() {
@@ -3752,7 +3768,8 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
       validateDelete(changes);
       if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) {
         const removed = new Set(paths);
-        setRemovedFromSession(notes);
+        const batch = notes.map(({ path, content, modifiedAt }) => ({ path, content, modifiedAt }));
+        setRemovedFromSession((batches) => [batch, ...batches]);
         setFiles((current) => current.filter((file) => !removed.has(file.path)));
         removeDeletedNotesFromUi(paths);
         setStatus(t("已从当前会话移除 {count} 篇，磁盘文件未改动。", { count: notes.length }));
@@ -4126,7 +4143,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
                       : tab.mode === "trash"
                         ? <Trash2 size={13} />
                       : <BookOpen size={13} />}
-                <span>{t(tabTitle(tab, index))}</span>
+                <span>{tab.mode === "trash" ? trashLabel : t(tabTitle(tab, index))}</span>
                 {tab.path && dirtyPaths.includes(tab.path) ? <b className="tab-dirty" aria-label={t("未保存的改动")} /> : null}
                 {tab.id !== GRAPH_TAB_ID && !(sourceKind === "structure" && tab.id === EXPLORER_TAB_ID) ? (
                   <button
@@ -4267,14 +4284,14 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
           setAppSettingsOpen(false);
           setStorageOpen(true);
         }}
-        onOpenTrash={() => {
+        onOpenTrash={canOpenTrash ? () => {
           setAppSettingsOpen(false);
           openTrashTab();
-        }}
-        onOpenUpdates={() => {
+        } : undefined}
+        onOpenUpdates={adapter.windowControls ? () => {
           setAppSettingsOpen(false);
           window.dispatchEvent(new Event("knowledge-agent:open-update-settings"));
-        }}
+        } : undefined}
         onRequestApiKey={() => {
           setAppSettingsOpen(false);
           setAgentApiKeyInput("");
@@ -4314,9 +4331,11 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
         <IconButton active={centerMode === "explorer"} label={t("资源查询")} onClick={openExplorerTab}>
           <HardDrive />
         </IconButton>
-        <IconButton active={centerMode === "trash"} label={t("回收站")} onClick={openTrashTab}>
-          <Trash2 />
-        </IconButton>
+        {canOpenTrash && (
+          <IconButton active={centerMode === "trash"} label={trashLabel} onClick={openTrashTab}>
+            <Trash2 />
+          </IconButton>
+        )}
         <div className="ribbon-spacer" />
         <IconButton active={agentPanelMode !== "hidden"} label={t("智能体")} onClick={drawer === "agent" ? () => setDrawer(null) : focusAgent}>
           <Bot />
@@ -4580,13 +4599,13 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
           </div>
           <div className="breadcrumb">
             <span>{centerMode === "canvas" ? runtime(sourceName) : (centerMode === "edit" || centerMode === "slides") && currentNote ? currentPath.split("/").slice(0, -1).join(" / ") || t("笔记") : sourceKind === "empty" ? t("开始") : centerMode === "explorer" || centerMode === "trash" || centerMode === "bases" ? runtime(sourceName) : t("关系图谱")}</span>
-            <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? t("回收站") : leafName(currentPath)}</strong>
+            <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? trashLabel : leafName(currentPath)}</strong>
           </div>
         </header>
         <div className="status-line">
           <span title={visibleStatus}>{visibleStatus}</span>
           {removedFromSession.length > 0 && (
-            <button className="icon-button" onClick={undoSessionRemoval} type="button"
+            <button className="icon-button" onClick={() => restoreSessionNotes(removedFromSession[0])} type="button"
               aria-label={t("撤销移除")} title={t("撤销移除")}><RotateCcw size={15} /></button>
           )}
           {centerMode === "canvas" && (canvasNeedsRecovery || sourceKind === "empty") && (
@@ -4623,6 +4642,8 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
             readOnly={canvasReadOnly}
             saveState={sourceKind === "empty" ? "temporary" : canvasSaveState}
           />
+        ) : centerMode === "trash" && sessionTrash ? (
+          <SessionRemovals batches={removedFromSession} onRestore={restoreSessionNotes} />
         ) : shouldShowWorkspaceEmptyState(sourceKind, centerMode, Boolean(currentNote)) ? (
           <WorkspaceEmptyState
             canCreate={Boolean(adapter.createVaultFolder)}
@@ -5145,6 +5166,55 @@ function StoragePanel({
           : t("浏览器入口只能打开授权文件夹；只读磁盘结构扫描和新建任意本机文件夹请使用桌面 App。")}
       </footer>
     </aside>
+  );
+}
+
+function SessionRemovals({ batches, onRestore }: { batches: NoteFile[][]; onRestore(notes: NoteFile[]): void }) {
+  const { t } = useLocalization();
+  const [selected, select] = useState<NoteFile | null>(null);
+  const notes = useMemo(() => batches.flat(), [batches]);
+  const preview = selected && notes.includes(selected) ? selected : notes[0];
+  return (
+    <section className="trash-workspace">
+      <header className="trash-workspace-header">
+        <div>
+          <span>{t("本次会话")} · {notes.length}</span>
+          <h1>{t("最近移除")}</h1>
+          <p>{t("原文件未改动。刷新、关闭或切换知识库后，此列表会清空。")}</p>
+        </div>
+      </header>
+      {preview ? (
+        <div className="trash-workspace-body">
+          <div className="trash-workspace-list">
+            {notes.map((note, index) => (
+              <article className={preview === note ? "trash-workspace-item active" : "trash-workspace-item"} key={notes.length - index}>
+                <button className="trash-preview-trigger" aria-label={note.path} aria-pressed={preview === note}
+                  onClick={() => select(note)} title={note.path} type="button">
+                  <strong>{note.path}</strong>
+                  <small>{note.content.trim().slice(0, 72)}</small>
+                </button>
+                <div className="trash-workspace-actions">
+                  <button aria-label={t("恢复 {path}", { path: note.path })} onClick={() => onRestore([note])} type="button">
+                    <RotateCcw size={14} />{t("恢复")}
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+          <aside className="trash-preview-pane">
+            <header>
+              <div><span>{t("恢复预览")}</span><strong>{preview.path}</strong></div>
+              <button aria-label={t("下载 Markdown")} title={t("下载 Markdown")} className="icon-button" type="button"
+                onClick={() => downloadDraft({ kind: "created", path: preview.path, after: preview.content })}>
+                <Download size={15} />
+              </button>
+            </header>
+            <pre key={notes.indexOf(preview)}>{preview.content.slice(0, 65536) || t("（文档没有可显示的文字内容）")}</pre>
+            {preview.content.length > 65536 && <p>{t("仅预览开头，恢复或下载时保留全文。")}</p>}
+          </aside>
+        </div>
+      ) : <div className="trash-workspace-empty"><Trash2 size={26} /><strong>{t("本次会话没有移除的文档")}</strong></div>}
+    </section>
   );
 }
 

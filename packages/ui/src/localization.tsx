@@ -6,6 +6,22 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "保存侧栏宽度、显示状态和当前主视图。": "Save sidebar widths, visibility and the current main view.",
+  "打开、创建知识库或读取硬盘目录结构。": "Open or create a vault, or browse the folder structure on disk.",
+  "开启": "On",
+  "最近移除": "Recently removed",
+  "查看最近移除": "View removed notes",
+  "当前来源没有可用的回收站。": "Trash is unavailable for this source.",
+  "恢复本次会话中移除的文档": "Restore notes removed during this session",
+  "已恢复，{count} 篇同名文档另存为副本。": "Restored. Saved {count} name conflicts as separate copies.",
+  "本次会话": "Current session",
+  "原文件未改动。刷新、关闭或切换知识库后，此列表会清空。": "Original files are unchanged. Refreshing, closing or switching vaults clears this list.",
+  "恢复 {path}": "Restore {path}",
+  "仅预览开头，恢复或下载时保留全文。": "Preview shortened. Restoring or downloading keeps the full text.",
+  "本次会话没有移除的文档": "No notes removed this session",
+  "存储与安全": "Storage and safety",
+  "网页端的笔记改动是临时草稿，下载后才会保留。": "Note edits in the browser are temporary drafts. Download them to keep them.",
+  "公开仓库和文件夹快照只读。笔记不会自动上传。": "Public repositories and folder snapshots are read-only. Notes are not uploaded automatically.",
   "正在检查更新…": "Checking for updates…",
   "已是最新版本": "You’re up to date",
   "更新已暂停": "Update paused",

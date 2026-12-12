@@ -7722,6 +7722,7 @@ body.resizing-columns {
 }
 
 .trash-workspace {
+  container: trash / inline-size;
   background: #1d1d1f;
   display: flex;
   flex-direction: column;
@@ -7811,6 +7812,17 @@ body.resizing-columns {
   margin-top: 14px;
 }
 
+@container trash (max-width: 570px) {
+  .trash-workspace-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(90px, 1fr) minmax(140px, 1.35fr);
+    overflow: auto;
+  }
+  .trash-workspace-header { gap: 8px; }
+  .trash-workspace-header h1 { font-size: 18px; }
+  .trash-retention-badge span { display: none; }
+}
+
 .trash-workspace-list,
 .trash-preview-pane {
   background: #202023;
@@ -7852,6 +7864,13 @@ body.resizing-columns {
   min-width: 0;
   padding: 0;
   text-align: left;
+}
+
+.trash-preview-trigger > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .trash-preview-trigger strong {
@@ -7945,7 +7964,10 @@ body.resizing-columns {
   overflow-wrap: anywhere;
 }
 
+.trash-preview-pane > header + pre { margin-top: 12px; }
+
 .trash-preview-pane pre {
+  overflow-wrap: anywhere;
   background: #19191b;
   border: 1px solid #303034;
   border-radius: 6px;

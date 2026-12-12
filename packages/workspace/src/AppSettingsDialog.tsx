@@ -82,8 +82,8 @@ interface AppSettingsDialogProps {
   onOpenLayouts(): void;
   onOpenNoteWorkflow(): void;
   onOpenStorage(): void;
-  onOpenTrash(): void;
-  onOpenUpdates(): void;
+  onOpenTrash?(): void;
+  onOpenUpdates?(): void;
   onRequestApiKey(): void;
   onResetAllShortcuts(): void;
   onResetShortcut(commandId: ShortcutCommandId): void;
@@ -183,6 +183,16 @@ export function AppSettingsDialog(props: AppSettingsDialogProps) {
     setShortcutError("");
   }
 
+  const securityTitle = t(props.onOpenUpdates ? "更新与安全" : "存储与安全");
+  const trashRow = props.onOpenTrash && (
+    <SettingRow
+      description={t(props.onOpenUpdates ? "查看并恢复三十天内删除的本地文档。" : "原文件未改动。刷新、关闭或切换知识库后，此列表会清空。")}
+      label={t(props.onOpenUpdates ? "回收站" : "最近移除")}
+    >
+      <button onClick={props.onOpenTrash} type="button">{t(props.onOpenUpdates ? "打开回收站" : "查看最近移除")}</button>
+    </SettingRow>
+  );
+
   return (
     <div
       className="app-settings-overlay"
@@ -205,15 +215,19 @@ export function AppSettingsDialog(props: AppSettingsDialogProps) {
         <nav aria-label={t("设置分类")} className="app-settings-nav">
           {SECTION_ITEMS.map((item) => {
             const Icon = item.icon;
+            const label = item.id === "updates" ? securityTitle : t(item.label);
             return (
               <button
+                aria-label={label}
+                aria-pressed={props.activeSection === item.id}
+                title={label}
                 className={props.activeSection === item.id ? "active" : ""}
                 key={item.id}
                 onClick={() => props.onSectionChange(item.id)}
                 type="button"
               >
                 <Icon size={15} />
-                <span>{t(item.label)}</span>
+                <span>{label}</span>
               </button>
             );
           })}
@@ -231,9 +245,7 @@ export function AppSettingsDialog(props: AppSettingsDialogProps) {
               <SettingRow description={t("保存侧栏宽度、显示状态和当前主视图。")} label={t("工作区布局")}>
                 <button onClick={props.onOpenLayouts} type="button">{t("管理布局")}</button>
               </SettingRow>
-              <SettingRow description={t("查看并恢复三十天内删除的本地文档。")} label={t("回收站")}>
-                <button onClick={props.onOpenTrash} type="button">{t("打开回收站")}</button>
-              </SettingRow>
+              {trashRow}
             </SettingsSection>
           ) : null}
 
@@ -477,18 +489,22 @@ export function AppSettingsDialog(props: AppSettingsDialogProps) {
 
           {props.activeSection === "updates" ? (
             <SettingsSection
-              description={t("查看版本、发布者、签名策略、更新说明和安全规则。")}
-              title={t("更新与安全")}
+              description={t(props.onOpenUpdates
+                ? "查看版本、发布者、签名策略、更新说明和安全规则。"
+                : "网页端的笔记改动是临时草稿，下载后才会保留。")}
+              title={securityTitle}
             >
-              <SettingRow description={t("打开桌面端更新管理，检查版本与更新说明。")} label={t("软件更新")}>
-                <button onClick={props.onOpenUpdates} type="button">{t("检查更新")}</button>
-              </SettingRow>
-              <SettingRow description={t("本地删除内容保留三十天，之后按真实系统时间清理。")} label={t("回收站保留")}>
-                <button onClick={props.onOpenTrash} type="button">{t("查看回收站")}</button>
-              </SettingRow>
+              {props.onOpenUpdates && (
+                <SettingRow description={t("打开桌面端更新管理，检查版本与更新说明。")} label={t("软件更新")}>
+                  <button onClick={props.onOpenUpdates} type="button">{t("检查更新")}</button>
+                </SettingRow>
+              )}
+              {trashRow}
               <div className="settings-security-note">
                 <ShieldCheck size={16} />
-                <p>{t("API key 仅保存在本机安全存储中；知识库正文不会因为设置操作被上传。")}</p>
+                <p>{t(props.onOpenUpdates
+                  ? "API key 仅保存在本机安全存储中；知识库正文不会因为设置操作被上传。"
+                  : "公开仓库和文件夹快照只读。笔记不会自动上传。")}</p>
               </div>
             </SettingsSection>
           ) : null}

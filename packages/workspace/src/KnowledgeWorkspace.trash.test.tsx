@@ -41,7 +41,8 @@ function start(files = [a, b], web = false) {
 }
 
 async function request(target: string) {
-  fireEvent.contextMenu((await screen.findAllByTitle(target))[0]);
+  const matches = await screen.findAllByTitle(target);
+  fireEvent.contextMenu(matches.find((item) => item.matches(".tree-note")) ?? matches[0]);
   fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
 }
 
@@ -97,6 +98,57 @@ describe("manual delete boundaries", () => {
     fireEvent.click(screen.getByRole("button", { name: "撤销移除" }));
     expect(await screen.findByTitle(a.path)).toBeTruthy();
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("restores successive browser removals independently, including unsaved edits", async () => {
+    const { write, list, preview, restore } = start([a, b], true);
+    fireEvent.click(await screen.findByTitle(a.path));
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    fireEvent.change(screen.getByLabelText("Markdown 编辑器"), { target: { value: "revised first" } });
+    await request(a.path);
+    accept();
+    await request(b.path);
+    accept();
+    fireEvent.click(screen.getByRole("button", { name: "最近移除" }));
+    expect(screen.getByRole("heading", { name: "最近移除" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Lab/A.md" }));
+    expect(document.querySelector(".trash-preview-pane pre")?.textContent).toBe("revised first");
+    fireEvent.click(screen.getByRole("button", { name: "恢复 Lab/A.md" }));
+    expect(document.querySelector(".tree-note[title='Lab/A.md']")).toBeTruthy();
+    expect(document.querySelector(".tree-note[title='Lab/B.md']")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "撤销移除" }));
+    expect(document.querySelector(".tree-note[title='Lab/B.md']")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "撤销移除" })).toBeNull();
+    for (const fn of [list, write, preview, restore]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("protects a recreated draft on restore and warns on exit even for removed new notes", async () => {
+    start([a, b], true);
+    await screen.findByTitle(a.path);
+    const add = () => fireEvent.click(screen.getByRole("button", { name: "新建笔记标签页" }));
+    add();
+    fireEvent.change(screen.getByLabelText("Markdown 编辑器"), { target: { value: "earlier" } });
+    await request("Inbox/Untitled.md");
+    accept();
+    expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false);
+    add();
+    fireEvent.change(screen.getByLabelText("Markdown 编辑器"), { target: { value: "newer" } });
+    fireEvent.click(screen.getByRole("button", { name: "撤销移除" }));
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("newer");
+    fireEvent.click(screen.getByTitle("Inbox/Untitled 2.md"));
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("earlier");
+  });
+
+  it("does not present the desktop updater or disk retention in web settings", async () => {
+    start([a, b], true);
+    await screen.findByTitle(a.path);
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    const dialog = screen.getByRole("dialog", { name: "应用设置" });
+    expect(dialog.textContent).not.toMatch(/三十天/);
+    fireEvent.click(within(dialog).getByRole("button", { name: "存储与安全" }));
+    expect(dialog.textContent).not.toMatch(/检查更新|密钥|API key|三十天/);
+    fireEvent.click(within(dialog).getByRole("button", { name: "查看最近移除" }));
+    expect(screen.getByRole("heading", { name: "最近移除" })).toBeTruthy();
   });
 
   it("includes every reviewed path and reconciles only completed deletions on a partial failure", async () => {
