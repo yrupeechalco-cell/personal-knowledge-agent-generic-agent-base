@@ -2,6 +2,7 @@ export * from "./indexer";
 export * from "./kbIgnore";
 export * from "./linkMoves";
 export * from "./parser";
+export { visitMarkdownLines } from "./parserTags";
 export * from "./path";
 export * from "./safety";
 export * from "./tags";

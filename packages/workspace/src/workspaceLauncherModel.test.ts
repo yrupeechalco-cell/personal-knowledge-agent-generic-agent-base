@@ -112,6 +112,33 @@ describe("workspace launcher model", () => {
     expect(searchVaultNotes([note], "task: -task:示例")).toMatchObject([{ matchCount: 4 }]);
   });
 
+  it("finds tasks after a list fence, never the example inside it", () => {
+    const note = parseNote({ path: "tasks.md", content: "- ~~~md\n  - [ ] 示例\n  ~~~\n\n- [ ] 发布" });
+    expect(searchVaultNotes([note], "task-todo:")).toMatchObject([{ matchCount: 1, line: 5, snippet: "- [ ] 发布" }]);
+    expect(searchVaultNotes([note], "task:示例")).toEqual([]);
+    expect(searchVaultNotes([note], "content:示例")).toMatchObject([{ line: 2 }]);
+  });
+
+  it("keeps task line numbers across nested lists, quoted fences and indented code", () => {
+    const note = parseNote({ path: "tasks.md", content: [
+      "\uFEFF---", "tags: [test]", "---", "    - [ ] literal", "",
+      "> 1. ~~~~md", ">    ~~~", ">    - [ ] sample", ">    ~~~~", ">    - [x] done",
+      "- parent", "    - [ ] release", "~~~", "> ~~~", "- [ ] example", "~~~", "- [ ] publish"
+    ].join("\r\n") });
+    expect(searchVaultNotes([note], "task-done:")).toMatchObject([{ matchCount: 1, line: 10 }]);
+    expect(searchVaultNotes([note], "task-todo:")).toMatchObject([{ matchCount: 2, line: 12 }]);
+    expect(searchVaultNotes([note], "task:publish")).toMatchObject([{ line: 17 }]);
+  });
+
+  it("does not reuse task lines across edits or notes sharing the same path", () => {
+    const note = parseNote({ path: "tasks.md", content: "- [ ] review" });
+    const other = parseNote({ path: note.path, content: "- [x] release" });
+    expect(searchVaultNotes([note], "task-todo:review")).toHaveLength(1);
+    expect(searchVaultNotes([other], "task-todo:review")).toEqual([]);
+    note.content = "~~~\n- [ ] review\n~~~\n- [x] release";
+    expect(searchVaultNotes([note], "task-done:release -task-todo:review")).toMatchObject([{ line: 4 }]);
+  });
+
   it("uses hit counts consistently for tasks and body text, including global expressions", () => {
     const reports = [
       { path: "A.md", content: "body1" },

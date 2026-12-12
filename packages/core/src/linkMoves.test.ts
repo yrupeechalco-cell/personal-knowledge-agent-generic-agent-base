@@ -3,6 +3,30 @@ import { buildVaultIndex, notePreviewLinkSpans, planLinkedMove } from "./index";
 import * as indexer from "./indexer";
 
 describe("planLinkedMove", () => {
+  it("does not let a quoted delimiter close a top-level fence during a rename", () => {
+    const before = "~~~md\n> ~~~\n[示例](Old.md)\n~~~\n\n[正文](Old.md)";
+    const plan = planLinkedMove([
+      { path: "Index.md", content: before }, { path: "Old.md", content: "" }
+    ], [{ from: "Old.md", to: "New.md" }]);
+    const after = before.replace("[正文](Old.md)", "[正文](New.md)");
+    expect(plan.edits).toEqual([{ path: "Index.md", before, after }]);
+    expect(plan.unresolved).toBe(0);
+  });
+
+  it("renames nested list links without rewriting indented examples or changing CRLF offsets", () => {
+    const before = [
+      "\uFEFF---", "example: [[Old]]", "---", "    - [示例](Old.md)", "",
+      "- 目录", "    - [说明](Old.md)", "      1. [[Old#A|read]]", "",
+      "          ~~~md", "          [[Old]]", "          ~~~", "", "根"
+    ].join("\r\n");
+    const plan = planLinkedMove([
+      { path: "Index.md", content: before }, { path: "Old.md", content: "" }
+    ], [{ from: "Old.md", to: "New.md" }]);
+    const after = before.replace("[说明](Old.md)", "[说明](New.md)").replace("[[Old#", "[[New#");
+    expect(plan.edits).toEqual([{ path: "Index.md", before, after }]);
+    expect(plan.unresolved).toBe(0);
+  });
+
   it("keeps Markdown images attached when a note has no indexed links", () => {
     const before = "![alt](../assets/test%20a.jpg) ![](thumb.png)";
     const after = "![alt](../../assets/test%20a.jpg) ![](../../Old/thumb.png)";

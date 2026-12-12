@@ -1,4 +1,4 @@
-import { articleProfileFromNote, ensureMarkdownPath, normalizePath, type ParsedNote } from "@knowledge-agent/core";
+import { articleProfileFromNote, ensureMarkdownPath, normalizePath, visitMarkdownLines, type ParsedNote } from "@knowledge-agent/core";
 
 export type WorkspaceLauncherItemKind = "command" | "note" | "search" | "create";
 
@@ -272,7 +272,7 @@ function evaluateSearchToken(note: ParsedNote, fields: SearchSource[], body: str
 
   const field = token.field;
   if (field === "task" || field === "task-todo" || field === "task-done") {
-    return matchTasks(body, token);
+    return matchTasks(note, body, token);
   }
 
   const sources: SearchSource[] = field === "file"
@@ -302,23 +302,33 @@ function evaluateSearchToken(note: ParsedNote, fields: SearchSource[], body: str
   return result;
 }
 
-function matchTasks(body: string, token: SearchToken): TokenResult {
+interface TaskLine {
+  line: string;
+  lineIndex: number;
+  done: boolean;
+}
+
+// Reuse only the task lines while typing, without retaining discarded vault snapshots.
+const taskCache = new WeakMap<ParsedNote, { content: string; tasks: TaskLine[] }>();
+
+function taskLines(note: ParsedNote, body: string): TaskLine[] {
+  const cached = taskCache.get(note);
+  if (cached?.content === note.content) return cached.tasks;
+  const tasks: TaskLine[] = [];
+  if (!/\[[ xX]\]/.test(body)) return tasks;
+  visitMarkdownLines(body, (line, lineIndex, _, code) => {
+    if (code || !line.includes("[")) return;
+    const task = /^(?:[ \t]*>)*[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+|$)/.exec(line);
+    if (task) tasks.push({ line, lineIndex, done: task[1] !== " " });
+  });
+  taskCache.set(note, { content: note.content, tasks });
+  return tasks;
+}
+
+function matchTasks(note: ParsedNote, body: string, token: SearchToken): TokenResult {
   const result = emptyTokenResult();
-  let fence = "";
-  for (const [lineIndex, line] of body.split(/\r?\n/).entries()) {
-    const text = line.replace(/^(?:[ \t]*>[ \t]?)+/, "");
-    const marker = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(text);
-    if (fence) {
-      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = "";
-      continue;
-    }
-    if (marker) {
-      fence = marker[1];
-      continue;
-    }
-    const task = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+|$)/.exec(text);
-    if (!task || (token.field === "task-todo" && task[1] !== " ")
-      || (token.field === "task-done" && task[1] === " ")) continue;
+  for (const { line, lineIndex, done } of taskLines(note, body)) {
+    if ((token.field === "task-todo" && done) || (token.field === "task-done" && !done)) continue;
     const match = token.value ? matchText(line, token.value, token.regex) : { index: 0, needle: "" };
     if (!match) continue;
     if (!result.count) {

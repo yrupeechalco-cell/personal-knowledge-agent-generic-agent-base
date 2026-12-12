@@ -1,9 +1,48 @@
 import { describe, expect, it } from "vitest";
-import { parseNote } from "./parser";
+import { notePreviewLinkSpans, parseNote, scanMarkdownLinks } from "./parser";
+import { setNoteTags } from "./tags";
 
 const parse = (content: string) => parseNote({ path: "Lab/Index.md", content });
 
 describe("note link parsing", () => {
+  it("keeps a leading BOM in source offsets when scanning bare Markdown", () => {
+    const body = "\uFEFF```md\r\n[[Literal]]\r\n```\r\n[[Visible]]";
+    expect(scanMarkdownLinks(body, 10)).toMatchObject([
+      { target: "Visible", start: 10 + body.indexOf("[[Visible]]"), end: 10 + body.length }
+    ]);
+  });
+
+  it("does not open a fence inside a multiline literal or a comment inside a fence", () => {
+    const note = parse([
+      "<!--", "~~~", "[[Example]]", "-->", "[[First]]",
+      "<pre>", "```", "</pre>", "[[Second]]",
+      "~~~md", "<!--", "~~~", "[[Third]]",
+      "Inline `<!--`", "~~~", "[[Literal]]", "~~~", "[[Last]]"
+    ].join("\n"));
+    expect(note.links.map(link => link.target)).toEqual(["First", "Second", "Third", "Last"]);
+  });
+
+  it("ends an unclosed fence with its container but not on a blank list continuation", () => {
+    const note = parse([
+      "- ```md", "", "  [[Literal]]", "- [[Sibling]]",
+      "> ~~~", "> [[Example]]", "[[Outside]]", "- Parent", "\t- [[Nested]]"
+    ].join("\n"));
+    expect(note.links.map(link => link.target)).toEqual(["Sibling", "Outside", "Nested"]);
+  });
+
+  it("uses the same list and fence boundaries for links, images and tag edits", () => {
+    const content = [
+      "\uFEFF> 1. ~~~~md", ">    ~~~", ">    [[Example]] ![](example.png) #sample",
+      ">    ~~~~~", ">    - [[Real]] ![](photo.png) #topic", "",
+      "- Parent", "    - [[Child]] #child", "", "          [[Code]] #literal"
+    ].join("\r\n");
+    const note = parse(content);
+    expect(notePreviewLinkSpans(note).map(({ start, end }) => content.slice(start, end)))
+      .toEqual(["[[Real]]", "![](photo.png)", "[[Child]]"]);
+    expect(note.tags).toEqual(["child", "topic"]);
+    expect(setNoteTags(content, [])).toBe(content.replace("#topic", "").replace("#child", ""));
+  });
+
   it("derives a readable excerpt without leaking code, comments or tables into the article summary", () => {
     const note = parse([
       "# 索引", "<!-- hidden -->", "~~~js", "throw new Error()", "~~~",

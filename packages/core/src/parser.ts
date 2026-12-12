@@ -1,5 +1,5 @@
 import { isMarkdownFile, normalizePath, noteTitleFromPath } from "./path";
-import { markdownTokenPattern, scanNoteTags } from "./parserTags";
+import { markdownTokenPattern, maskMarkdownCode, scanNoteTags } from "./parserTags";
 import { parseFrontmatter } from "./propertiesFrontmatter";
 import { safetyDecisionForPath } from "./safety";
 import type { NoteFile, ParsedLink, ParsedNote } from "./types";
@@ -24,10 +24,10 @@ export interface NoteLinkSpan extends ParsedLink {
 export function parseNote(file: NoteFile): ParsedNote {
   const normalizedPath = normalizePath(file.path);
   const { body, frontmatter } = parseFrontmatter(file.content);
-  const { tags, outsideBlocks } = scanNoteTags(body, frontmatter);
+  const { tags, outsideBlocks, prose } = scanNoteTags(body, frontmatter);
   const title = titleFromBodyOrPath(outsideBlocks, normalizedPath);
   const headings = [...outsideBlocks.matchAll(HEADING_RE)].map((match) => match[1].trim());
-  const links = scanMarkdownLinks(body, file.content.length - body.length);
+  const links = scanProseLinks(prose, file.content.length - body.length);
   const excerpt = firstProseLine(outsideBlocks);
 
   return {
@@ -81,7 +81,7 @@ export function notePreviewLinkSpans(note: ParsedNote): NoteLinkSpan[] {
   const offset = note.content.length - body.length;
   const preview: NoteLinkSpan[] = [];
   let next = 0;
-  for (const match of body.matchAll(PREVIEW_TOKEN)) {
+  for (const match of maskMarkdownCode(body).matchAll(PREVIEW_TOKEN)) {
     const { embed, wiki, image, alt } = match.groups!;
     if (!embed && !image) continue;
     let target: string;
@@ -133,6 +133,10 @@ function localImagePath(source: string, target: string, markdown: boolean): stri
 }
 
 export function scanMarkdownLinks(body: string, offset = 0): NoteLinkSpan[] {
+  return scanProseLinks(maskMarkdownCode(body), offset);
+}
+
+function scanProseLinks(body: string, offset: number): NoteLinkSpan[] {
   const links: NoteLinkSpan[] = [];
   for (const match of body.matchAll(LINK_TOKEN)) {
     const { wiki, embed, href, label } = match.groups!;
