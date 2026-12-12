@@ -1,4 +1,5 @@
 export * from "./AgentConsole";
+export * from "./ChangePreview";
 export * from "./FileTree";
 export * from "./KnowledgeCanvas";
 export * from "./MiniStarGraph";

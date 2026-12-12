@@ -40,6 +40,7 @@ import {
 } from "@knowledge-agent/core";
 import {
   AgentConsole,
+  ChangePreview,
   createEmptyCanvasDocument,
   FileTree,
   KnowledgeCanvas,
@@ -200,6 +201,7 @@ export interface LoadedVault {
   files: NoteFile[];
   sourceName: string;
   sourceKind: SourceKind;
+  snapshotOnly?: boolean;
   safetyManifest: SafetyManifest;
   readOnlyStructure?: {
     folderCount: number;
@@ -3839,8 +3841,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         </div>
         <div className="chrome-right">
           {draftChanges.length > 0 || trashEntries.length > 0 || autoSaving ? (
-            <button className="changes-pill" onClick={() => setChangesOpen((open) => !open)} type="button">
-              {autoSaving ? `${t("保存中")} · ` : ""}{t("改动")} {draftChanges.length} · {t("回收站")} {trashEntries.length}
+            <button aria-expanded={changesOpen} className="changes-pill" onClick={() => setChangesOpen((open) => !open)} type="button">
+              {autoSaving ? `${t("保存中")} · ` : ""}{t("改动")} {draftChanges.length}{trashEntries.length > 0 ? " · " + t("回收站") + " " + trashEntries.length : ""}
             </button>
           ) : null}
           <span>{t(sourceLabel)}</span>
@@ -4413,6 +4415,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         modelShortLabel={modelShortLabel(selectedAgentModel)}
         modelOptions={localizedAgentModelOptions}
         onApply={applyDiff}
+        onDismiss={(diff) => setDiffs((items) => items.filter((item) => item !== diff))}
         onAgentModeChange={(mode) => void updateAgentMode(mode)}
         onDeleteSession={deleteAgentSession}
         onNewSession={createAgentSession}
@@ -4903,51 +4906,16 @@ export function DraftChangesPanel({
   safety: SafetyManifest;
   writing: boolean;
 }) {
-  const { runtime, t } = useLocalization();
-  const blocked = safety.excluded.length > 0;
   return (
-    <aside className="draft-panel" aria-label="Draft changes">
-      <header>
-        <div>
-          <h2>{t("改动")}</h2>
-          <p>
-            {runtime(`${changes.length} 个草稿 · 允许 ${safety.allowed.length} / 阻止 ${safety.excluded.length}`)}
-          </p>
-        </div>
-        <button aria-label={t("关闭改动面板")} onClick={onClose} type="button">
-          <X size={14} />
-        </button>
-      </header>
-      <div className="draft-list">
-        {changes.length === 0 ? (
-          <p className="draft-empty">{t("当前没有草稿改动。")}</p>
-        ) : (
-          changes.map((change) => (
-            <article className={`draft-card ${change.kind}`} key={`${change.kind}:${change.path}`}>
-              <div className="draft-card-heading">
-                <span>{t(draftKindLabel(change.kind))}</span>
-                <strong>{change.path}</strong>
-              </div>
-              <pre>{diffPreview(change)}</pre>
-            </article>
-          ))
-        )}
-      </div>
-      {blocked ? (
-        <div className="draft-warning">
-          <ShieldCheck size={14} />
-          <span>{t("{path} 被安全规则阻止：{reason}", {
-            path: safety.excluded[0]?.path ?? "",
-            reason: runtime(safety.excluded[0]?.reason ?? "")
-          })}</span>
-        </div>
-      ) : null}
-      <footer>
-        <button disabled={!canWrite || blocked || changes.length === 0 || writing} onClick={onWrite} type="button">
-          {writing ? t("正在写回...") : canWrite ? t("写回本地") : t("仅桌面端可写回")}
-        </button>
-      </footer>
-    </aside>
+    <DraftChangesPanelWithTrash
+      {...{ canWrite, changes, onClose, onWrite, safety, writing }}
+      hasDraftChanges={changes.length > 0}
+      trashEntries={[]}
+      trashAuthorizations={{}}
+      restoringTrashId={null}
+      onAuthorizeTrash={() => {}}
+      onRestoreTrash={() => {}}
+    />
   );
 }
 
@@ -4982,16 +4950,43 @@ function DraftChangesPanelWithTrash({
 }) {
   const { locale, runtime, t } = useLocalization();
   const blocked = safety.excluded.length > 0;
+  const panel = useRef<HTMLElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const previous = document.activeElement;
+    const element = panel.current;
+    element?.focus({ preventScroll: true });
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Element && !element?.contains(event.target) && !event.target.closest(".changes-pill")) close.current();
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      close.current();
+    }
+    document.addEventListener("pointerdown", dismiss);
+    window.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", escape);
+      if (previous instanceof HTMLElement && (document.activeElement === document.body || element?.contains(document.activeElement))) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+  const title = canWrite ? t("改动与回收站") : t("临时草稿");
   return (
-    <aside className="draft-panel" aria-label={t("改动与回收站")}>
+    <aside className="draft-panel" aria-label={title} ref={panel} tabIndex={-1}>
       <header>
         <div>
-          <h2>{t("改动与回收站")}</h2>
+          <h2>{title}</h2>
           <p>
-            {runtime(`待写回 ${changes.length} · 回收站 ${trashEntries.length} · 允许 ${safety.allowed.length} / 阻止 ${safety.excluded.length}`)}
+            {canWrite ? runtime(`待写回 ${changes.length} · 回收站 ${trashEntries.length} · 允许 ${safety.allowed.length} / 阻止 ${safety.excluded.length}`)
+              : t("共 {count} 份，尚未写入本地文件。", { count: changes.length })}
           </p>
         </div>
-        <button aria-label={t("关闭改动与回收站面板")} onClick={onClose} type="button">
+        <button aria-label={canWrite ? t("关闭改动与回收站面板") : t("关闭改动面板")} onClick={onClose} type="button">
           <X size={14} />
         </button>
       </header>
@@ -5026,12 +5021,12 @@ function DraftChangesPanelWithTrash({
                   <Download size={14} />
                 </button>
               </div>
-              <pre>{diffPreview(change)}</pre>
+              <ChangePreview before={change.before} after={change.after} />
             </article>
           ))
         )}
       </div>
-      <section className="trash-section">
+      {canWrite ? <section className="trash-section">
         <header>
           <div>
             <h3>{t("回收站")}</h3>
@@ -5079,7 +5074,7 @@ function DraftChangesPanelWithTrash({
             })}
           </div>
         )}
-      </section>
+      </section> : null}
       {blocked ? (
         <div className="draft-warning">
           <ShieldCheck size={14} />
@@ -5089,11 +5084,13 @@ function DraftChangesPanelWithTrash({
           })}</span>
         </div>
       ) : null}
-      <footer>
-        <button disabled={!canWrite || blocked || changes.length === 0 || writing} onClick={onWrite} type="button">
-          {writing ? t("正在写回...") : canWrite ? t("写回本地") : t("仅桌面端可写回")}
-        </button>
-      </footer>
+      {canWrite ? (
+        <footer>
+          <button disabled={blocked || changes.length === 0 || writing} onClick={onWrite} type="button">
+            {writing ? t("正在写回...") : t("写回本地")}
+          </button>
+        </footer>
+      ) : null}
     </aside>
   );
 }
@@ -5686,12 +5683,6 @@ function trashRemainingLabel(purgeAfterMs: number): string {
   const hours = Math.ceil((remainingMs % (24 * 60 * 60 * 1000)) / (60 * 60 * 1000));
   if (days > 0) return `剩余 ${days} 天 ${hours} 小时`;
   return `剩余 ${Math.max(1, hours)} 小时`;
-}
-
-function diffPreview(change: DraftChange): string {
-  if (change.kind === "created") return `+ ${firstUsefulLines(change.after ?? "")}`;
-  if (change.kind === "deleted") return `- ${firstUsefulLines(change.before ?? "")}`;
-  return [`- ${firstUsefulLines(change.before ?? "")}`, `+ ${firstUsefulLines(change.after ?? "")}`].join("\n");
 }
 
 function firstUsefulLines(content: string): string {

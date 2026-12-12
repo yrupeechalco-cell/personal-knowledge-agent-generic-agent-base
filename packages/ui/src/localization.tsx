@@ -6,6 +6,19 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "已登录": "Signed in",
+  "未登录": "Signed out",
+  "已验证": "Verified",
+  "待验证": "Not verified",
+  "临时草稿": "Temporary drafts",
+  "共 {count} 份，尚未写入本地文件。": "Drafts: {count}. Local files are unchanged.",
+  "无文本差异": "No text differences",
+  "仅换行格式变化": "Line endings only",
+  "第 {line} 行": "Line {line}",
+  "大段替换，按区段显示": "Large change shown as a replacement block",
+  "收起差异": "Collapse changes",
+  "查看全部差异（{count} 行）": "Show all changes ({count} lines)",
+  "放弃提案": "Dismiss proposal",
   "{count}/{total} 项已填写": "{count}/{total} fields completed",
   "以下字段已在别处更新，保存将使用你的输入：{fields}": "These fields changed elsewhere. Saving will use your input: {fields}",
   "原文已变化，请重新提取标签。": "The document changed. Extract tags again.",

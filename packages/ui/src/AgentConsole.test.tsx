@@ -9,6 +9,37 @@ import { LanguageProvider } from "./localization";
 afterEach(() => cleanup());
 
 describe("AgentConsole", () => {
+  it("distinguishes offline tools, signed-in Codex and unverified or invalid credentials", () => {
+    const props = { messages: [], diffs: [], input: "", running: false,
+      onRun: vi.fn(), onInputChange: vi.fn(), onApply: vi.fn(), modelConfigured: true };
+    const { rerender } = render(<AgentConsole {...props} modelLabel="offline" />);
+    const connection = () => screen.getByLabelText("模型连接状态").textContent!;
+    expect(connection()).not.toContain("已连接");
+    expect(connection()).toContain("本地");
+    rerender(<AgentConsole {...props} modelLabel="deepseek-v4-pro" />);
+    expect(connection()).toContain("待验证");
+    rerender(<AgentConsole {...props} modelLabel="deepseek-v4-pro" modelCredentialStatus="invalid" />);
+    expect(connection()).toContain("密钥已失效");
+    rerender(<AgentConsole {...props} modelLabel="codex:default" modelCredentialStatus="invalid" />);
+    expect(connection()).toContain("已登录");
+  });
+
+  it("shows the real insertion and lets the user reject only that proposal", () => {
+    const onDismiss = vi.fn();
+    const onApply = vi.fn();
+    const proposal = {
+      path: "one.md", before: "first\nsecond\nthird", after: "first\nextra\nsecond\nthird",
+      summary: "insert", permission: "confirm" as const, reason: "check"
+    };
+    render(<AgentConsole messages={[]} diffs={[proposal]} input="" running={false}
+      onRun={vi.fn()} onInputChange={vi.fn()} onApply={onApply} onDismiss={onDismiss} />);
+    const diff = document.querySelector(".diff-card pre")!.textContent;
+    expect(diff).toContain("+ extra");
+    expect(diff).not.toContain("- second");
+    fireEvent.click(screen.getByRole("button", { name: "放弃提案" }));
+    expect(onDismiss).toHaveBeenCalledExactlyOnceWith(proposal);
+    expect(onApply).not.toHaveBeenCalled();
+  });
   it("submits with Enter and keeps Shift+Enter available for multiline input", () => {
     const onRun = vi.fn();
 

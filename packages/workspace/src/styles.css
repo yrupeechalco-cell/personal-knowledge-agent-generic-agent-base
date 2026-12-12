@@ -823,11 +823,29 @@ body.resizing-columns {
   max-height: min(680px, calc(100vh - 72px));
   min-height: 0;
   position: fixed;
-  right: calc(var(--agent-width) + 18px);
+  outline: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  right: 12px;
   top: 52px;
-  width: min(420px, calc(100vw - 72px));
+  width: min(440px, calc(100vw - 24px));
   z-index: 80;
 }
+
+.draft-panel > header,
+.draft-panel > footer {
+  background: inherit;
+  flex: none;
+  position: sticky;
+  z-index: 1;
+}
+
+.draft-panel > header { top: 0; }
+.draft-panel > footer { bottom: 0; }
+.draft-panel > .trash-section { flex: none; }
+.draft-panel > .trash-section .trash-list { max-height: 25vh; overflow: auto; }
+.draft-panel .draft-card-heading strong { flex: 1; }
+.draft-panel .draft-card-heading button { flex: none; }
 
 .draft-panel header,
 .draft-panel footer {
@@ -873,7 +891,7 @@ body.resizing-columns {
 
 .draft-list {
   display: flex;
-  flex: 1;
+  flex: 1 0 auto;
   flex-direction: column;
   gap: 8px;
   min-height: 0;
@@ -889,6 +907,7 @@ body.resizing-columns {
   background: #202020;
   border: 1px solid #343434;
   border-radius: 6px;
+  flex: none;
   overflow: hidden;
 }
 
@@ -6665,6 +6684,9 @@ body.resizing-columns {
   max-height: 34%;
 }
 
+.agent-diffs:empty { display: none; }
+.diff-card { flex: none; }
+
 .agent-message,
 .diff-card {
   border-radius: 6px;
@@ -6787,6 +6809,33 @@ body.resizing-columns {
   cursor: not-allowed;
   opacity: 0.55;
 }
+
+.change-preview { overflow-wrap: anywhere; }
+.change-preview pre { tab-size: 2; }
+.change-preview small, .change-location { color: #a4a0ad; font-size: 11px; }
+.change-preview small { display: block; margin: 8px; }
+.change-add { color: #94d8b4; }
+.change-remove { color: #f5ad9f; }
+.obsidian-shell.theme-light .change-add { color: #116139; }
+.obsidian-shell.theme-light .change-remove { color: #ac2e22; }
+.obsidian-shell.theme-light .change-location,
+.obsidian-shell.theme-light .change-preview small { color: #605d69; }
+.obsidian-shell .change-preview button,
+.obsidian-shell .diff-card .diff-dismiss {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  margin: 0 4px 4px;
+  min-height: 28px;
+  padding: 4px 7px;
+}
+
+.obsidian-shell .change-preview button:hover,
+.obsidian-shell .diff-card .diff-dismiss:hover { background: #9874c327; }
 
 .agent-console footer {
   border-top: 1px solid #333333;
@@ -7046,7 +7095,14 @@ body.resizing-columns {
 
 .agent-footer-connection .agent-model-state {
   min-width: 0;
+  max-width: 100%;
 }
+
+.agent-footer-connection .agent-model-state strong { max-width: min(126px, 100%); }
+.obsidian-shell.theme-light .agent-footer-connection span { color: #615e6b; }
+.obsidian-shell.theme-light .agent-footer-connection strong { color: #4f4d5a; }
+.obsidian-shell.theme-light .agent-footer-connection.ready span { color: #266347; }
+.obsidian-shell.theme-light .agent-footer-connection.ready strong { color: #184630; }
 
 @media (max-width: 1240px) {
   .app-chrome {

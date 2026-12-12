@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { ChangePreview } from "./ChangePreview";
 import { useLocalization, type TranslationValues } from "./localization";
 
 export interface AgentSelectOption {
@@ -69,6 +70,7 @@ export interface AgentConsoleProps {
   onInputChange(input: string): void;
   onRun(): void;
   onApply(diff: AgentDiff): void;
+  onDismiss?(diff: AgentDiff): void;
 }
 
 export interface AgentSessionTab {
@@ -128,11 +130,20 @@ export function AgentConsole({
   onRemoveAttachment,
   onInputChange,
   onRun,
-  onApply
+  onApply,
+  onDismiss
 }: AgentConsoleProps) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const { runtime, t } = useLocalization();
   const visibleModelLabel = localizedModelLabel(modelLabel, t);
+  const offline = /^offline(?::offline)?$/i.test(modelLabel);
+  const codex = /^codex:/i.test(modelLabel);
+  const ready = !offline && modelConfigured && (codex || modelCredentialStatus === "valid");
+  const connection = offline ? "本地离线模式"
+    : codex ? (modelConfigured ? "已登录" : "未登录")
+    : !modelConfigured ? "未配置密钥"
+    : modelCredentialStatus === "invalid" ? "密钥已失效"
+    : modelCredentialStatus === "valid" ? "已验证" : "待验证";
 
   useEffect(() => {
     const container = messagesRef.current;
@@ -209,7 +220,12 @@ export function AgentConsole({
           <section className={`diff-card ${diff.permission}`} key={`${diff.path}-${diff.summary}-${index}`}>
             <h3>{diff.summary}</h3>
             <p>{diff.path}</p>
-            <pre>{runtime(diffPreview(diff))}</pre>
+            <ChangePreview before={diff.before} after={diff.after} />
+            {onDismiss && (
+              <button type="button" className="diff-dismiss" onClick={() => onDismiss(diff)}>
+                {t("放弃提案")}
+              </button>
+            )}
             <button disabled={readOnly || diff.permission === "blocked"} onClick={() => onApply(diff)} type="button">
               {diff.permission === "confirm" ? t("确认应用") : diff.permission === "blocked" ? t("已阻止") : t("应用改动")}
             </button>
@@ -295,18 +311,18 @@ export function AgentConsole({
         </button>
         <div className="agent-status-strip" aria-label={t("模型状态")}>
           <span className="agent-status-model">{t(modelShortLabel ?? shortModelName(visibleModelLabel))}</span>
-          <span>
+          {!offline && <span>
             {t("推理强度")}:
             <strong>{t(formatEffort(reasoningEffort))}</strong>
-          </span>
-          <span className="agent-context-meter" title={contextUsage?.label ?? t("上下文用量暂不可用")}>
+          </span>}
+          {!offline && <span className="agent-context-meter" title={contextUsage?.label ?? t("上下文用量暂不可用")}>
             {contextUsage?.percent !== undefined && (
               <i style={{ "--context-percent": `${contextUsage.percent}%` } as CSSProperties} />
             )}
             <strong>{contextUsage?.percent !== undefined
               ? `${contextUsage.percent}%`
               : contextUsage ? `${contextUsage.usedTokens.toLocaleString()} tokens` : "--"}</strong>
-          </span>
+          </span>}
           <button
             aria-label={t("添加 Agent 附件")}
             className="agent-context-upload"
@@ -318,12 +334,12 @@ export function AgentConsole({
             {attachmentBusy ? <LoaderCircle className="agent-attachment-spinner" size={14} /> : <Paperclip size={14} />}
           </button>
           <section
-            className={modelConfigured ? "agent-footer-connection ready" : "agent-footer-connection"}
+            className={ready ? "agent-footer-connection ready" : "agent-footer-connection"}
             aria-label={t("模型连接状态")}
           >
-            <div className="agent-model-state">
-              <span>{modelConfigured ? t("已连接") : t("离线")}</span>
-              <strong>{visibleModelLabel}</strong>
+            <div className="agent-model-state" title={t(connection) + " · " + visibleModelLabel}>
+              <span>{t(connection)}</span>
+              {!offline && <strong>{visibleModelLabel}</strong>}
             </div>
             <button
               aria-expanded={settingsOpen}
@@ -517,17 +533,4 @@ function renderSettingsDialog({
 
   if (typeof document === "undefined") return overlay;
   return createPortal(overlay, document.body);
-}
-
-function diffPreview(diff: AgentDiff): string {
-  const before = diff.before.split(/\r?\n/);
-  const after = diff.after.split(/\r?\n/);
-  const lines: string[] = [];
-  for (let index = 0; index < Math.max(before.length, after.length); index += 1) {
-    if ((before[index] ?? "") === (after[index] ?? "")) continue;
-    if (before[index]) lines.push(`- ${before[index]}`);
-    if (after[index]) lines.push(`+ ${after[index]}`);
-    if (lines.length > 12) break;
-  }
-  return lines.join("\n") || "没有可见行变化。";
 }

@@ -139,13 +139,35 @@ describe("desktop persistence boundaries", () => {
 
   it("protects browser drafts from accidental refresh and offers Markdown download", async () => {
     const browser = { ...vault("web"), sourceKind: "browser-directory" as const };
-    const { edit, write } = await openEditor({ windowControls: undefined, loadInitialVault: () => browser });
+    const { edit, write, editor } = await openEditor({ windowControls: undefined, loadInitialVault: () => browser });
+    editor.focus();
     edit("local draft");
     const event = new Event("beforeunload", { cancelable: true });
     expect(window.dispatchEvent(event)).toBe(false);
     fireEvent.keyDown(window, { key: "s", ctrlKey: true });
     await screen.findByRole("button", { name: "下载 Markdown" });
     expect(write).not.toHaveBeenCalled();
+    expect(screen.queryByText("回收站为空。")).toBeNull();
+    expect(screen.queryByText("仅桌面端可写回")).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "下载 Markdown" })).toBeNull();
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe("local draft");
+  });
+
+  it("previews a change below the fold rather than unrelated metadata", async () => {
+    const prefix = Array.from({ length: 150 }, (_, i) => "line " + i).join("\n");
+    const browser = { ...vault("web", prefix + "\noriginal"), sourceKind: "browser-directory" as const };
+    const { edit } = await openEditor({ windowControls: undefined, loadInitialVault: () => browser });
+    edit(prefix + "\nreplacement");
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    await screen.findByRole("button", { name: "下载 Markdown" });
+    const changes = document.querySelector(".draft-card pre")!.textContent!;
+    expect(changes).toContain("- original");
+    expect(changes).toContain("+ replacement");
+    expect(changes).not.toContain("line 0");
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("button", { name: "下载 Markdown" })).toBeNull();
   });
 
   it("reloads the canvas when opening a different directory with the same name", async () => {
