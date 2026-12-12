@@ -1,5 +1,9 @@
-import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  memo, useId, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type RefObject
+} from "react";
 import { articleProfileFromNote, type ParsedNote } from "@knowledge-agent/core";
+import "./fileTree.css";
 
 export interface FileTreeProps {
   notes: ParsedNote[];
@@ -30,22 +34,63 @@ interface MutableFolder {
   notes: ParsedNote[];
 }
 
-export function FileTree({ notes, currentPath, onFolderContextMenu, onNoteContextMenu, onSelect }: FileTreeProps) {
-  const tree = useMemo(() => buildFileTree(notes), [notes]);
-  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
+export function FileTree(props: FileTreeProps) {
+  const tree = useMemo(() => buildFileTree(props.notes), [props.notes]);
+  // Workspace callbacks change on each keystroke. Keep events current without invalidating the rows.
+  const callbacks = useRef(props);
+  useLayoutEffect(() => { callbacks.current = props; });
+  return <TreeView tree={tree} currentPath={props.currentPath} callbacks={callbacks} />;
+}
 
-  useEffect(() => {
-    const ancestors = ancestorFolderPaths(currentPath);
-    if (ancestors.length === 0) return;
-    setCollapsedFolders((current) => {
-      const next = new Set(current);
-      let changed = false;
-      for (const ancestor of ancestors) {
-        if (next.delete(ancestor)) changed = true;
+interface TreeViewProps {
+  tree: FileTreeRoot;
+  currentPath: string;
+  callbacks: RefObject<FileTreeProps>;
+}
+
+const TreeView = memo(function TreeView({ tree, currentPath, callbacks }: TreeViewProps) {
+  const [collapsedFolders, setCollapsedFolders] = useState(() => new Set<string>());
+  const container = useRef<HTMLDivElement>(null);
+  const tabStop = useRef<HTMLButtonElement | null>(null);
+  const revealed = useRef<HTMLButtonElement | null>(null);
+  const prefix = useId();
+
+  function setTabStop(row: HTMLButtonElement | null) {
+    if (tabStop.current === row) return;
+    if (tabStop.current) tabStop.current.tabIndex = -1;
+    if (row) row.tabIndex = 0;
+    tabStop.current = row;
+  }
+
+  useLayoutEffect(() => {
+    const root = container.current!;
+    const selected = root.querySelector<HTMLButtonElement>(".tree-note.active");
+    // Only reveal a new selection (including a filtered-out note returning), not a manual fold.
+    if (selected && selected !== revealed.current) {
+      const ancestors = ancestorFolderPaths(currentPath);
+      if (ancestors.some((path) => collapsedFolders.has(path))) {
+        const next = new Set(collapsedFolders);
+        for (const ancestor of ancestors) next.delete(ancestor);
+        setCollapsedFolders(next);
+        return;
       }
-      return changed ? next : current;
-    });
-  }, [currentPath]);
+      setTabStop(selected);
+      // A collapsed sidebar has no layout yet. Observe only until it can reveal this selection.
+      if (!revealRow(root, selected) && typeof ResizeObserver !== "undefined") {
+        revealed.current = null;
+        const observer = new ResizeObserver(() => {
+          if (!revealRow(root, selected)) return;
+          revealed.current = selected;
+          observer.disconnect();
+        });
+        observer.observe(root);
+        return () => observer.disconnect();
+      }
+    } else if (!root.contains(tabStop.current)) {
+      setTabStop(root.querySelector("button"));
+    }
+    revealed.current = selected;
+  }, [tree, currentPath, collapsedFolders]);
 
   function toggleFolder(path: string) {
     setCollapsedFolders((current) => {
@@ -61,14 +106,22 @@ export function FileTree({ notes, currentPath, onFolderContextMenu, onNoteContex
 
   function renderFolder(folder: FileTreeFolder, depth: number) {
     const collapsed = collapsedFolders.has(folder.path);
+    const groupId = `${prefix}-${encodeURIComponent(folder.path)}`;
     return (
-      <section className="tree-folder" key={folder.path}>
+      <section className="tree-folder" key={folder.path} role="none">
         <button
           aria-expanded={!collapsed}
+          aria-level={depth + 1}
+          aria-owns={groupId}
           className={`tree-folder-row ${folderWeightClass(folder, depth)}`}
-          onContextMenu={(event) => onFolderContextMenu?.(folder, event)}
-          onClick={() => toggleFolder(folder.path)}
+          onContextMenu={(event) => callbacks.current.onFolderContextMenu?.(folder, event)}
+          onClick={(event) => {
+            event.currentTarget.focus({ preventScroll: true });
+            toggleFolder(folder.path);
+          }}
+          role="treeitem"
           style={treeDepthStyle(depth)}
+          tabIndex={-1}
           title={folder.path}
           type="button"
         >
@@ -79,6 +132,9 @@ export function FileTree({ notes, currentPath, onFolderContextMenu, onNoteContex
         <div
           aria-hidden={collapsed}
           className={collapsed ? "tree-folder-children-wrap collapsed" : "tree-folder-children-wrap expanded"}
+          id={groupId}
+          inert={collapsed}
+          role="group"
           style={treeDepthStyle(depth)}
         >
           <div className="tree-folder-children">
@@ -91,33 +147,121 @@ export function FileTree({ notes, currentPath, onFolderContextMenu, onNoteContex
   }
 
   function renderNote(note: ParsedNote, depth: number) {
-    const profile = articleProfileFromNote(note);
-    const classification = [profile.documentType, profile.category].filter(Boolean).join(" · ");
     return (
-      <button
-        className={`${note.path === currentPath ? "tree-note active" : "tree-note"} ${noteWeightClass(depth)}`}
-        key={note.path}
-        onContextMenu={(event) => onNoteContextMenu?.(note, event)}
-        onClick={() => onSelect(note.path)}
-        style={treeDepthStyle(depth)}
-        title={[note.path, profile.summary].filter(Boolean).join("\n")}
-        type="button"
-      >
-        <span>{note.title}</span>
-        {classification || note.tags.length > 0 ? (
-          <small>{classification || `#${note.tags[0]}`}</small>
-        ) : null}
-      </button>
+      <NoteRow key={note.path} note={note} depth={depth} active={note.path === currentPath} callbacks={callbacks} />
     );
   }
 
   return (
-    <nav className="file-tree" aria-label="Vault files">
+    <div
+      aria-label="Vault files"
+      className="file-tree"
+      onFocus={(event) => {
+        if (event.target instanceof HTMLButtonElement) setTabStop(event.target);
+      }}
+      onKeyDown={handleTreeKey}
+      onTransitionEnd={(event) => {
+        const row = tabStop.current;
+        if (row && event.target instanceof HTMLElement && event.target.matches(".tree-folder-children-wrap.expanded")
+          && event.target.contains(row)) {
+          revealRow(event.currentTarget, row);
+        }
+      }}
+      ref={container}
+      role="tree"
+    >
       {tree.folders.map((folder) => renderFolder(folder, 0))}
       {tree.notes.map((note) => renderNote(note, 0))}
-    </nav>
+    </div>
   );
+});
+
+interface NoteRowProps {
+  note: ParsedNote;
+  depth: number;
+  active: boolean;
+  callbacks: RefObject<FileTreeProps>;
 }
+
+const NoteRow = memo(function NoteRow({ note, depth, active, callbacks }: NoteRowProps) {
+  const profile = articleProfileFromNote(note);
+  const classification = [profile.documentType, profile.category].filter(Boolean).join(" · ");
+  const title = note.path.includes(note.title) ? "" : note.title;
+  return (
+    <button
+      aria-current={active ? "page" : undefined}
+      aria-level={depth + 1}
+      aria-selected={active}
+      className={`${active ? "tree-note active" : "tree-note"} ${noteWeightClass(depth)}`}
+      onContextMenu={(event) => callbacks.current.onNoteContextMenu?.(note, event)}
+      onClick={() => callbacks.current.onSelect(note.path)}
+      role="treeitem"
+      style={treeDepthStyle(depth)}
+      tabIndex={-1}
+      title={[title, note.path, profile.summary].filter(Boolean).join("\n")}
+      type="button"
+    >
+      <span>{note.title}</span>
+      {classification || note.tags.length > 0 ? (
+        <small>{classification || `#${note.tags[0]}`}</small>
+      ) : null}
+    </button>
+  );
+});
+
+function revealRow(root: HTMLElement, row: HTMLElement) {
+  const bounds = root.getBoundingClientRect();
+  if (!bounds.height) return false;
+  const item = row.getBoundingClientRect();
+  if (item.top < bounds.top) root.scrollTop += item.top - bounds.top;
+  else if (item.bottom > bounds.bottom) root.scrollTop += item.bottom - bounds.bottom;
+  return true;
+}
+
+function handleTreeKey(event: KeyboardEvent<HTMLDivElement>) {
+  const row = event.target;
+  if (!(row instanceof HTMLButtonElement) || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+  const root = event.currentTarget;
+  // Walk only the requested neighbors, pruning whole collapsed branches.
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, (node) => {
+    if (node instanceof HTMLButtonElement) return NodeFilter.FILTER_ACCEPT;
+    return (node as Element).hasAttribute("inert") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+  });
+  const expanded = row.getAttribute("aria-expanded");
+  let next: Node | null = null;
+  switch (event.key) {
+    case "Home": next = walker.firstChild(); break;
+    case "End": next = walker.lastChild(); break;
+    case "ArrowDown":
+    case "ArrowUp":
+      walker.currentNode = row;
+      next = event.key === "ArrowDown" ? walker.nextNode() : walker.previousNode();
+      break;
+    case "ArrowLeft":
+      if (expanded === "true") row.click();
+      else next = row.closest(".tree-folder-children-wrap")?.previousElementSibling ?? null;
+      break;
+    case "ArrowRight":
+      if (expanded === "false") row.click();
+      else if (expanded === "true") {
+        walker.currentNode = row;
+        next = walker.nextNode();
+      }
+      break;
+    case "Enter":
+    case " ":
+      if (!event.repeat) row.click();
+      break;
+    default: return;
+  }
+  event.preventDefault();
+  if (next instanceof HTMLButtonElement) {
+    next.focus({ preventScroll: true });
+    revealRow(root, next);
+  }
+}
+
+const nameCollator = new Intl.Collator("zh-Hans-CN", { numeric: true });
 
 export function buildFileTree(notes: ParsedNote[]): FileTreeRoot {
   const root: MutableFolder = {
@@ -127,19 +271,17 @@ export function buildFileTree(notes: ParsedNote[]): FileTreeRoot {
     notes: []
   };
 
-  for (const note of [...notes].sort(compareNotes)) {
+  for (const note of notes) {
     const parts = note.path.split("/").filter(Boolean);
     const fileName = parts.at(-1);
     if (!fileName) continue;
     const folderParts = parts.slice(0, -1);
     let current = root;
-    const pathParts: string[] = [];
 
     for (const folderName of folderParts) {
-      pathParts.push(folderName);
-      const folderPath = pathParts.join("/");
       let folder = current.folders.get(folderName);
       if (!folder) {
+        const folderPath = current.path ? `${current.path}/${folderName}` : folderName;
         folder = { name: folderName, path: folderPath, folders: new Map(), notes: [] };
         current.folders.set(folderName, folder);
       }
@@ -158,21 +300,11 @@ export function ancestorFolderPaths(path: string): string[] {
 }
 
 function freezeFolder(folder: MutableFolder): FileTreeRoot {
-  const folders = [...folder.folders.values()].map(freezeChildFolder).sort(compareFolders);
-  const notes = [...folder.notes].sort(compareNotes);
+  const folders = [...folder.folders.values()]
+    .map((child) => ({ name: child.name, path: child.path, ...freezeFolder(child) }))
+    .sort((left, right) => nameCollator.compare(left.name, right.name));
+  const notes = folder.notes.sort(compareNotes);
   return {
-    folders,
-    notes,
-    noteCount: notes.length + folders.reduce((sum, child) => sum + child.noteCount, 0)
-  };
-}
-
-function freezeChildFolder(folder: MutableFolder): FileTreeFolder {
-  const folders = [...folder.folders.values()].map(freezeChildFolder).sort(compareFolders);
-  const notes = [...folder.notes].sort(compareNotes);
-  return {
-    name: folder.name,
-    path: folder.path,
     folders,
     notes,
     noteCount: notes.length + folders.reduce((sum, child) => sum + child.noteCount, 0)
@@ -195,10 +327,6 @@ function noteWeightClass(depth: number): string {
   return "tree-note-weight-regular";
 }
 
-function compareFolders(left: FileTreeFolder, right: FileTreeFolder) {
-  return left.name.localeCompare(right.name, "zh-Hans-CN", { numeric: true });
-}
-
 function compareNotes(left: ParsedNote, right: ParsedNote) {
-  return left.title.localeCompare(right.title, "zh-Hans-CN", { numeric: true }) || left.path.localeCompare(right.path);
+  return nameCollator.compare(left.title, right.title) || left.path.localeCompare(right.path);
 }

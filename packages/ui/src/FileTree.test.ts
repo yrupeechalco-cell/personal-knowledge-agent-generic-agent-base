@@ -22,6 +22,20 @@ describe("FileTree", () => {
   it("collects ancestor folder paths for auto-expanding the current note", () => {
     expect(ancestorFolderPaths("01 思维模型/系统/反馈.md")).toEqual(["01 思维模型", "01 思维模型/系统"]);
   });
+
+  it("sorts sibling names numerically, using the path for equal titles without mutating the input", () => {
+    const notes = [
+      note("组10/页1.md"),
+      note("组2/页10.md"),
+      { ...note("组2/b.md"), title: "页2" },
+      { ...note("组2/a.md"), title: "页2" }
+    ];
+    const original = [...notes];
+    const tree = buildFileTree(notes);
+    expect(tree.folders.map((folder) => folder.name)).toEqual(["组2", "组10"]);
+    expect(tree.folders[0].notes.map((item) => item.path)).toEqual(["组2/a.md", "组2/b.md", "组2/页10.md"]);
+    expect(notes).toEqual(original);
+  });
 });
 
 function note(path: string): ParsedNote {

@@ -1,0 +1,17 @@
+/* Nested margins and row padding both grow with depth. Reserve room for the label. */
+.file-tree .tree-folder-children {
+  margin-left: clamp(0px, 100% - 120px, 10px + var(--tree-depth) * 14px);
+}
+
+.file-tree .tree-folder-row {
+  padding-left: clamp(0px, 100% - 100px, 4px + var(--tree-depth) * 14px);
+}
+
+.file-tree .tree-note {
+  padding-left: clamp(0px, 100% - 88px, 18px + var(--tree-depth) * 14px);
+}
+
+.file-tree [role="treeitem"]:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -2px;
+}
