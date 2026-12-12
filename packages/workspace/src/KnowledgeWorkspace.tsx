@@ -60,6 +60,8 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  CopyPlus,
+  Download,
   FilePlus2,
   File,
   FileText,
@@ -97,6 +99,7 @@ import {
 } from "react";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
+import { applyWrittenChanges, downloadDraft, errorMessage, retainPendingEdits, useLiveValue } from "./workspacePersistence";
 import { SlidesView } from "./SlidesView";
 import { FormatConverterDialog } from "./FormatConverterDialog";
 import { NoteInspector, type NoteInspectorTab } from "./NoteInspector";
@@ -279,6 +282,12 @@ export interface PathMove {
   to: string;
 }
 
+export class PartialWriteError extends Error {
+  constructor(message: string, readonly completed: DraftChange[]) {
+    super(message);
+  }
+}
+
 export interface WriteChangesResult {
   message: string;
   files?: NoteFile[];
@@ -321,6 +330,7 @@ export interface KnowledgeWorkspaceAdapter {
   canOpenVault: boolean;
   windowControls?: {
     close(): Promise<void> | void;
+    onCloseRequested?(prepare: () => Promise<boolean>): Promise<() => void>;
     minimize(): Promise<void> | void;
     startDragging(): Promise<void> | void;
     toggleMaximize(): Promise<void> | void;
@@ -338,6 +348,7 @@ export interface KnowledgeWorkspaceAdapter {
   createInterlinkedVault?(options: InterlinkedVaultRequest): Promise<LoadedVault>;
   createWordDocumentOnDesktop?(request: WordDocumentRequest): Promise<WordDocumentResult>;
   watchVault?(onChange: (vault: LoadedVault, changedPaths: string[]) => void): Promise<() => void> | (() => void);
+  readActiveVault?(): Promise<LoadedVault>;
   writeChanges?(changes: DraftChange[]): Promise<WriteChangesResult>;
   moveNotes?(moves: PathMove[]): Promise<WriteChangesResult>;
   listTrashEntries?(): Promise<TrashEntry[]> | TrashEntry[];
@@ -507,8 +518,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
   });
   const shortcutMap = useMemo(() => resolveShortcutMap(shortcutOverrides), [shortcutOverrides]);
-  const [files, setFiles] = useState<NoteFile[]>(initialVault.files);
-  const [baseFiles, setBaseFiles] = useState<NoteFile[]>(initialVault.files);
+  const [files, setFiles, filesRef] = useLiveValue<NoteFile[]>(initialVault.files);
+  const [baseFiles, setBaseFiles, baseRef] = useLiveValue<NoteFile[]>(initialVault.files);
   const [sourceName, setSourceName] = useState(initialVault.sourceName);
   const [sourceKind, setSourceKind] = useState<SourceKind>(initialVault.sourceKind);
   const [currentPath, setCurrentPath] = useState("");
@@ -581,7 +592,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [changesOpen, setChangesOpen] = useState(false);
   const [writingChanges, setWritingChanges] = useState(false);
   const [autoSaving, setAutoSaving] = useState(false);
-  const [autoSaveRevision, setAutoSaveRevision] = useState(0);
   const [storageOpen, setStorageOpen] = useState(false);
   const [storageBusy, setStorageBusy] = useState(false);
   const [storageRoots, setStorageRoots] = useState<StorageRoot[]>([]);
@@ -598,20 +608,25 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [agentWidth, setAgentWidth] = useState(380);
   const shellRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const filesRef = useRef(files);
+  const sourceRevision = useRef(0);
+  const [loadedSourceId, setLoadedSourceId] = useState(0);
+  const switchingRef = useRef(false);
   const currentPathRef = useRef(currentPath);
+  const activeTabRef = useRef(activeTabId);
+  activeTabRef.current = activeTabId;
   const sourceKindRef = useRef<SourceKind>(sourceKind);
   const sourceNameRef = useRef(sourceName);
   const activeAgentSessionIdRef = useRef("");
   const agentAttachmentsRef = useRef<AgentAttachment[]>([]);
   const agentMutationApprovalRef = useRef<AgentMutationApproval>({ create: false, delete: false, restore: false });
-  const autoSaveInFlightRef = useRef(false);
+  const noteWriteRef = useRef<Promise<unknown> | null>(null);
+  const noteTimerRef = useRef<number | undefined>(undefined);
+  const canvasWriteRef = useRef<Promise<void> | null>(null);
   const canvasSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasDocumentRef = useRef(canvasDocument);
   const canvasDirtyRef = useRef(false);
   const canvasRevisionRef = useRef(0);
   const trashEntriesRef = useRef<TrashEntry[]>(trashEntries);
-  filesRef.current = files;
   currentPathRef.current = currentPath;
   sourceKindRef.current = sourceKind;
   sourceNameRef.current = sourceName;
@@ -660,15 +675,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const allowed = changes.every((change) => (change.kind === "created" ? approval.create : change.kind === "deleted" ? approval.delete : false));
     if (!allowed || sourceKindRef.current !== "desktop" || !adapter.writeChanges) return null;
 
-    const result = await adapter.writeChanges(changes);
-    if (result.files) {
-      filesRef.current = result.files;
-      setFiles(result.files);
-      setBaseFiles(result.files);
-    }
-    if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-    if (result.trashEntries) setTrashEntries(result.trashEntries);
-    return result;
+    return commitDirectChanges(changes);
   }
 
   async function restoreApprovedAgentTrashEntry(entry: TrashEntry): Promise<WriteChangesResult | null> {
@@ -676,15 +683,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return null;
     }
 
-    const result = await adapter.restoreTrashEntry(entry.id);
-    if (result.files) {
-      filesRef.current = result.files;
-      setFiles(result.files);
-      setBaseFiles(result.files);
-    }
-    if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-    if (result.trashEntries) setTrashEntries(result.trashEntries);
-    return result;
+    return commitVaultOperation(() => adapter.restoreTrashEntry!(entry.id));
   }
 
   const appAgentTools = useMemo<AgentTool[]>(
@@ -985,9 +984,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     let cancelled = false;
+    const initialRevision = sourceRevision.current;
     Promise.resolve(adapter.loadInitialVault())
       .then((vault) => {
-        if (!cancelled) {
+        if (!cancelled && initialRevision === sourceRevision.current && !switchingRef.current) {
           const initialStatus = vault.sourceKind === "empty"
             ? vault.unsupportedReason ?? "尚未连接知识库。请选择一个 Markdown 文件夹开始使用。"
             : vault.sourceKind === "github-public"
@@ -997,7 +997,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         }
       })
       .catch((error) => {
-        if (!cancelled) {
+        if (!cancelled && initialRevision === sourceRevision.current && !switchingRef.current) {
           const message = error instanceof Error ? error.message : "未能载入知识库。";
           applyLoadedVault(createEmptyVault(message), message);
         }
@@ -1009,7 +1009,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
-      if (event.isComposing || appSettingsOpen) return;
+      if (event.isComposing || appSettingsOpen || switchingRef.current) return;
       const shortcut = shortcutFromKeyboardEvent(event);
       if (!shortcut) return;
       const commandId = shortcutCommandFor(shortcut, shortcutMap);
@@ -1038,10 +1038,15 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
     let cancelled = false;
+    const generation = ++canvasRevisionRef.current;
+    canvasDirtyRef.current = false;
+    const empty = createEmptyCanvasDocument(sourceName);
+    canvasDocumentRef.current = empty;
+    setCanvasDocument(empty);
     setCanvasSaveState("idle");
     Promise.resolve(adapter.loadCanvasDocument())
       .then((loaded) => {
-        if (cancelled) return;
+        if (cancelled || generation !== canvasRevisionRef.current) return;
         const nextDocument = loaded ? normalizeCanvasDocument(loaded, sourceName) : createEmptyCanvasDocument(sourceName);
         canvasDocumentRef.current = nextDocument;
         canvasDirtyRef.current = false;
@@ -1049,7 +1054,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         setCanvasSaveState(loaded ? "saved" : "idle");
       })
       .catch((error) => {
-        if (cancelled) return;
+        if (cancelled || generation !== canvasRevisionRef.current) return;
         const nextDocument = createEmptyCanvasDocument(sourceName);
         canvasDocumentRef.current = nextDocument;
         canvasDirtyRef.current = false;
@@ -1060,20 +1065,41 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     return () => {
       cancelled = true;
     };
-  }, [adapter, sourceKind, sourceName]);
+  }, [adapter, sourceKind, sourceName, loadedSourceId]);
 
   useEffect(() => () => {
     if (canvasSaveTimerRef.current) clearTimeout(canvasSaveTimerRef.current);
   }, []);
 
+  const closeRef = useRef(prepareToClose);
+  closeRef.current = prepareToClose;
   useEffect(() => {
-    function flushCanvasOnExit() {
-      const writableCanvas = sourceKindRef.current === "desktop" || sourceKindRef.current === "browser-directory";
-      if (!writableCanvas || !canvasDirtyRef.current || !adapter.saveCanvasDocument) return;
-      void Promise.resolve(adapter.saveCanvasDocument(canvasDocumentRef.current)).catch(() => undefined);
+    if (adapter.windowControls?.onCloseRequested) {
+      let cancelled = false;
+      let stop: (() => void) | undefined;
+      void adapter.windowControls.onCloseRequested(() => cancelled ? Promise.resolve(true) : closeRef.current())
+        .then((unlisten) => {
+          if (cancelled) unlisten();
+          else stop = unlisten;
+        })
+        .catch((error) => { if (!cancelled) setStatus(errorMessage(error)); });
+      return () => { cancelled = true; stop?.(); };
     }
+
+    function warnOnExit(event: BeforeUnloadEvent) {
+      if (!hasPendingDrafts()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    function flushCanvasOnExit() {
+      void flushCanvas().catch(() => undefined);
+    }
+    window.addEventListener("beforeunload", warnOnExit);
     window.addEventListener("pagehide", flushCanvasOnExit);
-    return () => window.removeEventListener("pagehide", flushCanvasOnExit);
+    return () => {
+      window.removeEventListener("beforeunload", warnOnExit);
+      window.removeEventListener("pagehide", flushCanvasOnExit);
+    };
   }, [adapter]);
 
   useEffect(() => {
@@ -1235,7 +1261,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const explorerModel = useMemo(() => buildExplorerModel(index.notes, explorerQuery, explorerScope), [explorerQuery, explorerScope, index.notes]);
   const draftChanges = useMemo(() => buildDraftChanges(baseFiles, files), [baseFiles, files]);
   const autoSaveChanges = useMemo(() => selectAutoSaveChanges(draftChanges), [draftChanges]);
-  const autoSaveSignature = useMemo(() => JSON.stringify(autoSaveChanges), [autoSaveChanges]);
   const dirtyPaths = useMemo(() => draftChanges.map((change) => change.path), [draftChanges]);
   const dirtySafety = buildSafetyManifest(dirtyPaths);
   const directoryPickerAvailable = adapter.canOpenVault;
@@ -1352,7 +1377,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     templateNotes,
     workspaceCommands
   ]);
-  const dirtyPathsRef = useRef<string[]>([]);
 
   useEffect(() => {
     let stored: unknown = [];
@@ -1455,62 +1479,92 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }));
   }
 
-  useEffect(() => {
-    dirtyPathsRef.current = dirtyPaths;
-  }, [dirtyPaths]);
-
-  useEffect(() => {
-    const safety = buildSafetyManifest(autoSaveChanges.map((change) => change.path));
-    if (
-      sourceKind !== "desktop" ||
-      !adapter.writeChanges ||
-      autoSaveChanges.length === 0 ||
-      safety.excluded.length > 0 ||
-      autoSaveInFlightRef.current
-    ) {
-      return;
+  // All note writes, including Agent operations, use the same queue. Read the
+  // latest draft only after the previous write has advanced the disk baseline.
+  async function serializeNotes<T>(run: () => Promise<T>): Promise<T> {
+    const revision = sourceRevision.current;
+    while (noteWriteRef.current) await noteWriteRef.current;
+    if (revision !== sourceRevision.current) throw new Error(t("知识库已切换，操作已取消。"));
+    const job = Promise.resolve().then(run);
+    noteWriteRef.current = job;
+    try {
+      return await job;
+    } finally {
+      noteWriteRef.current = null;
     }
+  }
 
-    let cancelled = false;
-    let timerStarted = false;
-    let saved = false;
-    const snapshot = autoSaveChanges;
+  function acceptDiskResult(result: WriteChangesResult, changes: DraftChange[], before?: NoteFile[], moves: PathMove[] = []) {
+    const disk = result.files ?? applyWrittenChanges(baseRef.current, changes);
+    setBaseFiles(disk);
+    if (before) setFiles(retainPendingEdits(disk, before, filesRef.current, moves));
+    if (result.safetyManifest) setSourceSafety(result.safetyManifest);
+    else if (changes.some((change) => change.kind !== "modified")) {
+      const { allowed } = buildSafetyManifest(disk.map((row) => row.path));
+      setSourceSafety((current) => ({ ...current, allowed }));
+    }
+    if (result.trashEntries) setTrashEntries(result.trashEntries);
+  }
+
+  async function writeToVault(changes: DraftChange[], before?: NoteFile[]) {
+    const safety = buildSafetyManifest(changes.map((change) => change.path));
+    if (safety.excluded.length) throw new Error(`${t("安全规则阻止写回")} ${safety.excluded[0].path}`);
+    if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) throw new Error(t("当前来源不支持写回。"));
+    try {
+      const result = await adapter.writeChanges(changes);
+      acceptDiskResult(result, changes, before);
+      return result;
+    } catch (error) {
+      if (error instanceof PartialWriteError) acceptDiskResult({ message: error.message }, error.completed, before);
+      throw error;
+    }
+  }
+
+  async function persistDrafts(includingDeletes = false) {
+    if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) return;
+    const changes = buildDraftChanges(baseRef.current, filesRef.current);
+    const pending = includingDeletes ? changes : selectAutoSaveChanges(changes);
+    if (!pending.length) return;
+    // A split or move must never remove the source before its destination exists.
+    const order = { created: 0, modified: 1, deleted: 2 };
+    pending.sort((a, b) => order[a.kind] - order[b.kind]);
+    setAutoSaving(true);
+    try {
+      const result = await writeToVault(pending);
+      setStatus(includingDeletes ? result.message : `已自动保存 ${pending.length} 个本地改动。`);
+    } finally {
+      setAutoSaving(false);
+    }
+  }
+
+  async function commitVaultOperation(
+    operation: () => Promise<WriteChangesResult> | WriteChangesResult,
+    moves: PathMove[] = []
+  ) {
+    return serializeNotes(async () => {
+      await persistDrafts();
+      const before = baseRef.current;
+      const result = await operation();
+      acceptDiskResult(result, [], before, moves);
+      return result;
+    });
+  }
+
+  function commitDirectChanges(changes: DraftChange[]) {
+    return serializeNotes(async () => {
+      await persistDrafts();
+      return writeToVault(changes, baseRef.current);
+    });
+  }
+
+  useEffect(() => {
+    if (sourceKind !== "desktop" || !adapter.writeChanges || !autoSaveChanges.length) return;
     const timer = window.setTimeout(() => {
-      timerStarted = true;
-      autoSaveInFlightRef.current = true;
-      setAutoSaving(true);
-      void adapter
-        .writeChanges!(snapshot)
-        .then((result) => {
-          if (cancelled) return;
-          // Keep newer in-memory edits intact; the next debounce persists them.
-          if (result.files) setBaseFiles(result.files);
-          if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-          if (result.trashEntries) setTrashEntries(result.trashEntries);
-          saved = true;
-          setStatus(`已自动保存 ${snapshot.length} 个本地改动。`);
-        })
-        .catch((error) => {
-          if (!cancelled) {
-            setStatus(error instanceof Error ? `自动保存失败：${error.message}` : "自动保存失败，改动仍保留在当前 App 中。");
-          }
-        })
-        .finally(() => {
-          autoSaveInFlightRef.current = false;
-          if (!cancelled) {
-            setAutoSaving(false);
-            if (saved) setAutoSaveRevision((revision) => revision + 1);
-          }
-        });
+      void serializeNotes(() => persistDrafts()).catch((error) => setStatus(`${t("自动保存失败")}：${errorMessage(error)}`));
     }, 450);
-
-    return () => {
-      if (!timerStarted) {
-        cancelled = true;
-        window.clearTimeout(timer);
-      }
-    };
-  }, [adapter, autoSaveChanges, autoSaveRevision, autoSaveSignature, sourceKind]);
+    noteTimerRef.current = timer;
+    return () => window.clearTimeout(timer);
+  }, [adapter, autoSaveChanges, sourceKind]);
 
   useEffect(() => {
     const ids = new Set(trashEntries.map((entry) => entry.id));
@@ -1536,7 +1590,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     return () => {
       cancelled = true;
     };
-  }, [adapter, sourceKind, sourceName]);
+  }, [adapter, sourceKind, sourceName, loadedSourceId]);
 
   useEffect(() => {
     if (!adapter.watchVault || sourceKind !== "desktop") return;
@@ -1545,11 +1599,19 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     let stopWatching: (() => void) | undefined;
     Promise.resolve(
       adapter.watchVault((vault, changedPaths) => {
-        if (cancelled) return;
-        if (dirtyPathsRef.current.length > 0) {
-          setStatus(`检测到外部文件变化，但当前有 ${dirtyPathsRef.current.length} 个未写回草稿，已暂停自动刷新。`);
+        if (cancelled || switchingRef.current || vault.sourceName !== sourceNameRef.current) return;
+        if (noteWriteRef.current) return;
+        const dirty = buildDraftChanges(baseRef.current, filesRef.current);
+        if (dirty.length) {
+          const pending = new Set(dirty.map((change) => change.path.toLowerCase()));
+          const clean = (file: NoteFile) => !pending.has(file.path.toLowerCase());
+          const merge = (rows: NoteFile[]) => [...vault.files.filter(clean), ...rows.filter((file) => !clean(file))];
+          setBaseFiles(merge(baseRef.current));
+          setFiles(merge(filesRef.current));
+          setSourceSafety(vault.safetyManifest);
           return;
         }
+        if (!buildDraftChanges(baseRef.current, vault.files).length) return;
         refreshLoadedVault(
           vault,
           changedPaths.length > 0 ? `检测到外部变化，已刷新：${changedPaths.slice(0, 3).join("、")}` : "检测到外部变化，已刷新知识库。"
@@ -1573,9 +1635,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       cancelled = true;
       stopWatching?.();
     };
-  }, [adapter, sourceKind, sourceName]);
+  }, [adapter, sourceKind, sourceName, loadedSourceId]);
 
   function applyLoadedVault(vault: LoadedVault, nextStatus?: string, options?: { preserveAgentSessions?: boolean }) {
+    setLoadedSourceId(++sourceRevision.current);
+    setNoteClipboard(null);
+    setChangesOpen(false);
     const nextIndex = buildVaultIndex(vault.files);
     setFiles(vault.files);
     setBaseFiles(vault.files);
@@ -1634,21 +1699,17 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const nextTabs = tabs.filter((tab) => !tab.path || existingPaths.has(tab.path));
       return nextTabs.length > 0 ? nextTabs : [{ id: GRAPH_TAB_ID, mode: "graph" }];
     });
-    setActiveTabId((tabId) => {
-      const activeTab = workspaceTabs.find((tab) => tab.id === tabId);
-      return activeTab?.path && !existingPaths.has(activeTab.path) ? GRAPH_TAB_ID : tabId;
-    });
-    if (currentPath && !existingPaths.has(currentPath)) {
-      setCenterMode("graph");
+    if (currentPathRef.current && !existingPaths.has(currentPathRef.current) && activeTabRef.current === tabIdForPath(currentPathRef.current)) {
+      openGraphTab();
     }
     setStatus(nextStatus);
   }
 
   async function openLocalVault() {
     setStatus("正在等待你选择本地存储文件夹...");
-    setStorageBusy(true);
+    if (!beginSourceChange()) return;
     try {
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.openVault();
       applyLoadedVault(
         vault,
@@ -1657,9 +1718,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       );
       setStorageOpen(false);
     } catch (error) {
-      setStatus(error instanceof Error ? `未连接本地文件夹：${error.message}` : "未连接本地文件夹。");
+      setStatus(errorMessage(error));
     } finally {
-      setStorageBusy(false);
+      finishSourceChange();
     }
   }
 
@@ -1675,9 +1736,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
     setPublicGitHubRepository(target);
     setStatus("正在从 GitHub 读取公开知识库的文件树和 Markdown 正文...");
-    setStorageBusy(true);
+    if (!beginSourceChange()) return;
     try {
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.openPublicGitHubRepo(target);
       applyLoadedVault(
         vault,
@@ -1687,7 +1748,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     } catch (error) {
       setStatus(error instanceof Error ? `GitHub 公开库读取失败：${error.message}` : "GitHub 公开库读取失败。");
     } finally {
-      setStorageBusy(false);
+      finishSourceChange();
     }
   }
 
@@ -1697,9 +1758,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
     setStatus("正在打开只读文件浏览器：只列出当前目录，不会修改任何本地文件...");
-    setStorageBusy(true);
+    if (!beginSourceChange()) return;
     try {
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.openReadOnlyStructure();
       const summary = vault.readOnlyStructure;
       const limitMessage = summary?.truncated ? "当前目录超过 1000 项，仅显示前 1000 项。" : "";
@@ -1711,23 +1772,23 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     } catch (error) {
       setStatus(error instanceof Error ? `未能读取磁盘结构：${error.message}` : "未能读取磁盘结构。");
     } finally {
-      setStorageBusy(false);
+      finishSourceChange();
     }
   }
 
   async function openReadOnlyRoot(root: string) {
     if (!adapter.openReadOnlyRoot) return;
-    setStorageBusy(true);
+    if (!beginSourceChange()) return;
     setStatus(`正在以只读方式打开 ${root}...`);
     try {
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.openReadOnlyRoot(root);
       applyLoadedVault(vault, `已以只读方式打开 ${root}。点击文件夹继续浏览，点击文件查看预览。`);
       setStorageOpen(false);
     } catch (error) {
       setStatus(error instanceof Error ? `无法打开 ${root}：${error.message}` : `无法打开 ${root}。`);
     } finally {
-      setStorageBusy(false);
+      finishSourceChange();
     }
   }
 
@@ -1773,16 +1834,16 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
     setStatus(`正在选择位置并创建文件夹：${folderName}...`);
-    setStorageBusy(true);
+    if (!beginSourceChange()) return;
     try {
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.createVaultFolder(folderName);
       applyLoadedVault(vault, `已创建并连接本地存储空间：${vault.sourceName}`);
       setStorageOpen(false);
     } catch (error) {
       setStatus(error instanceof Error ? `新建文件夹失败：${error.message}` : "新建文件夹失败。");
     } finally {
-      setStorageBusy(false);
+      finishSourceChange();
     }
   }
 
@@ -1848,14 +1909,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     if (sourceKindRef.current === "desktop" && adapter.moveNotes) {
       setStatus(`正在原子重命名：${oldPath} -> ${nextPath}`);
       try {
-        const result = await adapter.moveNotes([{ from: oldPath, to: nextPath }]);
-        if (result.files) {
-          filesRef.current = result.files;
-          setFiles(result.files);
-          setBaseFiles(result.files);
-        }
-        if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-        if (result.trashEntries) setTrashEntries(result.trashEntries);
+        const moves = [{ from: oldPath, to: nextPath }];
+        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
         replacePathInTabs(oldPath, nextPath);
         setTreeContextMenu(null);
         setStatus(result.message);
@@ -1895,14 +1950,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const moves = [...replacements.entries()].map(([from, to]) => ({ from, to }));
       setStatus(`正在原子移动 ${moves.length} 篇文档…`);
       try {
-        const result = await adapter.moveNotes(moves);
-        if (result.files) {
-          filesRef.current = result.files;
-          setFiles(result.files);
-          setBaseFiles(result.files);
-        }
-        if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-        if (result.trashEntries) setTrashEntries(result.trashEntries);
+        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
         replaceManyPathsInTabs(replacements);
         setTreeContextMenu(null);
         setStatus(result.message);
@@ -1958,14 +2006,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const moves = [...replacements.entries()].map(([from, to]) => ({ from, to }));
       setStatus(`正在原子移动 ${moves.length} 篇文档…`);
       try {
-        const result = await adapter.moveNotes(moves);
-        if (result.files) {
-          filesRef.current = result.files;
-          setFiles(result.files);
-          setBaseFiles(result.files);
-        }
-        if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-        if (result.trashEntries) setTrashEntries(result.trashEntries);
+        const result = await commitVaultOperation(() => adapter.moveNotes!(moves), moves);
         replaceManyPathsInTabs(replacements);
         setNoteClipboard(null);
         setTreeContextMenu(null);
@@ -2482,6 +2523,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   async function runInterlinkedVaultOperation(sessionId: string, input: string, request: InterlinkedVaultRequest) {
+    if (!beginSourceChange()) return;
     const userMessage: AgentMessage = {
       id: crypto.randomUUID(),
       role: "user",
@@ -2500,7 +2542,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       if (!adapter.createInterlinkedVault) {
         throw new Error("当前入口没有本地文件系统写入能力，请在桌面 App 中使用。");
       }
-      await flushCanvasSaveBeforeSourceChange();
+      await prepareToLeave();
       const vault = await adapter.createInterlinkedVault(request);
       applyLoadedVault(
         vault,
@@ -2535,6 +2577,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       );
       setStatus(`本地文件操作失败：${content}`);
     } finally {
+      finishSourceChange();
       setAgentSessionRunning(sessionId, false);
     }
   }
@@ -2608,7 +2651,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function markDirty(path: string) {
-    setStatus(`已记录改动：${path}。新建和修改会自动保存；删除仍需确认。`);
+    setStatus(sourceKindRef.current === "desktop"
+      ? t("已记录改动：{path}，即将保存。", { path })
+      : t("临时草稿：{path}，尚未写回。", { path }));
   }
 
   function focusSearch() {
@@ -2727,6 +2772,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         break;
       case "focus-agent":
         focusAgent();
+        break;
+      case "save":
+        void saveWorkspaceNow();
         break;
       case "new-note":
         createNamedNote(`未命名笔记 ${nextUntitledNoteNumber(index.notes.map((note) => note.path))}`);
@@ -3134,7 +3182,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     markDirty(notePath);
     openNoteTab(notePath);
     setEditorMode("edit");
-    setStatus(`已创建待发掘概念笔记：${notePath}。这是浏览器会话内草稿，尚未写回真实 vault。`);
   }
 
   function openGraphTab() {
@@ -3269,18 +3316,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setCanvasSaveState("saving");
     canvasSaveTimerRef.current = setTimeout(() => {
       canvasSaveTimerRef.current = null;
-      const savingRevision = canvasRevisionRef.current;
-      Promise.resolve(adapter.saveCanvasDocument?.(nextDocument))
-        .then(() => {
-          if (canvasRevisionRef.current === savingRevision) {
-            canvasDirtyRef.current = false;
-            setCanvasSaveState("saved");
-          }
-        })
-        .catch((error) => {
-          setCanvasSaveState("error");
-          setStatus(error instanceof Error ? `画布保存失败：${error.message}` : "画布保存失败。");
-        });
+      void flushCanvas().catch((error) => setStatus(`${t("画布保存失败")}：${errorMessage(error)}`));
     }, 360);
   }
 
@@ -3301,19 +3337,89 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setStatus(rawValue.trim() ? `已更新 ${note.path} 的属性 ${key}。` : `已移除 ${note.path} 的属性 ${key}。`);
   }
 
-  async function flushCanvasSaveBeforeSourceChange() {
+  async function flushCanvas() {
     if (canvasSaveTimerRef.current) {
       clearTimeout(canvasSaveTimerRef.current);
       canvasSaveTimerRef.current = null;
     }
-    const writableCanvas = sourceKind === "desktop" || sourceKind === "browser-directory";
-    if (!writableCanvas || !canvasDirtyRef.current || !adapter.saveCanvasDocument) return;
+    while (canvasWriteRef.current) await canvasWriteRef.current;
+    if (!canvasDirtyRef.current || !adapter.saveCanvasDocument ||
+        (sourceKindRef.current !== "desktop" && sourceKindRef.current !== "browser-directory")) return;
     const savingRevision = canvasRevisionRef.current;
     setCanvasSaveState("saving");
-    await adapter.saveCanvasDocument(canvasDocumentRef.current);
-    if (canvasRevisionRef.current === savingRevision) {
-      canvasDirtyRef.current = false;
-      setCanvasSaveState("saved");
+    try {
+      canvasWriteRef.current = Promise.resolve(adapter.saveCanvasDocument(canvasDocumentRef.current));
+      await canvasWriteRef.current;
+      if (canvasRevisionRef.current === savingRevision) {
+        canvasDirtyRef.current = false;
+        setCanvasSaveState("saved");
+      }
+    } catch (error) {
+      setCanvasSaveState("error");
+      throw error;
+    } finally {
+      canvasWriteRef.current = null;
+    }
+  }
+
+  function hasPendingDrafts() {
+    return canvasDirtyRef.current || buildDraftChanges(baseRef.current, filesRef.current).length > 0;
+  }
+
+  async function flushWorkspace() {
+    window.clearTimeout(noteTimerRef.current);
+    await serializeNotes(() => persistDrafts());
+    await flushCanvas();
+  }
+
+  async function saveWorkspaceNow() {
+    try {
+      await flushWorkspace();
+      if (hasPendingDrafts()) {
+        setChangesOpen(true);
+        setStatus(t("仍有未写回的改动。"));
+      } else {
+        setStatus(t("所有改动已保存。"));
+      }
+    } catch (error) {
+      setStatus(`${t("保存失败")}：${errorMessage(error)}`);
+    }
+  }
+
+  function beginSourceChange() {
+    if (switchingRef.current) return false;
+    switchingRef.current = true;
+    setStorageBusy(true);
+    return true;
+  }
+
+  function finishSourceChange() {
+    switchingRef.current = false;
+    setStorageBusy(false);
+  }
+
+  async function prepareToLeave() {
+    await flushWorkspace();
+    if (!hasPendingDrafts()) return;
+    if (sourceKindRef.current === "desktop" && adapter.writeChanges &&
+        selectAutoSaveChanges(buildDraftChanges(baseRef.current, filesRef.current)).length) {
+      throw new Error(t("仍有未写回的改动。"));
+    }
+    if (!window.confirm(t("还有未写回的改动。离开将丢失这些改动，确定继续？"))) {
+      throw new Error(t("已保留当前草稿。"));
+    }
+  }
+
+  async function prepareToClose() {
+    if (!beginSourceChange()) return false;
+    try {
+      await prepareToLeave();
+      return true;
+    } catch (error) {
+      setStatus(`${t("未关闭窗口")}：${errorMessage(error)}`);
+      return false;
+    } finally {
+      finishSourceChange();
     }
   }
 
@@ -3378,14 +3484,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
 
     try {
-      const result = await adapter.writeChanges(changes);
-      if (result.files) {
-        filesRef.current = result.files;
-        setFiles(result.files);
-        setBaseFiles(result.files);
-      }
-      if (result.safetyManifest) setSourceSafety(result.safetyManifest);
-      if (result.trashEntries) setTrashEntries(result.trashEntries);
+      const result = await commitDirectChanges(changes);
       removeDeletedNotesFromUi(paths);
       setStatus(`${result.message} 已确认删除的 ${changes.length} 篇文档可以由 Agent 在 30 天内恢复。`);
     } catch (error) {
@@ -3433,10 +3532,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   async function confirmGraphDelete() {
     const target = graphDeleteTarget;
     if (!target) return;
-    if (autoSaving) {
-      setStatus("正在完成自动保存，请稍后再次确认删除，避免保存与删除发生冲突。");
-      return;
-    }
     setGraphDeleteTarget(null);
     await deleteConfirmedNotesToTrash(target.paths);
   }
@@ -3476,6 +3571,38 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     window.addEventListener("pointercancel", stop);
   }
 
+  async function keepDraftCopy(change: DraftChange) {
+    if (!adapter.readActiveVault || !adapter.writeChanges || sourceKind !== "desktop" || change.kind === "deleted") return;
+    setWritingChanges(true);
+    try {
+      await serializeNotes(async () => {
+        const matches = (file: NoteFile) => file.path.toLowerCase() === change.path.toLowerCase();
+        const local = filesRef.current.find(matches);
+        if (!local || local.content !== change.after || baseRef.current.find(matches)?.content === local.content) {
+          throw new Error(t("草稿已变化，请重新选择。"));
+        }
+        const disk = await adapter.readActiveVault!();
+        if (disk.sourceName !== sourceNameRef.current) throw new Error(t("知识库已切换，操作已取消。"));
+        const path = uniqueNotePath([...disk.files, ...filesRef.current], change.path.replace(/\.md$/i, ` - ${t("副本")}.md`));
+        await writeToVault([{ kind: "created", path, after: local.content }]);
+        // Restore only this path from disk. Keep unrelated drafts and edits
+        // made while the copy was being written, including edits to the copy.
+        const latest = filesRef.current.find(matches);
+        const original = disk.files.filter(matches);
+        setBaseFiles((rows) => [...rows.filter((file) => !matches(file)), ...original]);
+        setFiles((rows) => [...rows.filter((file) => !matches(file)), ...original, { ...(latest ?? local), path }]);
+        if (!original.length) replacePathInTabs(change.path, path);
+        openNoteTab(path);
+        setChangesOpen(false);
+        setStatus(t("已另存为 {path}，原文件未改动。", { path }));
+      });
+    } catch (error) {
+      setStatus(`${t("另存失败")}：${errorMessage(error)}`);
+    } finally {
+      setWritingChanges(false);
+    }
+  }
+
   async function writeDraftChanges() {
     if (isReadOnlyContent) {
       setStatus("当前来源为只读模式，不能写回文件。");
@@ -3495,23 +3622,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
     setWritingChanges(true);
     try {
-      const result = await adapter.writeChanges(draftChanges);
-      if (result.files) {
-        setFiles(result.files);
-        setBaseFiles(result.files);
-      } else {
-        setBaseFiles(files);
-      }
-      if (result.safetyManifest) {
-        setSourceSafety(result.safetyManifest);
-      }
-      if (result.trashEntries) {
-        setTrashEntries(result.trashEntries);
-      }
+      await serializeNotes(() => persistDrafts(true));
       setChangesOpen(false);
-      setStatus(result.message);
     } catch (error) {
-      setStatus(error instanceof Error ? `写回失败：${error.message}` : "写回失败。");
+      setStatus(`${t("保存失败")}：${errorMessage(error)}`);
     } finally {
       setWritingChanges(false);
     }
@@ -3553,17 +3667,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
     setRestoringTrashId(entry.id);
     try {
-      const result = await adapter.restoreTrashEntry(entry.id);
-      if (result.files) {
-        setFiles(result.files);
-        setBaseFiles(result.files);
-      }
-      if (result.safetyManifest) {
-        setSourceSafety(result.safetyManifest);
-      }
-      if (result.trashEntries) {
-        setTrashEntries(result.trashEntries);
-      }
+      const result = await commitVaultOperation(() => adapter.restoreTrashEntry!(entry.id));
       if (trashPreview?.id === entry.id) setTrashPreview(null);
       setStatus(`${result.message} 原路径：${entry.originalPath}`);
     } catch (error) {
@@ -3600,7 +3704,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   return (
-    <div ref={shellRef} className={shellClassName} style={shellStyle}>
+    <div ref={shellRef} inert={storageBusy} className={shellClassName} style={shellStyle}>
       <header
         className={adapter.windowControls ? "app-chrome app-chrome-desktop" : "app-chrome"}
         onDoubleClick={toggleWindowMaximize}
@@ -3960,7 +4064,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
       {changesOpen ? (
         <DraftChangesPanelWithTrash
-          canWrite={Boolean(adapter.writeChanges) && !isReadOnlyContent}
+          canWrite={Boolean(adapter.writeChanges) && sourceKind === "desktop"}
+          onKeepCopy={adapter.readActiveVault ? keepDraftCopy : undefined}
           changes={draftChanges}
           hasDraftChanges={draftChanges.length > 0}
           onClose={() => setChangesOpen(false)}
@@ -4785,6 +4890,7 @@ function DraftChangesPanelWithTrash({
   onClose,
   onAuthorizeTrash,
   onRestoreTrash,
+  onKeepCopy,
   onWrite,
   restoringTrashId,
   safety,
@@ -4798,6 +4904,7 @@ function DraftChangesPanelWithTrash({
   onClose(): void;
   onAuthorizeTrash(entry: TrashEntry): void;
   onRestoreTrash(entry: TrashEntry): void;
+  onKeepCopy?(change: DraftChange): void;
   onWrite(): void;
   restoringTrashId: string | null;
   safety: SafetyManifest;
@@ -4828,7 +4935,28 @@ function DraftChangesPanelWithTrash({
             <article className={`draft-card ${change.kind}`} key={`${change.kind}:${change.path}`}>
               <div className="draft-card-heading">
                 <span>{t(draftKindLabel(change.kind))}</span>
-                <strong>{change.path}</strong>
+                <strong title={change.path}>{change.path}</strong>
+                {canWrite && onKeepCopy && change.kind !== "deleted" ? (
+                  <button
+                    aria-label={t("保留两份")}
+                    className="icon-button"
+                    disabled={writing}
+                    onClick={() => onKeepCopy(change)}
+                    title={t("另存草稿副本并保留磁盘原文")}
+                    type="button"
+                  >
+                    <CopyPlus size={14} />
+                  </button>
+                ) : null}
+                <button
+                  aria-label={t("下载 Markdown")}
+                  className="icon-button"
+                  onClick={() => downloadDraft(change)}
+                  title={t("下载 Markdown")}
+                  type="button"
+                >
+                  <Download size={14} />
+                </button>
               </div>
               <pre>{diffPreview(change)}</pre>
             </article>
@@ -5674,6 +5802,13 @@ function workspaceCommandItems(
       label: t("聚焦智能体输入"),
       detail: t("展开智能体并把键盘焦点移到输入框"),
       keywords: ["focus", "agent", "prompt", "聚焦", "智能体"]
+    },
+    {
+      id: "save",
+      kind: "command",
+      label: t("保存"),
+      detail: t("保存笔记和画布"),
+      keywords: ["save", "write", "保存", "写回"]
     },
     {
       id: "new-note",

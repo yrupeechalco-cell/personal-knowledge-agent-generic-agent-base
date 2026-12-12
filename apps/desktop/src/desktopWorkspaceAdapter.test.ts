@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createDesktopWorkspaceAdapter } from "./desktopWorkspaceAdapter";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDesktopWorkspaceAdapter, writeChangesToVault } from "./desktopWorkspaceAdapter";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn()
@@ -12,6 +13,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const windowControlMocks = vi.hoisted(() => ({
+  onCloseRequested: vi.fn(),
   close: vi.fn(),
   minimize: vi.fn(),
   startDragging: vi.fn(),
@@ -24,6 +26,11 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 const invokeMock = vi.mocked(invoke);
 const getCurrentWindowMock = vi.mocked(getCurrentWindow);
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.mocked(listen).mockReset();
+});
 
 describe("desktop workspace startup", () => {
   beforeEach(() => {
@@ -44,6 +51,29 @@ describe("desktop workspace startup", () => {
     expect(windowControlMocks.toggleMaximize).toHaveBeenCalledOnce();
     expect(windowControlMocks.startDragging).toHaveBeenCalledOnce();
     expect(windowControlMocks.close).toHaveBeenCalledOnce();
+  });
+
+  it("only lets the native window close after the workspace reports success", async () => {
+    const controls = createDesktopWorkspaceAdapter().windowControls!;
+    const prepare = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce("disk full").mockResolvedValueOnce(true);
+    await controls.onCloseRequested!(prepare);
+    const [onClose] = windowControlMocks.onCloseRequested.mock.calls[0];
+    const preventDefault = vi.fn();
+    await onClose({ preventDefault });
+    await onClose({ preventDefault });
+    await onClose({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+  });
+
+  it("identifies exactly which changes reached disk before a partial batch failure", async () => {
+    const first = { kind: "created" as const, path: "A.md", after: "one" };
+    invokeMock.mockResolvedValueOnce(undefined).mockRejectedValueOnce("B.md was modified");
+    await expect(writeChangesToVault("F:\\Test", [
+      first,
+      { kind: "modified", path: "B.md", before: "two", after: "next" },
+      { kind: "deleted", path: "C.md", before: "three" }
+    ])).rejects.toMatchObject({ completed: [first], message: expect.stringContaining("B.md") });
+    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
   it("opens an empty workspace when a new installation has no saved vault", async () => {
@@ -104,6 +134,61 @@ describe("desktop workspace startup", () => {
 
     expect(invokeMock).toHaveBeenCalledWith("codex_status");
     expect(status?.authenticated).toBe(true);
+  });
+
+  it("keeps the working folder and last successful path if the newly selected folder fails to load", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "load_app_settings") return { vaultPath: "old" };
+      if (command === "select_vault_dir") return "unreadable";
+      if (command === "load_vault_notes" && (args as {root: string}).root === "unreadable") throw new Error("unavailable");
+      return [];
+    });
+    await adapter.loadInitialVault();
+    await expect(adapter.openVault()).rejects.toThrow("unavailable");
+    expect(invokeMock.mock.calls.some(([command]) => command === "save_app_settings")).toBe(false);
+    await adapter.writeChanges?.([{ path: "a.md", kind: "created", after: "new" }]);
+    expect(invokeMock).toHaveBeenCalledWith("save_note", expect.objectContaining({ root: "old", createOnly: true }));
+  });
+
+  it("never lets a slow watcher reload redirect a later edit to the previous vault", async () => {
+    vi.useFakeTimers();
+    const adapter = createDesktopWorkspaceAdapter();
+    const refresh = vi.fn();
+    let complete: (files: never[]) => void = () => undefined;
+    const oldRead = new Promise<never[]>((resolve) => { complete = resolve; });
+    let delay = false;
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "load_app_settings") return { vaultPath: "old" };
+      if (command === "select_vault_dir") return "new";
+      if (command === "load_vault_notes" && delay && (args as {root: string}).root === "old") return oldRead;
+      return [];
+    });
+    await adapter.loadInitialVault();
+    const stop = await adapter.watchVault!(refresh);
+    delay = true;
+    vi.mocked(listen).mock.calls[0][1]({ event: "vault-changed", id: 1, payload: { root: "old", paths: ["a.md"] } });
+    await vi.advanceTimersByTimeAsync(250);
+    await adapter.openVault();
+    complete([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await adapter.writeChanges?.([
+      { path: "a.md", kind: "modified", before: "", after: "revision" },
+      { path: "b.md", kind: "deleted", before: "original" }
+    ]);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith("save_note", expect.objectContaining({root: "new", expectedContent: ""}));
+    expect(invokeMock).toHaveBeenCalledWith("delete_note", expect.objectContaining({root: "new", expectedContent: "original"}));
+    stop();
+  });
+
+  it("keeps separate window adapters isolated, including read-only or disconnected windows", async () => {
+    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce([]);
+    await createDesktopWorkspaceAdapter().loadInitialVault();
+    const other = createDesktopWorkspaceAdapter();
+    await expect(other.writeChanges!([{ path: "test.md", kind: "created", after: "" }])).rejects.toThrow();
+    expect(invokeMock.mock.calls.some(([command]) => command === "save_note")).toBe(false);
   });
 
   it("routes Codex models to the Codex App Server commands", async () => {

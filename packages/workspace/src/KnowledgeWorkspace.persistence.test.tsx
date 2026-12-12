@@ -1,0 +1,158 @@
+/** @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildSafetyManifest } from "@knowledge-agent/core";
+import { KnowledgeWorkspace, type KnowledgeWorkspaceAdapter, type LoadedVault, type WriteChangesResult } from "./KnowledgeWorkspace";
+
+vi.mock("./TagKnowledgeMap", () => ({ TagKnowledgeMap: () => null }));
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  window.localStorage.clear();
+});
+
+function vault(name: string, text = "first"): LoadedVault {
+  return {
+    files: [{ path: "A.md", content: text }],
+    sourceName: name,
+    sourceKind: "desktop",
+    safetyManifest: buildSafetyManifest(["A.md"])
+  };
+}
+
+async function openEditor(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
+  let request: (() => Promise<boolean>) | undefined;
+  const write = vi.fn(async (): Promise<WriteChangesResult> => ({ message: "ok" }));
+  const open = vi.fn(async () => vault("other", "different"));
+  const adapter: KnowledgeWorkspaceAdapter = {
+    canOpenVault: true,
+    loadInitialVault: () => vault("first vault"),
+    openVault: open,
+    writeChanges: write,
+    windowControls: {
+      close: vi.fn(), minimize: vi.fn(), startDragging: vi.fn(), toggleMaximize: vi.fn(),
+      onCloseRequested: async (prepare) => {
+        request = prepare;
+        return () => { request = undefined; };
+      }
+    },
+    ...overrides
+  };
+  render(<KnowledgeWorkspace adapter={adapter} />);
+  fireEvent.click(await screen.findByTitle("A.md"));
+  fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+  const editor = screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement;
+  return {
+    write, open, editor,
+    edit: (value: string) => fireEvent.change(editor, { target: { value } }),
+    close: async () => {
+      let allowed: boolean | undefined;
+      await act(async () => { allowed = await request?.(); });
+      return allowed;
+    },
+    switchVault: () => {
+      fireEvent.click(screen.getByRole("button", { name: "存储空间" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开已有文件夹" }));
+    }
+  };
+}
+
+describe("desktop persistence boundaries", () => {
+  it("saves the last keystroke on close without waiting for debounce", async () => {
+    const { edit, close, write } = await openEditor();
+    edit("last line");
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith([{ path: "A.md", kind: "modified", before: "first", after: "last line" }]);
+  });
+
+  it("drains the first save before writing a newer edit, including undo to the original text", async () => {
+    const { edit, close, write, editor } = await openEditor();
+    vi.useFakeTimers();
+    let finish!: (result: WriteChangesResult) => void;
+    write.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    edit("middle");
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(write).toHaveBeenCalledOnce();
+    edit("first");
+    finish({ message: "ok", files: vault("first vault", "middle").files });
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith([{ path: "A.md", kind: "modified", before: "middle", after: "first" }]);
+    expect(editor.value).toBe("first");
+  });
+
+  it("persists before switching and never loads an older watcher response into the new vault", async () => {
+    const changes: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0][] = [];
+    const { edit, write, switchVault, open } = await openEditor({
+      watchVault: (notify) => { changes.push(notify); return () => undefined; }
+    });
+    edit("mine");
+    switchVault();
+    await waitFor(() => expect(open).toHaveBeenCalledOnce());
+    expect(write).toHaveBeenCalledBefore(open);
+    await waitFor(() => expect(changes).toHaveLength(2));
+    act(() => changes[0](vault("first vault", "stale"), ["A.md"]));
+    fireEvent.click(screen.getByTitle("A.md"));
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("different");
+  });
+
+  it("keeps edits and the window open on a native save error, then allows a retry", async () => {
+    const { edit, close, write, editor, switchVault, open } = await openEditor();
+    write.mockRejectedValue("外部冲突 A.md");
+    edit("my draft");
+    expect(await close()).toBe(false);
+    expect(screen.getByText(/外部冲突 A.md/)).toBeTruthy();
+    expect(editor.value).toBe("my draft");
+    switchVault();
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(open).not.toHaveBeenCalled();
+    write.mockResolvedValue({ message: "ok" });
+    expect(await close()).toBe(true);
+  });
+
+  it("supports immediate save via Ctrl+S and does not write the same change on close", async () => {
+    const { edit, write, close } = await openEditor();
+    edit("save now");
+    expect(fireEvent.keyDown(window, { key: "s", ctrlKey: true })).toBe(false);
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("can keep both versions after a conflict without overwriting the changed original", async () => {
+    const disk = vault("first vault", "external edit");
+    const { edit, write, close } = await openEditor({ readActiveVault: async () => disk });
+    write.mockRejectedValueOnce("A.md has changed");
+    edit("local version");
+    expect(await close()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    fireEvent.click(screen.getByRole("button", { name: "保留两份" }));
+    await screen.findByRole("tab", { name: /副本/ });
+    expect(write).toHaveBeenLastCalledWith([{ kind: "created", path: "A - 副本.md", after: "local version" }]);
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getAllByTitle("A.md")[0]);
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("external edit");
+  });
+
+  it("protects browser drafts from accidental refresh and offers Markdown download", async () => {
+    const browser = { ...vault("web"), sourceKind: "browser-directory" as const };
+    const { edit, write } = await openEditor({ windowControls: undefined, loadInitialVault: () => browser });
+    edit("local draft");
+    const event = new Event("beforeunload", { cancelable: true });
+    expect(window.dispatchEvent(event)).toBe(false);
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    await screen.findByRole("button", { name: "下载 Markdown" });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("reloads the canvas when opening a different directory with the same name", async () => {
+    const loadCanvasDocument = vi.fn(async () => null);
+    const { switchVault } = await openEditor({ loadCanvasDocument, openVault: async () => vault("first vault", "another file") });
+    await waitFor(() => expect(loadCanvasDocument).toHaveBeenCalledOnce());
+    switchVault();
+    await waitFor(() => expect(loadCanvasDocument).toHaveBeenCalledTimes(2));
+  });
+});

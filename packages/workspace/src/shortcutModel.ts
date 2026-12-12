@@ -20,6 +20,7 @@ export const SHORTCUT_COMMANDS = [
   { id: "focus-editor", category: "navigation", defaults: ["Ctrl+Alt+E"], allowInInput: true },
   { id: "focus-agent", category: "navigation", defaults: ["Ctrl+Alt+A"], allowInInput: true },
   { id: "new-note", category: "notes", defaults: ["Ctrl+N"], allowInInput: true },
+  { id: "save", category: "notes", defaults: ["Ctrl+S"], allowInInput: true },
   { id: "unique-note", category: "notes", defaults: ["Ctrl+Shift+N"], allowInInput: true },
   { id: "daily-note", category: "notes", defaults: ["Ctrl+Shift+D"], allowInInput: true },
   { id: "insert-template", category: "notes", defaults: ["Ctrl+Shift+T"], allowInInput: true },

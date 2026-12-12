@@ -6,6 +6,7 @@ import { buildSafetyManifest, type NoteFile } from "@knowledge-agent/core";
 import type { KnowledgeCanvasDocument } from "@knowledge-agent/ui";
 import {
   createEmptyVault,
+  PartialWriteError,
   type AgentAttachmentSelection,
   type CodexConnectionStatus,
   type DraftChange,
@@ -30,27 +31,53 @@ interface AppSettings {
   deepSeekApiKeyConfigured?: boolean;
 }
 
-let activeVaultPath = "";
-
 interface VaultChangedPayload {
   root: string;
   paths: string[];
 }
 
 export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
+  let activeVaultPath = "";
+  let selection = 0;
+  let watcher = 0;
+
+  async function connect(root: string, request: number, remember = true) {
+    const vault = await loadVault(root);
+    if (selection !== request) throw new Error("已切换到其他知识库。");
+    if (remember) await invoke("save_app_settings", { settings: { vaultPath: root } satisfies AppSettings });
+    if (selection !== request) throw new Error("已切换到其他知识库。");
+    activeVaultPath = root;
+    return vault;
+  }
+
+  async function browse(root: string, request: number) {
+    const vault = await loadReadOnlyRoot(root);
+    if (selection !== request) throw new Error("已切换到其他知识库。");
+    activeVaultPath = "";
+    return vault;
+  }
+
   return {
     canOpenVault: true,
     windowControls: {
       close: () => getCurrentWindow().close(),
+      onCloseRequested: (prepare) => getCurrentWindow().onCloseRequested(async (event) => {
+        try {
+          if (!await prepare()) event.preventDefault();
+        } catch {
+          event.preventDefault();
+        }
+      }),
       minimize: () => getCurrentWindow().minimize(),
       startDragging: () => getCurrentWindow().startDragging(),
       toggleMaximize: () => getCurrentWindow().toggleMaximize()
     },
     async loadInitialVault() {
+      const request = ++selection;
       try {
         const settings = await invoke<AppSettings>("load_app_settings");
         if (settings.vaultPath) {
-          return await loadVault(settings.vaultPath);
+          return await connect(settings.vaultPath, request, false);
         }
         return createEmptyVault("请选择一个本地知识库文件夹；桌面端会记住上次路径。");
       } catch (error) {
@@ -58,23 +85,23 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
       }
     },
     async openVault() {
+      const request = ++selection;
       const selected = await invoke<string | null>("select_vault_dir");
       if (!selected) {
         throw new Error("已取消打开文件夹，当前知识库保持不变。");
       }
-      activeVaultPath = selected;
-      await invoke("save_app_settings", { settings: { vaultPath: selected } satisfies AppSettings });
-      return loadVault(selected);
+      return connect(selected, request);
     },
     async openReadOnlyStructure() {
+      const request = ++selection;
       const selected = await invoke<string | null>("select_read_only_structure_dir");
       if (!selected) {
         throw new Error("已取消只读结构扫描，当前知识库保持不变。");
       }
-      return loadReadOnlyRoot(selected);
+      return browse(selected, request);
     },
     async openReadOnlyRoot(root) {
-      return loadReadOnlyRoot(root);
+      return browse(root, ++selection);
     },
     listStorageRoots() {
       return invoke<StorageRoot[]>("list_storage_roots");
@@ -86,23 +113,21 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
       return invoke<ReadOnlyFilePreview>("read_file_preview_read_only", { root, path });
     },
     async createVaultFolder(folderName) {
+      const request = ++selection;
       const created = await invoke<string | null>("create_vault_dir", { name: folderName });
       if (!created) {
         throw new Error("已取消新建文件夹。");
       }
-      activeVaultPath = created;
-      await invoke("save_app_settings", { settings: { vaultPath: created } satisfies AppSettings });
-      return loadVault(created);
+      return connect(created, request);
     },
     async createInterlinkedVault(options) {
+      const request = ++selection;
       const created = await invoke<string>("create_interlinked_demo_vault", {
         parent: options.parentPath,
         folderName: options.folderName,
         count: options.count
       });
-      activeVaultPath = created;
-      await invoke("save_app_settings", { settings: { vaultPath: created } satisfies AppSettings });
-      return loadVault(created);
+      return connect(created, request);
     },
     async createWordDocumentOnDesktop(request) {
       const path = await invoke<string>("create_word_document_on_desktop", { name: request.name });
@@ -111,36 +136,59 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     async watchVault(onChange) {
       if (!activeVaultPath) return () => undefined;
       const watchedRoot = activeVaultPath;
+      const id = ++watcher;
+      let revision = 0;
+      const current = () => watcher === id && activeVaultPath === watchedRoot;
       let reloadTimer: ReturnType<typeof setTimeout> | undefined;
       const unlisten = await listen<VaultChangedPayload>("vault-changed", (event) => {
-        if (event.payload.root !== watchedRoot || activeVaultPath !== watchedRoot) return;
+        if (event.payload.root !== watchedRoot || !current()) return;
+        const read = ++revision;
         if (reloadTimer) clearTimeout(reloadTimer);
         reloadTimer = setTimeout(() => {
+          if (!current()) return;
           loadVault(watchedRoot)
-            .then((vault) => onChange(vault, event.payload.paths))
+            .then((vault) => {
+              if (current() && revision === read) onChange(vault, event.payload.paths);
+            })
             .catch(() => undefined);
         }, 220);
       });
-      await invoke("start_vault_watcher", { root: watchedRoot });
+      if (!current()) {
+        unlisten();
+        return () => undefined;
+      }
+      try {
+        await invoke("start_vault_watcher", { root: watchedRoot });
+      } catch (error) {
+        unlisten();
+        throw error;
+      }
       return () => {
         if (reloadTimer) clearTimeout(reloadTimer);
         unlisten();
+        if (watcher !== id) return;
+        watcher++;
         void invoke("stop_vault_watcher").catch(() => undefined);
       };
+    },
+    async readActiveVault() {
+      if (!activeVaultPath) throw new Error("尚未打开本地知识库。");
+      return loadVault(activeVaultPath);
     },
     async writeChanges(changes) {
       if (!activeVaultPath) {
         throw new Error("还没有选择本地 vault，不能写回。");
       }
-      return writeChangesToVaultWithTrash(activeVaultPath, changes);
+      return writeChangesToVault(activeVaultPath, changes);
     },
     async moveNotes(moves: PathMove[]) {
       if (!activeVaultPath) {
         throw new Error("还没有选择本地 vault，不能移动文档。");
       }
-      await invoke("move_notes_atomic", { root: activeVaultPath, moves });
-      const reloaded = await loadVault(activeVaultPath);
-      const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root: activeVaultPath });
+      const root = activeVaultPath;
+      await invoke("move_notes_atomic", { root, moves });
+      const reloaded = await loadVault(root);
+      const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
       return {
         message: `已通过原子事务移动 ${moves.length} 篇文档。`,
         files: reloaded.files,
@@ -162,9 +210,10 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
       if (!activeVaultPath) {
         throw new Error("还没有选择本地 vault，不能恢复回收站文档。");
       }
-      await invoke("restore_trash_entry", { root: activeVaultPath, id });
-      const reloaded = await loadVault(activeVaultPath);
-      const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root: activeVaultPath });
+      const root = activeVaultPath;
+      await invoke("restore_trash_entry", { root, id });
+      const reloaded = await loadVault(root);
+      const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
       return {
         message: "已从回收站恢复文档。",
         files: reloaded.files,
@@ -229,7 +278,6 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
 
 async function loadReadOnlyRoot(root: string): Promise<LoadedVault> {
   const listing = await invoke<ReadOnlyDirectoryListing>("list_directory_read_only", { root, path: "" });
-  activeVaultPath = "";
   return {
     files: [],
     sourceName: root,
@@ -246,7 +294,6 @@ async function loadReadOnlyRoot(root: string): Promise<LoadedVault> {
 
 async function loadVault(root: string): Promise<LoadedVault> {
   const files = await invoke<NoteFile[]>("load_vault_notes", { root });
-  activeVaultPath = root;
   return {
     files,
     sourceName: root,
@@ -256,37 +303,32 @@ async function loadVault(root: string): Promise<LoadedVault> {
 }
 
 export async function writeChangesToVault(root: string, changes: DraftChange[]): Promise<WriteChangesResult> {
-  for (const change of changes) {
-    if (change.kind === "deleted") {
-      await invoke("delete_note", { root, path: change.path });
-      continue;
+  const completed: DraftChange[] = [];
+  try {
+    for (const change of changes) {
+      if (change.kind === "deleted") {
+        await invoke("delete_note", { root, path: change.path, expectedContent: change.before });
+        completed.push(change);
+        continue;
+      }
+      await invoke("save_note", {
+        root, path: change.path, content: change.after ?? "",
+        expectedContent: change.before, createOnly: change.kind === "created"
+      });
+      completed.push(change);
     }
-    await invoke("save_note", { root, path: change.path, content: change.after ?? "" });
+
+    const deleted = changes.some((change) => change.kind === "deleted");
+    const reloaded = deleted ? await loadVault(root) : undefined;
+    const trashEntries = deleted ? await invoke<TrashEntry[]>("list_trash_entries", { root }) : undefined;
+    return {
+      message: deleted ? `已写回 ${changes.length} 个改动。删除的文档已移入回收站并保留 30 天。` : `已写回 ${changes.length} 个改动。`,
+      files: reloaded?.files,
+      safetyManifest: reloaded?.safetyManifest,
+      trashEntries
+    };
+  } catch (error) {
+    if (!completed.length) throw error;
+    throw new PartialWriteError(error instanceof Error ? error.message : String(error), completed);
   }
-
-  const reloaded = await loadVault(root);
-  return {
-    message: `已写回 ${changes.length} 个草稿到本地 vault。`,
-    files: reloaded.files,
-    safetyManifest: reloaded.safetyManifest
-  };
-}
-
-async function writeChangesToVaultWithTrash(root: string, changes: DraftChange[]): Promise<WriteChangesResult> {
-  for (const change of changes) {
-    if (change.kind === "deleted") {
-      await invoke("delete_note", { root, path: change.path });
-      continue;
-    }
-    await invoke("save_note", { root, path: change.path, content: change.after ?? "" });
-  }
-
-  const reloaded = await loadVault(root);
-  const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
-  return {
-    message: `已写回 ${changes.length} 个改动到本地 vault。删除的文档已移入回收站并保留 30 天。`,
-    files: reloaded.files,
-    safetyManifest: reloaded.safetyManifest,
-    trashEntries
-  };
 }
