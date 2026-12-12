@@ -99,6 +99,31 @@ describe("NoteAgentKernel", () => {
     expect(captured?.system).not.toContain("F:\\私密目录");
   });
 
+  it("gives all eight attachments space in the prompt and flags truncation", async () => {
+    const agent = new NoteAgentKernel({
+      provider: {
+        name: "test-provider",
+        async generate(request) {
+          const content = request.system;
+          for (let i = 0; i < 8; i++) {
+            expect(content).toContain("file-" + i + "-body");
+          }
+          expect(content.match(/\[truncated/g)).toHaveLength(8);
+          expect(content.match(/x{100,}/g)?.reduce((sum, s) => sum + s.length, 0)).toBeLessThanOrEqual(20_000);
+          return "done";
+        }
+      }
+    });
+    const result = await agent.run("read", {
+      currentPath: "AIGC/AIGC.md",
+      files, index: buildVaultIndex(files),
+      attachments: Array.from({ length: 8 }, (_, i) => ({
+        id: String(i), name: i + ".txt", kind: "text", size: 10000, content: "file-" + i + "-body" + "x".repeat(9900)
+      }))
+    });
+    expect(result.message.content).toBe("done");
+  });
+
   it("executes model tool calls and returns the follow-up answer", async () => {
     const index = buildVaultIndex(files);
     const opened: string[] = [];

@@ -1,4 +1,4 @@
-import type { AgentAttachment, AgentDiff, AgentMessage } from "@knowledge-agent/agent";
+import { attachmentTextLimits, type AgentAttachment, type AgentDiff, type AgentMessage } from "@knowledge-agent/agent";
 import {
   FileText,
   History,
@@ -135,6 +135,7 @@ export function AgentConsole({
 }: AgentConsoleProps) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const { runtime, t } = useLocalization();
+  const limits = attachmentTextLimits(attachments);
   const visibleModelLabel = localizedModelLabel(modelLabel, t);
   const offline = /^offline(?::offline)?$/i.test(modelLabel);
   const codex = /^codex:/i.test(modelLabel);
@@ -161,6 +162,7 @@ export function AgentConsole({
       event.nativeEvent.isComposing ||
       readOnly ||
       running ||
+      attachmentBusy ||
       input.trim() === ""
     ) {
       return;
@@ -197,7 +199,6 @@ export function AgentConsole({
       <header className="agent-console-header">
         <div className="agent-title-block">
           <h2>{t("笔记智能体")}</h2>
-          <p>{t("知识库工作台智能控制器")}</p>
         </div>
         <div className="agent-panel-controls">
           <button aria-label={t("收起智能体")} onClick={onHide} title={t("收起智能体")} type="button">
@@ -206,7 +207,7 @@ export function AgentConsole({
         </div>
       </header>
 
-      <div className="agent-messages" ref={messagesRef}>
+      <div aria-live="polite" role="log" className="agent-messages" ref={messagesRef}>
         {readOnly ? <article className="agent-message tool">{t("只读磁盘结构模式：Agent 已暂停，不会读取正文、创建草稿或执行本地操作。")}</article> : null}
         {messages.map((message) => (
           <article className={`agent-message ${message.role}${message.status ? ` ${message.status}` : ""}`} key={message.id}>
@@ -278,12 +279,12 @@ export function AgentConsole({
         </div>
         {attachments.length > 0 ? (
           <div className="agent-attachment-list" aria-label={t("Agent 附件")}>
-            {attachments.map((attachment) => (
-              <div className="agent-attachment-item" key={attachment.id} title={attachment.warning || attachment.name}>
-                {attachment.kind === "image-ocr" ? <Image aria-hidden="true" size={14} /> : <FileText aria-hidden="true" size={14} />}
+            {attachments.map((attachment, index) => (
+              <div className="agent-attachment-item" key={attachment.id} title={attachment.warning ? t(attachment.warning) : attachment.name}>
+                {attachment.kind === "image-ocr" || attachment.kind === "image" ? <Image aria-hidden="true" size={14} /> : <FileText aria-hidden="true" size={14} />}
                 <span>
                   <strong>{attachment.name}</strong>
-                  <small>{t(attachmentKindLabel(attachment.kind))}{attachment.truncated ? ` · ${t("已截断")}` : ""}</small>
+                  <small>{t(attachmentKindLabel(attachment.kind))}{attachment.truncated || limits[index] < attachment.content.length ? ` · ${t("已截断")}` : ""}</small>
                 </span>
                 <button
                   aria-label={`${t("移除附件")} ${attachment.name}`}
@@ -306,7 +307,7 @@ export function AgentConsole({
           placeholder={readOnly ? t("只读磁盘结构模式已暂停 Agent") : t("可以总结当前笔记、建议链接、生成目录或整理内容")}
           value={input}
         />
-        <button className="agent-send-button" disabled={readOnly || running || input.trim() === ""} onClick={onRun} type="button">
+        <button className="agent-send-button" disabled={readOnly || running || attachmentBusy || input.trim() === ""} onClick={onRun} type="button">
           {running ? t("运行中") : t("发送")}
         </button>
         <div className="agent-status-strip" aria-label={t("模型状态")}>
@@ -323,16 +324,16 @@ export function AgentConsole({
               ? `${contextUsage.percent}%`
               : contextUsage ? `${contextUsage.usedTokens.toLocaleString()} tokens` : "--"}</strong>
           </span>}
-          <button
+          {onUploadContext && <button
             aria-label={t("添加 Agent 附件")}
             className="agent-context-upload"
             disabled={readOnly || attachmentBusy}
             onClick={onUploadContext}
-            title={contextUploadLabel}
+            title={attachments.length ? `${attachments.length}/8 · ${contextUploadLabel}` : contextUploadLabel}
             type="button"
           >
             {attachmentBusy ? <LoaderCircle className="agent-attachment-spinner" size={14} /> : <Paperclip size={14} />}
-          </button>
+          </button>}
           <section
             className={ready ? "agent-footer-connection ready" : "agent-footer-connection"}
             aria-label={t("模型连接状态")}
@@ -385,6 +386,7 @@ function formatEffort(effort: "low" | "medium" | "high"): string {
 }
 
 function attachmentKindLabel(kind: AgentAttachment["kind"]): string {
+  if (kind === "image") return "原图";
   if (kind === "image-ocr") return "图片 OCR";
   if (kind === "document") return "文档文本";
   return "文本文件";

@@ -1,4 +1,4 @@
-use super::{token_count, AgentAttachment, ModelRequest, ModelTurnResponse, ModelUsage};
+use super::{attachment_image, token_count, ModelRequest, ModelTurnResponse, ModelUsage};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +13,7 @@ use std::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+const IMAGE_MODEL_ERROR: &str = "所选 Codex 模型不可用或不支持图片，请重新选择支持图片的模型";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +95,7 @@ pub(crate) fn codex_completion_blocking(
         json!({ "limit": 20, "includeHidden": false }),
         STARTUP_TIMEOUT,
     )?;
-    let selected_model = select_model(request.model.as_deref(), &models)?;
+    let input = build_turn_input(&request, &models)?;
     let cwd = safe_working_directory(request.cwd.as_deref());
     let base_instructions = format!(
         "{}\n\nThis Codex integration is currently conversation-only. Answer the user directly. Do not modify files, run destructive commands, or claim that a file operation succeeded.",
@@ -104,7 +105,7 @@ pub(crate) fn codex_completion_blocking(
         2,
         "thread/start",
         json!({
-            "model": selected_model,
+            "model": input.model,
             "cwd": cwd,
             "approvalPolicy": "never",
             "sandbox": "read-only",
@@ -119,15 +120,15 @@ pub(crate) fn codex_completion_blocking(
         .as_str()
         .ok_or_else(|| "Codex thread/start returned an invalid thread id".to_string())?
         .to_string();
-    let input = build_turn_input(&request);
+    input.check_thread_model(&thread)?;
     let effort = normalize_effort(request.reasoning_effort.as_deref());
     let turn = server.request_with_pending(
         3,
         "turn/start",
         json!({
             "threadId": thread_id,
-            "input": input,
-            "model": selected_model,
+            "input": input.items,
+            "model": input.model,
             "effort": effort
         }),
         STARTUP_TIMEOUT,
@@ -368,11 +369,24 @@ fn parse_models(response: &Value) -> Vec<CodexModel> {
         .collect()
 }
 
-fn select_model(requested: Option<&str>, response: &Value) -> Result<String, String> {
-    let requested = requested
-        .and_then(|model| model.strip_prefix("codex:"))
-        .unwrap_or("gpt-5.4");
+fn select_model(
+    requested: Option<&str>,
+    response: &Value,
+    requires_images: bool,
+) -> Result<String, String> {
+    let requested = requested.and_then(|model| model.strip_prefix("codex:"));
     let models = parse_models(response);
+    if requires_images {
+        let requested = requested
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(IMAGE_MODEL_ERROR)?;
+        return models
+            .into_iter()
+            .find(|model| model.supports_images && model.id == requested)
+            .map(|model| model.id)
+            .ok_or_else(|| IMAGE_MODEL_ERROR.to_string());
+    }
+    let requested = requested.unwrap_or("gpt-5.4");
     if models.iter().any(|model| model.id == requested) {
         return Ok(requested.to_string());
     }
@@ -387,7 +401,32 @@ fn select_model(requested: Option<&str>, response: &Value) -> Result<String, Str
         .ok_or_else(|| "Codex did not report any available models".to_string())
 }
 
-fn build_turn_input(request: &ModelRequest) -> Vec<Value> {
+struct TurnInput {
+    model: String,
+    items: Vec<Value>,
+    // Keep validated files read-shared on Windows until Codex has consumed the paths.
+    image_files: Vec<std::fs::File>,
+}
+
+impl TurnInput {
+    fn check_thread_model(&self, thread: &Value) -> Result<(), String> {
+        if !self.image_files.is_empty()
+            && thread.pointer("/result/model").and_then(Value::as_str) != Some(self.model.as_str())
+        {
+            return Err(IMAGE_MODEL_ERROR.into());
+        }
+        Ok(())
+    }
+}
+
+fn build_turn_input(request: &ModelRequest, models: &Value) -> Result<TurnInput, String> {
+    let mut images = request
+        .attachments
+        .iter()
+        .flatten()
+        .filter(|attachment| attachment.kind == "image")
+        .peekable();
+    let model = select_model(request.model.as_deref(), models, images.peek().is_some())?;
     let transcript = request
         .messages
         .iter()
@@ -395,35 +434,22 @@ fn build_turn_input(request: &ModelRequest) -> Vec<Value> {
         .map(|message| format!("{}: {}", message.role, message.content))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut input = vec![json!({
+    let mut items = vec![json!({
         "type": "text",
         "text": transcript,
         "text_elements": []
     })];
-    for attachment in request.attachments.as_deref().unwrap_or_default() {
-        if !is_image_attachment(attachment) {
-            continue;
-        }
-        let Some(source_path) = attachment.source_path.as_deref() else {
-            continue;
-        };
-        let path = Path::new(source_path);
-        if path.is_file() {
-            input.push(json!({
-                "type": "localImage",
-                "path": path
-            }));
-        }
+    let mut image_files = Vec::new();
+    for attachment in images {
+        let (path, file) = attachment_image::checked_source(attachment)?;
+        items.push(json!({ "type": "localImage", "path": path }));
+        image_files.push(file);
     }
-    input
-}
-
-fn is_image_attachment(attachment: &AgentAttachment) -> bool {
-    attachment.kind == "image-ocr"
-        || attachment
-            .media_type
-            .as_deref()
-            .is_some_and(|media_type| media_type.starts_with("image/"))
+    Ok(TurnInput {
+        model,
+        items,
+        image_files,
+    })
 }
 
 fn parse_codex_usage(usage: &Value) -> Option<ModelUsage> {
@@ -500,6 +526,8 @@ fn locate_codex_executable() -> Result<PathBuf, String> {
     Err("未检测到 Codex CLI。请先安装 Codex，或设置 KNOWLEDGE_AGENT_CODEX_BIN。".to_string())
 }
 
+#[cfg(test)]
+mod attachment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,7 +634,7 @@ mod tests {
     #[test]
     fn selects_the_requested_codex_model() {
         assert_eq!(
-            select_model(Some("codex:gpt-5.3-codex"), &model_response()).unwrap(),
+            select_model(Some("codex:gpt-5.3-codex"), &model_response(), false).unwrap(),
             "gpt-5.3-codex"
         );
     }
@@ -614,7 +642,7 @@ mod tests {
     #[test]
     fn falls_back_to_a_known_model() {
         assert_eq!(
-            select_model(Some("codex:not-installed"), &model_response()).unwrap(),
+            select_model(Some("codex:not-installed"), &model_response(), false).unwrap(),
             "gpt-5.4"
         );
     }
@@ -624,6 +652,8 @@ mod tests {
     fn live_image_round_trip_uses_the_production_bridge() {
         let image_path =
             env::var("CODEX_LIVE_IMAGE").expect("CODEX_LIVE_IMAGE must point to a local image");
+        let image = crate::read_agent_attachment(Path::new(&image_path), 0, true)
+            .expect("select the original image");
         let request = ModelRequest {
             system: "Answer briefly and only describe what is visible in the supplied image."
                 .to_string(),
@@ -636,17 +666,7 @@ mod tests {
             }],
             model: Some("codex:gpt-5.4".to_string()),
             cwd: None,
-            attachments: Some(vec![AgentAttachment {
-                id: "live-image".to_string(),
-                name: "live-image.png".to_string(),
-                kind: "image-ocr".to_string(),
-                content: "Image attached for visual inspection.".to_string(),
-                size: 0,
-                media_type: Some("image/png".to_string()),
-                source_path: Some(image_path),
-                truncated: false,
-                warning: None,
-            }]),
+            attachments: Some(vec![image]),
             thinking: Some(false),
             reasoning_effort: Some("low".to_string()),
             tools: None,

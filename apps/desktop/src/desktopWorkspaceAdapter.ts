@@ -266,8 +266,8 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     validateDeepSeekApiKey() {
       return invoke<ModelConnectionSettings>("validate_deepseek_api_key");
     },
-    selectAgentAttachments() {
-      return invoke<AgentAttachmentSelection>("select_agent_attachments");
+    selectAgentAttachments(originalImages = false) {
+      return invoke<AgentAttachmentSelection>("select_agent_attachments", { originalImages });
     },
     runModel(request: ModelRequest) {
       return invoke<string>(

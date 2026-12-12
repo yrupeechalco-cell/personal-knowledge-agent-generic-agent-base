@@ -246,24 +246,38 @@ function truncateForModel(content: string, limit: number) {
   return `${content.slice(0, limit)}\n\n[truncated ${content.length - limit} chars]`;
 }
 
+// Short files return unused space to the longer ones, regardless of selection order.
+export function attachmentTextLimits(attachments: AgentAttachment[]): number[] {
+  const limits = attachments.map(() => 0);
+  const lengths = attachments.slice(0, 8)
+    .map((item, i) => ({ i, length: item.kind === "image" ? 0 : item.content.length }))
+    .sort((a, b) => a.length - b.length);
+  let remaining = 20_000;
+  lengths.forEach(({ i, length }, index) => {
+    let limit = Math.min(length, 6_000, Math.floor(remaining / (lengths.length - index)));
+    if (limit < length && /[\ud800-\udbff]/.test(attachments[i].content.charAt(limit - 1))) limit--;
+    limits[i] = limit;
+    remaining -= limit;
+  });
+  return limits;
+}
+
 function renderAttachmentContext(attachments: AgentAttachment[]): string {
   const sections: string[] = [];
-  let remaining = 20_000;
-  for (const attachment of attachments.slice(0, 8)) {
-    if (remaining <= 0) break;
-    const contentLimit = Math.min(6_000, remaining);
-    const content = truncateForModel(attachment.content, contentLimit);
-    remaining -= Math.min(attachment.content.length, contentLimit);
-    const extraction =
-      attachment.kind === "image-ocr"
-        ? "local image OCR text (the model did not receive image pixels)"
-        : attachment.kind === "document"
-          ? "locally extracted document text"
-          : "local text file";
+  const limits = attachmentTextLimits(attachments);
+  for (const [index, attachment] of attachments.slice(0, 8).entries()) {
+    const content = attachment.kind === "image" ? "" : truncateForModel(attachment.content, limits[index]);
+    const extraction = {
+      "image": "original image provided separately for visual analysis",
+      "image-ocr": "local image OCR text (the model did not receive image pixels)",
+      "document": "locally extracted document text",
+      "text": "local text file"
+    }[attachment.kind];
     sections.push(
       [
         `--- BEGIN ATTACHMENT: ${attachment.name} ---`,
         `Extraction: ${extraction}`,
+        attachment.truncated ? "The selected text was truncated on this device." : "",
         attachment.warning ? `Extraction warning: ${attachment.warning}` : "",
         content,
         `--- END ATTACHMENT: ${attachment.name} ---`

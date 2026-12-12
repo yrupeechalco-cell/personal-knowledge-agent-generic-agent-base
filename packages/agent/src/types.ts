@@ -13,7 +13,7 @@ export interface AgentMessage {
   reasoningContent?: string;
 }
 
-export type AgentAttachmentKind = "text" | "document" | "image-ocr";
+export type AgentAttachmentKind = "text" | "document" | "image-ocr" | "image";
 
 export interface AgentAttachment {
   id: string;
@@ -23,6 +23,7 @@ export interface AgentAttachment {
   size: number;
   mediaType?: string;
   sourcePath?: string;
+  imageRevision?: string;
   truncated?: boolean;
   warning?: string;
 }

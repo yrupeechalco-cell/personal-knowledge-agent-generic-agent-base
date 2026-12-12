@@ -121,6 +121,75 @@ describe("independent agent conversations", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it("passes a selected original only to an image-capable Codex model, without putting paths in text", async () => {
+    const picture = {
+      id: "p", kind: "image" as const, name: "figure.png", content: "", size: 1024, mediaType: "image/png",
+      sourcePath: "local-only/figure.png", imageRevision: "private-revision"
+    };
+    const select = vi.fn(async () => ({ attachments: [picture], issues: [] }));
+    const { turn } = await openAgent({
+      loadModelSettings: () => ({ provider: "codex", model: "codex:test", agentMode: "daily", deepSeekApiKeyConfigured: false }),
+      loadCodexStatus: () => ({ authenticated: true, available: true, models: [
+        { id: "test", label: "Test", description: "", isDefault: true, supportsImages: true }
+      ] }),
+      selectAgentAttachments: select
+    });
+    fireEvent.click(button("添加 Agent 附件"));
+    expect(select).toHaveBeenCalledWith(true);
+    await screen.findByText("原图");
+    send("请看图");
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    const request = turn.mock.calls[0][0];
+    expect(request.attachments).toEqual([picture]);
+    expect(request.system).toContain("original image");
+    expect(request.system).not.toMatch(/private-revision|local-only|OCR text/);
+  });
+
+  it("does not send before a selection finishes or forward an original to a text-only model", async () => {
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => { finish = resolve; });
+    const select = vi.fn(async () => {
+      await wait;
+      return { attachments: [{
+        id: "p", kind: "image" as const, name: "figure.png", content: "", size: 1024, mediaType: "image/png",
+        sourcePath: "local-only/figure.png", imageRevision: "private-revision"
+      }], issues: [] };
+    });
+    const { turn } = await openAgent({ selectAgentAttachments: select });
+    fireEvent.click(button("添加 Agent 附件"));
+    expect(select).toHaveBeenCalledWith(false);
+    send("别丢我的问题");
+    fireEvent.keyDown(chat(), { key: "Enter" });
+    expect(turn).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(chat().value).toBe("别丢我的问题");
+    fireEvent.click(button("发送"));
+    fireEvent.keyDown(chat(), { key: "Enter" });
+    expect(turn).not.toHaveBeenCalled();
+    expect(screen.getByText(/请切换到支持图片的 Codex 模型/)).toBeTruthy();
+    fireEvent.click(button("移除附件 figure.png"));
+    fireEvent.click(button("发送"));
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    expect(turn.mock.calls[0][0].attachments).toEqual([]);
+  });
+
+  it("keeps the first eight files instead of silently evicting them on a ninth selection", async () => {
+    const item = (id: number) => ({ id: String(id), kind: "text" as const, name: id + ".txt", content: "a", size: 1 });
+    const select = vi.fn(async () => ({ attachments: [item(9)], issues: [] }))
+      .mockResolvedValueOnce({ attachments: Array.from({ length: 8 }, (_, i) => item(i + 1)), issues: [] });
+    const { turn } = await openAgent({ selectAgentAttachments: select });
+    fireEvent.click(button("添加 Agent 附件"));
+    await screen.findByRole("button", { name: "移除附件 8.txt" });
+    fireEvent.click(button("添加 Agent 附件"));
+    await screen.findByText(/每个会话最多 8 个附件/);
+    send("阅读附件");
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce());
+    const names = turn.mock.calls[0][0].attachments?.map((a) => a.name);
+    expect(names).toHaveLength(8);
+    expect(names).toContain("1.txt");
+    expect(names).not.toContain("9.txt");
+  });
+
   it("keeps tool follow-ups bound to the originating session, effort and attachments", async () => {
     const { turn } = await openAgent();
     const first = pending();

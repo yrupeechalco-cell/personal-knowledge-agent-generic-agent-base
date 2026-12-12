@@ -14,6 +14,7 @@ use std::{
 use tauri::{Emitter, Manager, State};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod attachment_image;
 mod canvas_storage;
 mod codex_bridge;
 mod note_move;
@@ -113,6 +114,8 @@ struct AgentAttachment {
     size: u64,
     media_type: Option<String>,
     source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_revision: Option<String>,
     truncated: bool,
     warning: Option<String>,
 }
@@ -337,26 +340,31 @@ fn read_file_preview_read_only(root: String, path: String) -> Result<ReadOnlyFil
 }
 
 #[tauri::command]
-async fn select_agent_attachments() -> Result<AgentAttachmentSelection, String> {
+async fn select_agent_attachments(
+    original_images: Option<bool>,
+) -> Result<AgentAttachmentSelection, String> {
+    let original_images = original_images.unwrap_or(false);
+    let mut extensions = vec![
+        "md", "txt", "docx", "json", "csv", "tsv", "html", "xml", "yaml", "yml", "toml", "log",
+        "js", "jsx", "ts", "tsx", "py", "rs", "go", "java", "c", "h", "cpp", "hpp", "cs", "sql",
+        "tex", "rtf", "png", "jpg", "jpeg", "webp",
+    ];
+    if !original_images {
+        extensions.extend(["bmp", "tif", "tiff", "gif"]);
+    }
     let Some(paths) = rfd::FileDialog::new()
         .set_title("选择要交给 Agent 阅读的文件或图片")
-        .add_filter(
-            "Agent 可读取内容",
-            &[
-                "md", "txt", "docx", "json", "csv", "tsv", "html", "xml", "yaml", "yml", "toml",
-                "log", "js", "jsx", "ts", "tsx", "py", "rs", "go", "java", "c", "h", "cpp", "hpp",
-                "cs", "sql", "tex", "rtf", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif",
-                "webp",
-            ],
-        )
+        .add_filter("Agent 可读取内容", &extensions)
         .pick_files()
     else {
         return Ok(AgentAttachmentSelection::default());
     };
 
-    tauri::async_runtime::spawn_blocking(move || build_agent_attachment_selection(paths))
-        .await
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        build_agent_attachment_selection(paths, original_images)
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1403,7 +1411,10 @@ fn read_docx_text(path: &Path) -> Result<String, String> {
     Ok(output.trim().to_string())
 }
 
-fn build_agent_attachment_selection(paths: Vec<PathBuf>) -> AgentAttachmentSelection {
+fn build_agent_attachment_selection(
+    paths: Vec<PathBuf>,
+    original_images: bool,
+) -> AgentAttachmentSelection {
     let mut selection = AgentAttachmentSelection::default();
     let total = paths.len();
     for (index, path) in paths
@@ -1411,7 +1422,7 @@ fn build_agent_attachment_selection(paths: Vec<PathBuf>) -> AgentAttachmentSelec
         .take(MAX_AGENT_ATTACHMENT_FILES)
         .enumerate()
     {
-        match read_agent_attachment(&path, index) {
+        match read_agent_attachment(&path, index, original_images) {
             Ok(attachment) => selection.attachments.push(attachment),
             Err(error) => {
                 let name = path
@@ -1430,12 +1441,11 @@ fn build_agent_attachment_selection(paths: Vec<PathBuf>) -> AgentAttachmentSelec
     selection
 }
 
-fn read_agent_attachment(path: &Path, index: usize) -> Result<AgentAttachment, String> {
-    if !path.is_file() {
-        return Err("不是普通文件".to_string());
-    }
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-    let size = metadata.len();
+fn read_agent_attachment(
+    path: &Path,
+    index: usize,
+    original_images: bool,
+) -> Result<AgentAttachment, String> {
     let name = path
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
@@ -1444,6 +1454,18 @@ fn read_agent_attachment(path: &Path, index: usize) -> Result<AgentAttachment, S
         .extension()
         .map(|value| value.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or_default();
+    let id = format!("attachment-{stamp}-{index}");
+    if original_images && is_agent_image_extension(&extension) {
+        return attachment_image::select(path, id, name);
+    }
+    if !path.is_file() {
+        return Err("不是普通文件".to_string());
+    }
+    let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
     let (kind, content, warning) = if extension == "docx" {
         if size > MAX_AGENT_ATTACHMENT_IMAGE_BYTES {
             return Err("Word 文档超过 20 MB，未读取".to_string());
@@ -1488,18 +1510,15 @@ fn read_agent_attachment(path: &Path, index: usize) -> Result<AgentAttachment, S
         });
     }
     let (content, truncated) = truncate_attachment_text(&content, MAX_AGENT_ATTACHMENT_CHARS);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis())
-        .unwrap_or_default();
     Ok(AgentAttachment {
-        id: format!("attachment-{stamp}-{index}"),
+        id,
         name,
         kind,
         content,
         size,
         media_type: attachment_media_type(&extension).map(str::to_string),
         source_path: Some(path.to_string_lossy().to_string()),
+        image_revision: None,
         truncated,
         warning,
     })
@@ -2954,7 +2973,7 @@ mod tests {
         let docx_before = fs::read(&docx_path).expect("docx bytes should be readable");
 
         let selection =
-            build_agent_attachment_selection(vec![text_path.clone(), docx_path.clone()]);
+            build_agent_attachment_selection(vec![text_path.clone(), docx_path.clone()], false);
 
         assert!(selection.issues.is_empty());
         assert_eq!(selection.attachments.len(), 2);

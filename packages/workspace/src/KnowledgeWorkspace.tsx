@@ -363,7 +363,7 @@ export interface KnowledgeWorkspaceAdapter {
   saveDeepSeekApiKey?(apiKey: string): Promise<ModelConnectionSettings> | ModelConnectionSettings;
   deleteDeepSeekApiKey?(): Promise<ModelConnectionSettings> | ModelConnectionSettings;
   validateDeepSeekApiKey?(): Promise<ModelConnectionSettings> | ModelConnectionSettings;
-  selectAgentAttachments?(): Promise<AgentAttachmentSelection>;
+  selectAgentAttachments?(originalImages?: boolean): Promise<AgentAttachmentSelection>;
   runModel?(request: ModelRequest): Promise<string>;
   runModelTurn?(request: ModelRequest): Promise<ModelTurnResponse>;
   getSourceLabel?(sourceKind: SourceKind): string;
@@ -667,6 +667,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const selectedAgentMode = normalizeAgentMode(modelSettings.agentMode);
   const selectedAgentModel = normalizeAgentModel(modelSettings.model, Boolean(adapter.runModel));
   const selectedAgentProvider = providerForAgentModel(selectedAgentModel);
+  const canSendImages = selectedAgentProvider === "codex" && Boolean(codexStatus?.models.some(
+    (model) => `codex:${model.id}` === selectedAgentModel && model.supportsImages
+  ));
   const codexModelOptions = (codexStatus?.models ?? []).map((model) => ({
     value: `codex:${model.id}`,
     label: `Codex · ${model.label}`,
@@ -2367,7 +2370,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function deleteAgentSession(sessionId: string) {
     const target = agentSessions.find((session) => session.id === sessionId);
     if (!target) return;
-    if (runningAgentSessionIds.has(sessionId)) {
+    if (runningAgentSessionIds.has(sessionId) || agentAttachmentBusySessionId === sessionId) {
       setStatus(`子 Agent ${target.label} 正在执行任务，完成后才能删除。`);
       return;
     }
@@ -2394,8 +2397,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("只读磁盘结构模式不会读取文件正文，也不会把目录或附件发送给 Agent。");
       return;
     }
-    if (!adapter.selectAgentAttachments) {
-      setStatus("当前运行端不支持选择本地附件。");
+    if (!adapter.selectAgentAttachments || selectedAgentProvider === "offline") {
+      setStatus(t("选择附件需要桌面端的在线模型。"));
       return;
     }
     const sessionId = activeAgentSessionKey;
@@ -2403,48 +2406,48 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const revision = sourceRevision.current;
     setAgentAttachmentBusySessionId(sessionId);
     try {
-      const selection = await adapter.selectAgentAttachments();
-      if (revision !== sourceRevision.current) return;
-      const usable = selection.attachments.filter((attachment) => attachment.content.trim() !== "");
-      if (usable.length > 0) {
-        updateAgentSession(sessionId, (session) => {
-          const next = [...session.attachments];
-          for (const attachment of usable) {
-            const key = attachment.sourcePath
-              ? `${attachment.sourcePath.toLowerCase()}|${attachment.size}`
-              : `${attachment.name.toLowerCase()}|${attachment.size}|${attachment.content.slice(0, 64)}`;
-            const existingIndex = next.findIndex((item) => {
-              const itemKey = item.sourcePath
-                ? `${item.sourcePath.toLowerCase()}|${item.size}`
-                : `${item.name.toLowerCase()}|${item.size}|${item.content.slice(0, 64)}`;
-              return itemKey === key;
-            });
-            if (existingIndex >= 0) next[existingIndex] = attachment;
-            else next.push(attachment);
-          }
-          return {
-            ...session,
-            attachments: next.slice(-8),
-            messages: [
-              ...session.messages,
-              {
-                id: crypto.randomUUID(),
-                role: "tool",
-                content: `已加入 Agent 附件：${usable.map((attachment) => attachment.name).join("、")}`,
-                createdAt: new Date().toISOString()
-              }
-            ]
-          };
-        });
+      const selection = await adapter.selectAgentAttachments(canSendImages);
+      if (revision !== sourceRevision.current || switchingRef.current) return;
+      const issues = selection.issues.map((issue) => {
+        const separator = issue.indexOf(": ");
+        return separator < 0 ? t(issue) : issue.slice(0, separator + 2) + t(issue.slice(separator + 2));
+      });
+      const next = [...agentAttachments];
+      const added = new Set<string>();
+      const skipped: string[] = [];
+      for (const attachment of selection.attachments) {
+        if (attachment.kind === "image"
+          ? !attachment.sourcePath || !attachment.imageRevision || !attachment.mediaType
+          : !attachment.content.trim()) {
+          issues.push(t("无法读取附件：{name}", { name: attachment.name }));
+          continue;
+        }
+        const previous = next.findIndex((item) => attachment.sourcePath
+          ? item.sourcePath === attachment.sourcePath
+          : !item.sourcePath && item.name === attachment.name && item.content === attachment.content);
+        if (previous >= 0) next[previous] = attachment;
+        else if (next.length < 8) next.push(attachment);
+        else {
+          skipped.push(attachment.name);
+          continue;
+        }
+        added.add(attachment.name);
       }
-      const issueSummary = selection.issues.length > 0 ? `；${selection.issues.join("；")}` : "";
-      setStatus(
-        usable.length > 0
-          ? `已提取 ${usable.length} 个附件并加入子 Agent 上下文${issueSummary}`
-          : selection.issues.length > 0
-            ? `没有可加入的附件：${selection.issues.join("；")}`
-            : "已取消选择附件。"
-      );
+      if (skipped.length) issues.push(t("每个会话最多 8 个附件，未加入：{names}", { names: skipped.join(", ") }));
+      const summary = added.size > 1
+        ? t("已加入 {count} 个附件", { count: added.size })
+        : added.size ? t("已加入附件：{names}", { names: [...added].join(", ") }) : "";
+      if (added.size) {
+        const notice: AgentMessage = {
+          id: crypto.randomUUID(), role: "tool", content: summary, createdAt: new Date().toISOString()
+        };
+        updateAgentSession(sessionId, (session) => ({
+          ...session,
+          attachments: next,
+          messages: [...session.messages, notice]
+        }));
+      }
+      setStatus([summary, ...issues].filter(Boolean).join(" · ") || t("已取消选择附件。"));
     } catch (error) {
       if (revision === sourceRevision.current) setStatus(`${t("附件读取失败")}：${errorMessage(error)}`);
     } finally {
@@ -2454,7 +2457,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   function removeAgentAttachment(attachmentId: string) {
     setAgentAttachments((current) => current.filter((attachment) => attachment.id !== attachmentId));
-    setStatus("已从当前子 Agent 上下文移除附件；本地原文件没有变化。");
+    setStatus(t("已从当前子 Agent 上下文移除附件；本地原文件没有变化。"));
   }
 
   async function runAgent() {
@@ -2464,14 +2467,22 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
     if (prompt.trim() === "") return;
     const sessionId = activeAgentSessionKey;
-    if (!sessionId || runningAgentSessionIds.has(sessionId)) return;
+    if (!sessionId || runningAgentSessionIds.has(sessionId) || agentAttachmentBusySessionId === sessionId) return;
+    if (!canSendImages && agentAttachments.some((item) => item.kind === "image")) {
+      setStatus(t("请切换到支持图片的 Codex 模型，或移除原图后再发送。"));
+      return;
+    }
+    if (selectedAgentProvider === "offline" && agentAttachments.length) {
+      setStatus(t("离线工具无法处理附件，请切换到在线模型或移除附件。"));
+      return;
+    }
     const input = prompt;
-    const wordDocumentRequest = adapter.createWordDocumentOnDesktop ? detectWordDocumentRequest(input) : null;
+    const wordDocumentRequest = !agentAttachments.length && adapter.createWordDocumentOnDesktop ? detectWordDocumentRequest(input) : null;
     if (wordDocumentRequest) {
       await runWordDocumentOperation(sessionId, input, wordDocumentRequest);
       return;
     }
-    const localOperation = adapter.createInterlinkedVault ? detectInterlinkedVaultRequest(input) : null;
+    const localOperation = !agentAttachments.length && adapter.createInterlinkedVault ? detectInterlinkedVaultRequest(input) : null;
     if (localOperation) {
       await runInterlinkedVaultOperation(sessionId, input, localOperation);
       return;
@@ -2555,7 +2566,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       );
     } catch (error) {
       if (revision !== sourceRevision.current) return;
-      const content = errorMessage(error);
+      const content = t(errorMessage(error));
       updateAgentSession(sessionId, (session) => ({
         ...session,
         messages: session.messages.map((message) =>
@@ -2563,13 +2574,13 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             ? {
                 id: crypto.randomUUID(),
                 role: "assistant",
-                content: `Agent error: ${content}`,
+                content: t("智能体请求失败：{error}", { error: content }),
                 createdAt: new Date().toISOString()
               }
             : message
         )
       }));
-      setStatus(`Agent failed: ${content}`);
+      setStatus(t("智能体请求失败：{error}", { error: content }));
     } finally {
       setAgentSessionRunning(sessionId, false);
     }
@@ -4455,7 +4466,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         readOnly={isReadOnlyStructure}
         messages={messages}
         canRestoreSession={agentSessionHistory.length > 0}
-        contextUploadLabel={t("添加文件或图片到 Agent 上下文")}
+        contextUploadLabel={canSendImages
+          ? t("选择文件或原图（发送时交给 Codex）")
+          : t("选择文件或提取图片文字（仅 OCR）")}
         contextUsage={agentContextUsage}
         modelConfigured={selectedModelConfigured}
         modelCredentialBusy={modelCredentialBusy}
@@ -4492,7 +4505,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         onRun={runAgent}
         onSelectSession={selectAgentSession}
         onToggleSettings={() => openAppSettings("agent")}
-        onUploadContext={() => void selectFilesForAgent()}
+        onUploadContext={adapter.selectAgentAttachments && selectedAgentProvider !== "offline" ? () => void selectFilesForAgent() : undefined}
         reasoningEffort={reasoningEffort}
         running={running}
         selectedAgentMode={selectedAgentMode}

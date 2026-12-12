@@ -6910,14 +6910,6 @@ body.resizing-columns {
   padding: 7px 10px;
 }
 
-.agent-message.tool::before {
-  color: #a783ff;
-  content: "Action";
-  display: inline-block;
-  font-size: 11px;
-  margin-right: 8px;
-}
-
 .agent-message.thinking {
   color: #a9a0bc;
   position: relative;
@@ -6934,13 +6926,9 @@ body.resizing-columns {
   width: 62%;
 }
 
-.agent-message.assistant::before,
-.diff-card::before {
-  color: #ff7f42;
-  content: "Thought";
-  display: block;
-  font-size: 12px;
-  margin-bottom: 8px;
+.agent-message {
+  flex: none;
+  white-space: pre-wrap;
 }
 
 @keyframes agent-thinking-pulse {
@@ -7222,7 +7210,8 @@ body.resizing-columns {
   border: 1px solid #3b3b3b;
   border-radius: 7px;
   color: #e7e7e7;
-  min-height: 120px;
+  min-height: min(120px, 22dvh);
+  max-height: 36dvh;
   outline: 0;
   padding: 10px;
   resize: vertical;
@@ -7482,7 +7471,54 @@ body.resizing-columns {
   color: #e3e3e7;
 }
 
-@container (max-width: 290px) {
+@media (max-height: 630px) {
+  .agent-console {
+    overflow-y: auto;
+  }
+
+  .agent-console-header {
+    align-items: center;
+    padding: 5px 10px;
+  }
+
+  .agent-console footer {
+    gap: 5px;
+    padding: 5px 9px;
+  }
+
+  .agent-console textarea {
+    min-height: 52px;
+    max-height: max(60px, 18dvh);
+    padding: 6px;
+  }
+
+  .agent-attachment-list {
+    flex-direction: row;
+    max-height: 56px;
+  }
+
+  .agent-attachment-item {
+    flex: 0 0 min(185px, 76%);
+  }
+
+  .agent-messages {
+    min-height: 92px;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+
+  .agent-message {
+    padding-block: 6px;
+  }
+
+  .agent-diffs:not(:empty) {
+    min-height: 80px;
+    max-height: 23%;
+    padding: 5px 10px;
+  }
+}
+
+@container (max-width: 320px) {
   .agent-footer-connection .agent-model-state {
     display: none;
   }

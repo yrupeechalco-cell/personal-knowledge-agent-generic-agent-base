@@ -40,6 +40,14 @@ describe("desktop workspace startup", () => {
     Object.values(windowControlMocks).forEach((mock) => mock.mockReset());
   });
 
+  it("selects original images only on an explicit model capability signal", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    await adapter.selectAgentAttachments!();
+    expect(invokeMock).toHaveBeenLastCalledWith("select_agent_attachments", { originalImages: false });
+    await adapter.selectAgentAttachments!(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("select_agent_attachments", { originalImages: true });
+  });
+
   it("pins the disk revision through successive canvas saves and clears it on vault switch", async () => {
     const adapter = createDesktopWorkspaceAdapter();
     const document = createEmptyCanvasDocument("A");
