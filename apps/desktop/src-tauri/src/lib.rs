@@ -14,6 +14,7 @@ use std::{
 use tauri::{Emitter, Manager, State};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod canvas_storage;
 mod codex_bridge;
 mod note_write;
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod note_write_tests;
 mod trash;
 #[cfg(test)]
 mod trash_reliability_tests;
+mod vault_files;
 
 use trash::{load_trash_index, purge_expired_trash, restore_trash_entry_by_id};
 #[cfg(test)]
@@ -471,33 +473,17 @@ fn load_vault_notes(root: String) -> Result<Vec<NoteFile>, String> {
 }
 
 #[tauri::command]
-fn load_canvas_document(root: String) -> Result<Option<serde_json::Value>, String> {
-    let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
-    let canvas_path = root_path.join(CANVAS_DIR).join(CANVAS_FILE);
-    if !canvas_path.exists() {
-        return Ok(None);
-    }
-    let metadata = fs::metadata(&canvas_path).map_err(|error| error.to_string())?;
-    if metadata.len() > MAX_CANVAS_BYTES as u64 {
-        return Err("canvas document is larger than the 5 MiB safety limit".to_string());
-    }
-    let text = fs::read_to_string(canvas_path).map_err(|error| error.to_string())?;
-    let value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    Ok(Some(value))
+fn load_canvas_document(root: String) -> Result<Option<canvas_storage::Snapshot>, String> {
+    canvas_storage::load(Path::new(&root))
 }
 
 #[tauri::command]
-fn save_canvas_document(root: String, document: serde_json::Value) -> Result<(), String> {
-    let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
-    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
-    if text.len() > MAX_CANVAS_BYTES {
-        return Err("canvas document is larger than the 5 MiB safety limit".to_string());
-    }
-    let canvas_dir = root_path.join(CANVAS_DIR);
-    fs::create_dir_all(&canvas_dir).map_err(|error| error.to_string())?;
-    fs::write(canvas_dir.join(CANVAS_FILE), text).map_err(|error| error.to_string())
+fn save_canvas_document(
+    root: String,
+    document: serde_json::Value,
+    expected_revision: Option<String>,
+) -> Result<String, String> {
+    canvas_storage::save(Path::new(&root), &document, expected_revision)
 }
 
 #[tauri::command]
@@ -2924,12 +2910,12 @@ mod tests {
             "viewport": { "x": 0, "y": 0, "scale": 1 }
         });
 
-        save_canvas_document(root.to_string_lossy().to_string(), document.clone())
+        save_canvas_document(root.to_string_lossy().to_string(), document.clone(), None)
             .expect("canvas should be saved");
         let reloaded =
             load_canvas_document(root.to_string_lossy().to_string()).expect("canvas should load");
 
-        assert_eq!(reloaded, Some(document));
+        assert_eq!(reloaded.unwrap().document, document);
         assert_eq!(
             fs::read_to_string(note_path).expect("note should remain readable"),
             "# unchanged"

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ModelRequest, ModelTurnResponse } from "@knowledge-agent/agent";
 import { buildSafetyManifest, type NoteFile } from "@knowledge-agent/core";
-import type { KnowledgeCanvasDocument } from "@knowledge-agent/ui";
+import { readStoredCanvas, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
 import {
   createEmptyVault,
   PartialWriteError,
@@ -38,6 +38,7 @@ interface VaultChangedPayload {
 
 export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
   let activeVaultPath = "";
+  let canvas: { revision: string | null } = { revision: null };
   let selection = 0;
   let watcher = 0;
 
@@ -47,6 +48,7 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     if (remember) await invoke("save_app_settings", { settings: { vaultPath: root } satisfies AppSettings });
     if (selection !== request) throw new Error("已切换到其他知识库。");
     activeVaultPath = root;
+    canvas = { revision: null };
     return vault;
   }
 
@@ -54,6 +56,7 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     const vault = await loadReadOnlyRoot(root);
     if (selection !== request) throw new Error("已切换到其他知识库。");
     activeVaultPath = "";
+    canvas = { revision: null };
     return vault;
   }
 
@@ -223,13 +226,23 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
     },
     async loadCanvasDocument() {
       if (!activeVaultPath) return null;
-      return invoke<KnowledgeCanvasDocument | null>("load_canvas_document", { root: activeVaultPath });
+      const current = canvas;
+      const snapshot = await invoke<{ document: KnowledgeCanvasDocument; revision: string } | null>(
+        "load_canvas_document", { root: activeVaultPath }
+      );
+      if (snapshot && !snapshot.revision) throw new Error("画布格式不兼容，已阻止写入。");
+      const document = snapshot === null ? null : readStoredCanvas(snapshot.document);
+      current.revision = snapshot?.revision ?? null;
+      return document;
     },
     async saveCanvasDocument(document) {
       if (!activeVaultPath) {
         throw new Error("请先打开一个本地知识库，再保存画布。");
       }
-      await invoke("save_canvas_document", { root: activeVaultPath, document });
+      const current = canvas;
+      current.revision = await invoke<string>("save_canvas_document", {
+        root: activeVaultPath, document, expectedRevision: current.revision
+      });
     },
     loadCodexStatus() {
       return invoke<CodexConnectionStatus>("codex_status");

@@ -102,7 +102,7 @@ import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSe
 import { BasesView } from "./BasesView";
 import { agentMutationApprovalFor, reportedUsage, requestedTarget, type SessionUsage } from "./agentRequestModel";
 export { agentMutationApprovalFor } from "./agentRequestModel";
-import { applyWrittenChanges, downloadDraft, errorMessage, retainPendingEdits, useLiveValue } from "./workspacePersistence";
+import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, retainPendingEdits, useLiveValue } from "./workspacePersistence";
 import { SlidesView } from "./SlidesView";
 import { FormatConverterDialog } from "./FormatConverterDialog";
 import { NoteInspector, type NoteInspectorTab } from "./NoteInspector";
@@ -613,7 +613,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [graphShowRelated, setGraphShowRelated] = useState(true);
   const [canvasDocument, setCanvasDocument] = useState<KnowledgeCanvasDocument>(() => createEmptyCanvasDocument());
   const [canvasSaveState, setCanvasSaveState] = useState<CanvasSaveState>("idle");
-  const [canvasLoadState, setCanvasLoadState] = useState<"loading" | "ready" | "failed">("ready");
+  const [canvasLoadState, setCanvasLoadState, canvasLoadRef] = useLiveValue<"loading" | "ready" | "failed">("ready");
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const canvasNeedsRecovery = canvasSaveState === "error" || canvasLoadState === "failed";
   const canvasReadOnly = snapshotOnly || isCanvasReadOnlySource(sourceKind) || canvasLoadState !== "ready";
   const [tagExtractingPath, setTagExtractingPath] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
@@ -1059,38 +1061,42 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setCanvasSaveState(snapshotOnly || isCanvasReadOnlySource(sourceKind) ? "read-only" : "idle");
       return;
     }
-    let cancelled = false;
-    const generation = ++canvasRevisionRef.current;
     canvasDirtyRef.current = false;
     const empty = createEmptyCanvasDocument(sourceName);
     canvasDocumentRef.current = empty;
     setCanvasDocument(empty);
+    void loadCurrentCanvas();
+    return () => { canvasRevisionRef.current += 1; };
+  }, [adapter, sourceKind, sourceName, loadedSourceId, snapshotOnly]);
+
+  async function loadCurrentCanvas() {
+    const generation = ++canvasRevisionRef.current;
     setCanvasLoadState("loading");
     setCanvasSaveState("loading");
-    Promise.resolve().then(() => adapter.loadCanvasDocument?.())
-      .then((loaded) => {
-        if (cancelled || generation !== canvasRevisionRef.current) return;
-        const nextDocument = loaded === null ? createEmptyCanvasDocument(sourceName) : readStoredCanvas(loaded, sourceName);
-        canvasDocumentRef.current = nextDocument;
-        canvasDirtyRef.current = false;
-        setCanvasDocument(nextDocument);
-        setCanvasLoadState("ready");
-        setCanvasSaveState(loaded ? "saved" : "idle");
-      })
-      .catch((error) => {
-        if (cancelled || generation !== canvasRevisionRef.current) return;
-        const nextDocument = createEmptyCanvasDocument(sourceName);
-        canvasDocumentRef.current = nextDocument;
-        canvasDirtyRef.current = false;
-        setCanvasDocument(nextDocument);
-        setCanvasLoadState("failed");
-        setCanvasSaveState("load-error");
-        setStatus(t("画布载入失败，已阻止写入：{reason}", { reason: runtime(errorMessage(error)) }));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [adapter, sourceKind, sourceName, loadedSourceId, snapshotOnly]);
+    try {
+      const loaded = await adapter.loadCanvasDocument?.();
+      if (generation !== canvasRevisionRef.current) return;
+      const nextDocument = loaded === null ? createEmptyCanvasDocument(sourceName) : readStoredCanvas(loaded, sourceName);
+      canvasDocumentRef.current = nextDocument;
+      canvasDirtyRef.current = false;
+      setCanvasDocument(nextDocument);
+      setCanvasEpoch((value) => value + 1);
+      setCanvasLoadState("ready");
+      setCanvasSaveState(loaded ? "saved" : "idle");
+      return true;
+    } catch (error) {
+      if (generation !== canvasRevisionRef.current) return;
+      setCanvasLoadState("failed");
+      setCanvasSaveState("load-error");
+      setStatus(t("画布载入失败，已阻止写入：{reason}", { reason: runtime(errorMessage(error)) }));
+    }
+  }
+
+  async function reloadCurrentCanvas() {
+    if (switchingRef.current || canvasWriteRef.current || canvasLoadRef.current === "loading") return;
+    if (canvasDirtyRef.current && !window.confirm(t("重新载入将放弃当前未保存的画布改动。确定继续？"))) return;
+    if (await loadCurrentCanvas()) setStatus(t("已从磁盘重新载入画布。"));
+  }
 
   useEffect(() => () => {
     if (canvasSaveTimerRef.current) clearTimeout(canvasSaveTimerRef.current);
@@ -3367,7 +3373,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function updateCanvasDocument(nextDocument: KnowledgeCanvasDocument) {
-    if (canvasReadOnly || switchingRef.current) return;
+    if (canvasReadOnly || canvasLoadRef.current !== "ready" || switchingRef.current) return;
     canvasDocumentRef.current = nextDocument;
     canvasDirtyRef.current = true;
     canvasRevisionRef.current += 1;
@@ -3381,7 +3387,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setCanvasSaveState("saving");
     canvasSaveTimerRef.current = setTimeout(() => {
       canvasSaveTimerRef.current = null;
-      void flushCanvas().catch((error) => setStatus(`${t("画布保存失败")}：${errorMessage(error)}`));
+      void flushCanvas().catch((error) => setStatus(`${t("画布保存失败")}：${runtime(errorMessage(error))}`));
     }, 360);
   }
 
@@ -3410,6 +3416,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     while (canvasWriteRef.current) await canvasWriteRef.current;
     if (snapshotOnlyRef.current || !canvasDirtyRef.current || !adapter.saveCanvasDocument ||
         (sourceKindRef.current !== "desktop" && sourceKindRef.current !== "browser-directory")) return;
+    if (canvasLoadRef.current !== "ready") throw new Error(t("画布尚未载入，当前改动已保留。"));
     const savingRevision = canvasRevisionRef.current;
     setCanvasSaveState("saving");
     try {
@@ -4265,10 +4272,30 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? t("回收站") : leafName(currentPath)}</strong>
           </div>
         </header>
-        <div className="status-line">{runtime(status)}</div>
+        <div className="status-line">
+          <span title={runtime(status)}>{runtime(status)}</span>
+          {centerMode === "canvas" && (canvasNeedsRecovery || sourceKind === "empty") && (
+            <div className="canvas-recovery">
+              {canvasDirtyRef.current && (
+                <button
+                  onClick={() => downloadText(JSON.stringify(canvasDocumentRef.current, null, 2), "canvas-local-copy.json", "application/json")}
+                  title={t("导出画布副本")}
+                  type="button"
+                >
+                  <Download />{t("导出副本")}
+                </button>
+              )}
+              {canvasNeedsRecovery && (
+                <button onClick={() => void reloadCurrentCanvas()} title={t("重新载入画布")} type="button">
+                  <RefreshCw />{t("重新载入")}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
         {centerMode === "canvas" ? (
           <KnowledgeCanvas
-            key={loadedSourceId}
+            key={canvasEpoch}
             document={canvasDocument}
             notes={index.notes.map((note) => ({
               path: note.path,

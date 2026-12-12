@@ -1894,15 +1894,46 @@ body.resizing-columns {
 }
 
 .status-line {
+  align-items: center;
+  display: flex;
+  gap: 8px;
   background: #1e1e1e;
   border-bottom: 1px solid #262626;
   font-size: 12px;
   min-height: 30px;
   overflow: hidden;
-  padding: 7px 18px;
-  text-overflow: ellipsis;
+  padding: 0 18px;
   white-space: nowrap;
 }
+
+.status-line > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-recovery {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.canvas-recovery button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: #c8acf9;
+  cursor: pointer;
+  display: flex;
+  font-size: 12px;
+  gap: 4px;
+  height: 26px;
+  padding: 0 6px;
+}
+
+.theme-light .canvas-recovery button { color: #673ba3; }
+.canvas-recovery button:hover { background: rgb(150 112 205 / 18%); }
+.canvas-recovery svg { width: 14px; height: 14px; }
 
 .graph-panel {
   align-items: center;

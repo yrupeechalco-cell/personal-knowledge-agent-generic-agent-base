@@ -195,6 +195,34 @@ describe("desktop persistence boundaries", () => {
     expect(saveCanvasDocument).not.toHaveBeenCalled();
   });
 
+  it("keeps a conflicting canvas exportable through cancelled and failed reloads", async () => {
+    const loadCanvasDocument = vi.fn(async () => null);
+    const saveCanvasDocument = vi.fn().mockRejectedValue(new Error("画布已变更"));
+    const { close } = await openEditor({ loadCanvasDocument, saveCanvasDocument });
+    fireEvent.keyDown(window, { key: "c", shiftKey: true, ctrlKey: true });
+    fireEvent.click(await screen.findByTitle("添加文本卡片"));
+    expect(await close()).toBe(false);
+    const reload = () => fireEvent.click(screen.getByTitle("重新载入画布"));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      reload();
+      expect(loadCanvasDocument).toHaveBeenCalledOnce();
+      loadCanvasDocument.mockRejectedValueOnce(new Error("invalid JSON"));
+      reload();
+      await screen.findByText(/invalid JSON/);
+      expect(screen.getByTitle("导出画布副本")).toBeTruthy();
+      expect(await close()).toBe(false);
+      expect(saveCanvasDocument).toHaveBeenCalledOnce();
+      reload();
+      await waitFor(() => expect(screen.queryByTitle("重新载入画布")).toBeNull());
+      expect(confirm).toHaveBeenCalledTimes(3);
+      expect(await close()).toBe(true);
+      expect(saveCanvasDocument).toHaveBeenCalledOnce();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
   it("blocks canvas changes until the current document has loaded and after a load error", async () => {
     let fail!: (error: Error) => void;
     const pending = new Promise<null>((_, reject) => { fail = reject; });

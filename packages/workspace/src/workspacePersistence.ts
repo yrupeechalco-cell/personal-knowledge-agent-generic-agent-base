@@ -46,9 +46,14 @@ export function errorMessage(error: unknown) {
 }
 
 export function downloadDraft(change: DraftChange) {
-  const blob = new Blob([change.after ?? change.before ?? ""], { type: "text/markdown;charset=utf-8" });
+  const name = normalizePath(change.path).split("/").pop() || "note.md";
+  downloadText(change.after ?? change.before ?? "", name, "text/markdown");
+}
+
+export function downloadText(contents: string, name: string, type: string) {
+  const blob = new Blob([contents], { type: type + ";charset=utf-8" });
   const link = document.createElement("a");
-  link.download = normalizePath(change.path).split("/").pop() || "note.md";
+  link.download = name;
   link.href = URL.createObjectURL(blob);
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(link.href), 1500);

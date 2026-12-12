@@ -167,6 +167,46 @@ describe("web vault sources", () => {
     expect(close).not.toHaveBeenCalled();
   });
 
+  it("does not clobber another tab's canvas or save over a file removed outside the app", async () => {
+    const { root, canvas } = directory("Shared");
+    const adapter = createWebVaultAdapter(browser(root).win);
+    await adapter.openVault();
+    const original = createEmptyCanvasDocument("Original");
+    await adapter.saveCanvasDocument(original);
+    await adapter.loadCanvasDocument();
+    const external = createEmptyCanvasDocument("External");
+    const stream = await canvas.createWritable();
+    await stream.write(JSON.stringify(external));
+    await stream.close();
+    await expect(adapter.saveCanvasDocument(original)).rejects.toThrow("已变更");
+    expect(await adapter.loadCanvasDocument()).toEqual(external);
+    vi.mocked(root.getDirectoryHandle).mockRejectedValueOnce(new DOMException("gone", "NotFoundError"));
+    await expect(adapter.saveCanvasDocument(original)).rejects.toThrow("已变更");
+    expect(canvas.createWritable).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts a pending stream when the file changes during a write", async () => {
+    const { root, canvas } = directory("Shared");
+    const adapter = createWebVaultAdapter(browser(root).win);
+    await adapter.openVault();
+    const document = createEmptyCanvasDocument("First");
+    await adapter.saveCanvasDocument(document);
+    const otherTab = await canvas.createWritable();
+    const close = vi.fn(async () => undefined);
+    const abort = vi.fn(async () => undefined);
+    vi.mocked(canvas.createWritable).mockResolvedValueOnce({
+      async write() {
+        await otherTab.write(JSON.stringify({ ...document, name: "Second" }));
+        await otherTab.close();
+      },
+      abort, close
+    });
+    await expect(adapter.saveCanvasDocument(document)).rejects.toThrow("已变更");
+    expect(close).not.toHaveBeenCalled();
+    expect(abort).toHaveBeenCalledOnce();
+    expect((await adapter.loadCanvasDocument())?.name).toEqual("Second");
+  });
+
   it("keeps the last writable directory on cancellation and failed Markdown reads", async () => {
     const previous = directory("First");
     const brokenNote = file("Broken.md");
@@ -446,10 +486,11 @@ describe("web vault adapter", () => {
     const { win, showDirectoryPicker } = browser(original.root);
     const adapter = createWebVaultAdapter(win);
     await adapter.openVault();
-    const metadata = deferred<BrowserFileSystemDirectoryHandle>();
-    vi.mocked(original.root.getDirectoryHandle).mockReturnValue(metadata.promise);
     const saved = createEmptyCanvasDocument("First");
     vi.mocked(original.canvas.getFile).mockResolvedValue(await file("canvas.json", JSON.stringify(saved)).getFile());
+    await adapter.loadCanvasDocument();
+    const metadata = deferred<BrowserFileSystemDirectoryHandle>();
+    vi.mocked(original.root.getDirectoryHandle).mockReturnValue(metadata.promise);
     const reading = adapter.loadCanvasDocument();
     const writing = adapter.saveCanvasDocument(createEmptyCanvasDocument("First"));
     showDirectoryPicker.mockResolvedValueOnce(latest.root);

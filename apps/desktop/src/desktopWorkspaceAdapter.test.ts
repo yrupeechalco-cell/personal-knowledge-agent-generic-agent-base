@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createEmptyCanvasDocument } from "@knowledge-agent/ui";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,6 +38,25 @@ describe("desktop workspace startup", () => {
     invokeMock.mockReset();
     getCurrentWindowMock.mockClear();
     Object.values(windowControlMocks).forEach((mock) => mock.mockReset());
+  });
+
+  it("pins the disk revision through successive canvas saves and clears it on vault switch", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    const document = createEmptyCanvasDocument("A");
+    invokeMock.mockResolvedValueOnce({ vaultPath: "A" }).mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ document, revision: "r1" })
+      .mockResolvedValueOnce("r2").mockRejectedValueOnce("conflict").mockResolvedValueOnce("r3");
+    await adapter.loadInitialVault();
+    await expect(adapter.loadCanvasDocument!()).resolves.toEqual(document);
+    await adapter.saveCanvasDocument!(document);
+    expect(invokeMock).toHaveBeenLastCalledWith("save_canvas_document", { root: "A", document, expectedRevision: "r1" });
+    await expect(adapter.saveCanvasDocument!(document)).rejects.toBe("conflict");
+    await adapter.saveCanvasDocument!(document);
+    expect(invokeMock).toHaveBeenLastCalledWith("save_canvas_document", { root: "A", document, expectedRevision: "r2" });
+    invokeMock.mockResolvedValueOnce("B").mockResolvedValueOnce([]).mockResolvedValueOnce(undefined);
+    await adapter.openVault();
+    await adapter.saveCanvasDocument!(document);
+    expect(invokeMock).toHaveBeenLastCalledWith("save_canvas_document", { root: "B", document, expectedRevision: null });
   });
 
   it("connects the shared chrome controls to the active Tauri window", async () => {

@@ -6,6 +6,14 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "导出画布副本": "Download a canvas copy",
+  "导出副本": "Export copy",
+  "重新载入画布": "Reload canvas",
+  "重新载入": "Reload",
+  "重新载入将放弃当前未保存的画布改动。确定继续？": "Reloading will discard your unsaved canvas edits. Continue?",
+  "已从磁盘重新载入画布。": "Canvas reloaded from disk.",
+  "画布尚未载入，当前改动已保留。": "The canvas could not be loaded. Your changes are still here.",
+  "磁盘上的画布已变更，未覆盖原文件。": "The canvas changed on disk. The file was not overwritten.",
   "临时画布": "Temporary canvas",
   "当前来源没有可显示的画布": "No canvas available for this source",
   "未能读取原画布": "Could not load the existing canvas",

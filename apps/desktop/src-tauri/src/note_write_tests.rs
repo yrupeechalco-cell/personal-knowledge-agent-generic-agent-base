@@ -42,6 +42,39 @@ fn assert_conflict(result: Result<(), String>, reason: &str) {
 }
 
 #[test]
+fn canvas_never_overwrites_a_file_created_or_updated_in_another_window() {
+    let vault = Vault::new();
+    let a = json!({"version":1,"cards":[],"name":"original"});
+    let b = json!({"version":1,"cards":[],"name":"updated"});
+    let revision = save_canvas_document(vault.root(), a.clone(), None).unwrap();
+    assert!(save_canvas_document(vault.root(), b.clone(), None).is_err());
+    let first = load_canvas_document(vault.root()).unwrap().unwrap();
+    assert_eq!(first.document, a);
+    assert_eq!(first.revision, revision);
+    let next = save_canvas_document(vault.root(), b.clone(), Some(revision.clone())).unwrap();
+    assert!(save_canvas_document(vault.root(), a, Some(revision)).is_err());
+    let saved = load_canvas_document(vault.root()).unwrap().unwrap();
+    assert_eq!(saved.document, b);
+    assert_eq!(saved.revision, next);
+    assert_eq!(fs::read_dir(vault.0.join(CANVAS_DIR)).unwrap().count(), 1);
+}
+
+#[test]
+fn canvas_wont_recreate_an_external_deletion_or_truncate_a_broken_document() {
+    let vault = Vault::new();
+    let path = vault.0.join(CANVAS_DIR).join(CANVAS_FILE);
+    let doc = json!({"version":1,"cards":[]});
+    let revision = save_canvas_document(vault.root(), doc.clone(), None).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(save_canvas_document(vault.root(), doc.clone(), Some(revision)).is_err());
+    assert!(!path.exists());
+    fs::write(&path, "{bad json").unwrap();
+    assert!(load_canvas_document(vault.root()).is_err());
+    assert!(save_canvas_document(vault.root(), doc, None).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "{bad json");
+}
+
+#[test]
 fn create_only_preserves_an_existing_note() {
     let vault = Vault::new();
     fs::write(vault.note(), "已有内容").unwrap();

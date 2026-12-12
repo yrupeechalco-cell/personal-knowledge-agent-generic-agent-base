@@ -44,11 +44,13 @@ export function createWebVaultAdapter(win: Window = window, fetchImpl?: typeof f
 
 function createVaultSession() {
   let activeDirectory: BrowserFileSystemDirectoryHandle | null = null;
+  let canvas = { contents: null as string | null };
   let request = 0;
 
   function clearBrowserDirectoryVault() {
     request++;
     activeDirectory = null;
+    canvas = { contents: null };
   }
 
   function commit(id: number, directory: BrowserFileSystemDirectoryHandle | null, updateUrl?: () => void) {
@@ -56,6 +58,7 @@ function createVaultSession() {
     // A failed history update must leave the previous canvas target intact.
     updateUrl?.();
     activeDirectory = directory;
+    canvas = { contents: null };
   }
 
   async function loadBrowserDirectoryVault(win: Window = window, updateUrl?: () => void): Promise<LoadedVault> {
@@ -96,8 +99,19 @@ function createVaultSession() {
     },
     loadBrowserDirectoryVault,
     loadGitHubVault,
-    loadBrowserCanvasDocument: () => readCanvas(activeDirectory),
-    saveBrowserCanvasDocument: (document: KnowledgeCanvasDocument) => writeCanvas(activeDirectory, document)
+    async loadBrowserCanvasDocument() {
+      const root = activeDirectory;
+      const current = canvas;
+      if (!root) return null;
+      const contents = await readCanvas(root);
+      const loaded = contents === null ? null : readStoredCanvas(JSON.parse(contents), root.name);
+      current.contents = contents;
+      return loaded;
+    },
+    async saveBrowserCanvasDocument(document: KnowledgeCanvasDocument) {
+      const current = canvas;
+      current.contents = await writeCanvas(activeDirectory, document, current.contents);
+    }
   };
 }
 
@@ -109,32 +123,38 @@ export const {
   saveBrowserCanvasDocument
 } = createVaultSession();
 
-async function readCanvas(root: BrowserFileSystemDirectoryHandle | null): Promise<KnowledgeCanvasDocument | null> {
-  if (!root) return null;
+async function readCanvas(root: BrowserFileSystemDirectoryHandle): Promise<string | null> {
   try {
     const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY);
     const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE);
     const file = await fileHandle.getFile();
     if (file.size > 5 * 1024 * 1024) throw new Error("画布文件超过 5 MiB 限制。");
-    return readStoredCanvas(JSON.parse(await file.text()), root.name);
+    return await file.text();
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw error;
   }
 }
 
-async function writeCanvas(root: BrowserFileSystemDirectoryHandle | null, document: KnowledgeCanvasDocument): Promise<void> {
+async function writeCanvas(root: BrowserFileSystemDirectoryHandle | null, document: KnowledgeCanvasDocument, expected: string | null) {
   if (!root) {
     throw new Error("请先打开一个可写的本地知识库文件夹。");
   }
   const content = JSON.stringify(document, null, 2);
   if (new Blob([content]).size > 5 * 1024 * 1024) throw new Error("画布文件超过 5 MiB 限制。");
+  const existing = await readCanvas(root);
+  if (existing !== expected && !(expected === null && existing === "")) {
+    throw new Error("磁盘上的画布已变更，未覆盖原文件。");
+  }
   const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY, { create: true });
   const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE, { create: true });
   const writable = await fileHandle.createWritable();
   try {
     await writable.write(content);
+    const latest = await readCanvas(root);
+    if (latest !== (existing ?? "")) throw new Error("磁盘上的画布已变更，未覆盖原文件。");
     await writable.close();
+    return content;
   } catch (error) {
     await writable.abort?.().catch(() => {});
     throw error;
