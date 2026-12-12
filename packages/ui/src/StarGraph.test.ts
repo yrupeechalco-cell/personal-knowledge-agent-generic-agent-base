@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { fitGraphViewport, selectNodesInBounds, shouldClearSelectionOnGraphClick } from "./StarGraph";
 
 describe("fitGraphViewport", () => {
+  it("centers the only visible node exactly even after zooming to fit", () => {
+    const { x, y, scale } = fitGraphViewport([{ x: 81, y: -120 }]);
+    expect(x + 81 * scale).toBeCloseTo(380);
+    expect(y - 120 * scale).toBeCloseTo(260);
+  });
+
+  it("computes bounds without spreading a large graph onto the call stack", () => {
+    const nodes = Array.from({ length: 150_000 }, (_, index) => ({ x: index % 500, y: Math.floor(index / 500) }));
+    expect(fitGraphViewport(nodes)).toEqual(fitGraphViewport([nodes[0], nodes[nodes.length - 1]]));
+  });
+
   it("centers a small graph without shrinking it", () => {
     const viewport = fitGraphViewport(
       [

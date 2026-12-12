@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -24,13 +25,24 @@ export interface Viewport {
   scale: number;
 }
 
-interface PanDrag {
-  startX: number;
-  startY: number;
-  originX: number;
-  originY: number;
-  moved: boolean;
+interface Point {
+  x: number;
+  y: number;
 }
+
+type Gesture = {
+  pointerId: number;
+  capture: SVGElement;
+  clientStart: Point;
+  start: Point;
+  viewport: Viewport;
+  moved: boolean;
+} & (
+  | { kind: "pan" }
+  | { kind: "box" }
+  | { kind: "trash"; paths: string[] }
+  | { kind: "node"; node: SimNode; origin: Point; toggle: boolean }
+);
 
 interface SelectionDrag {
   startX: number;
@@ -56,6 +68,8 @@ export interface StarGraphProps {
 
 const VIEWBOX = { width: 760, height: 520 };
 const DEFAULT_VIEWPORT = { x: 0, y: 0, scale: 1 };
+const EMPTY_SELECTION: string[] = [];
+const DRAG_THRESHOLD_PX = 3;
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 3.5;
 const ZOOM_WHEEL_SENSITIVITY = 0.00058;
@@ -74,7 +88,7 @@ export function StarGraph({
   onDeleteMany,
   onSelect,
   onSelectionChange,
-  selectedPaths = [],
+  selectedPaths: requestedPaths = EMPTY_SELECTION,
   onViewportChange,
   filterText = "",
   radiusScale = 1,
@@ -87,42 +101,48 @@ export function StarGraph({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const trashRef = useRef<HTMLButtonElement | null>(null);
   const nodesRef = useRef(new Map<string, SimNode>());
-  const dragRef = useRef<{ id: string; startX: number; startY: number; moved: boolean } | null>(null);
-  const panRef = useRef<PanDrag | null>(null);
-  const selectionRef = useRef<SelectionDrag | null>(null);
+  const gestureRef = useRef<Gesture | null>(null);
   const ctrlPressedRef = useRef(false);
-  const pendingWheelRef = useRef<{ position: { x: number; y: number }; deltaY: number } | null>(null);
-  const wheelFrameRef = useRef<number | null>(null);
   const smoothViewportFrameRef = useRef<number | null>(null);
   const targetViewportRef = useRef<Viewport>(initialViewport);
   const viewportRef = useRef<Viewport>(initialViewport);
+  const viewportChangeRef = useRef(onViewportChange);
   const userViewportRef = useRef(false);
   const [tick, setTick] = useState(0);
   const [hoveredId, setHoveredId] = useState<string | undefined>();
   const [viewport, setViewport] = useState<Viewport>(initialViewport);
   const [svgUnitScale, setSvgUnitScale] = useState(1);
   const [trashArmed, setTrashArmed] = useState(false);
-  const [panning, setPanning] = useState(false);
+  const [gestureKind, setGestureKind] = useState<Gesture["kind"]>();
   const [selectionBox, setSelectionBox] = useState<SelectionDrag | null>(null);
   const [showMinimap, setShowMinimap] = useState(true);
   const [clusterByFolder, setClusterByFolder] = useState(true);
   const visibleGraph = useMemo(() => filterGraph(graph, filterText, showSecondHop), [graph, filterText, showSecondHop]);
   const adjacency = useMemo(() => buildAdjacency(visibleGraph.edges), [visibleGraph.edges]);
-  const selectedPathSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  const selectableIds = useMemo(
+    () => new Set(visibleGraph.nodes.filter((node) => node.resolved).map((node) => node.id)),
+    [visibleGraph.nodes]
+  );
+  const selectedPathSet = useMemo(
+    () => new Set(requestedPaths.filter((path) => selectableIds.has(path))),
+    [requestedPaths, selectableIds]
+  );
+  const selectedPaths = useMemo(() => [...selectedPathSet], [selectedPathSet]);
   const clusterCenters = useMemo(() => buildClusterCenters(visibleGraph.nodes), [visibleGraph.nodes]);
+  const canDelete = Boolean(onDelete);
+  const canDeleteMany = Boolean(onDeleteMany);
 
-  function updateViewport(next: Viewport | ((current: Viewport) => Viewport)) {
+  function updateViewport(next: Viewport) {
     cancelSmoothViewport();
-    const value = typeof next === "function" ? next(viewportRef.current) : next;
-    targetViewportRef.current = value;
-    commitViewport(value);
+    targetViewportRef.current = next;
+    commitViewport(next);
   }
 
   function commitViewport(value: Viewport, notify = true) {
     viewportRef.current = value;
     setViewport(value);
     if (notify) {
-      onViewportChange?.(value);
+      viewportChangeRef.current?.(value);
     }
   }
 
@@ -158,9 +178,14 @@ export function StarGraph({
     updateViewport(fitGraphViewport([...nodesRef.current.values()]));
   }
 
+  useLayoutEffect(() => {
+    viewportChangeRef.current = onViewportChange;
+  }, [onViewportChange]);
+
   useEffect(() => {
     if (controlledViewport) {
       if (isViewportClose(controlledViewport, viewportRef.current)) return;
+      cancelGesture();
       cancelSmoothViewport();
       targetViewportRef.current = controlledViewport;
       commitViewport(controlledViewport, false);
@@ -179,6 +204,7 @@ export function StarGraph({
     }
     function clearModifier() {
       ctrlPressedRef.current = false;
+      cancelGesture();
     }
     window.addEventListener("keydown", updateModifier);
     window.addEventListener("keyup", updateModifier);
@@ -190,14 +216,18 @@ export function StarGraph({
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    cancelGesture();
+  }, [visibleGraph.nodes, canDelete, canDeleteMany]);
+
+  useLayoutEffect(() => {
     seedNodes(nodesRef.current, visibleGraph.nodes);
-    for (const id of [...nodesRef.current.keys()]) {
-      if (!visibleGraph.nodes.some((node) => node.id === id)) {
-        nodesRef.current.delete(id);
-      }
-    }
+    setTick((value) => value + 1);
   }, [visibleGraph.nodes]);
+
+  useEffect(() => {
+    if (selectedPaths.length !== requestedPaths.length) onSelectionChange?.(selectedPaths);
+  }, [selectedPaths, requestedPaths, onSelectionChange]);
 
   useEffect(() => {
     if (controlledViewport) return;
@@ -253,237 +283,197 @@ export function StarGraph({
 
     function handleWheel(event: WheelEvent) {
       event.preventDefault();
+      if (gestureRef.current) return;
       const position = viewPositionFromClient(event.clientX, event.clientY);
-      pendingWheelRef.current = pendingWheelRef.current
-        ? { position, deltaY: pendingWheelRef.current.deltaY + event.deltaY }
-        : { position, deltaY: event.deltaY };
-
-      if (wheelFrameRef.current !== null) return;
-      wheelFrameRef.current = requestAnimationFrame(() => {
-        const pending = pendingWheelRef.current;
-        pendingWheelRef.current = null;
-        wheelFrameRef.current = null;
-        if (pending) {
-          zoomAt(pending.position, pending.deltaY);
-        }
-      });
+      // Compose each cursor anchor; smoothViewportTo already coalesces paints per frame.
+      if (position) zoomAt(position, event.deltaY);
     }
 
     svg.addEventListener("wheel", handleWheel, { passive: false });
-    return () => {
-      svg.removeEventListener("wheel", handleWheel);
-      if (wheelFrameRef.current !== null) {
-        cancelAnimationFrame(wheelFrameRef.current);
-      }
-      pendingWheelRef.current = null;
-      wheelFrameRef.current = null;
-    };
+    return () => svg.removeEventListener("wheel", handleWheel);
   }, []);
 
   useEffect(() => {
-    let frame = 0;
-    let running = true;
+    if (gestureKind || !nodesRef.current.size) return;
+    const nodeById = nodesRef.current;
+    const nodes = [...nodeById.values()];
+    let quietFrames = 0;
 
     function animate() {
-      if (!running) return;
-      stepSimulation([...nodesRef.current.values()], visibleGraph.edges, radiusScale, clusterByFolder ? clusterCenters : undefined);
+      if (gestureRef.current) return;
+      const moving = stepSimulation(nodes, nodeById, visibleGraph.edges, radiusScale, clusterByFolder ? clusterCenters : undefined);
       setTick((value) => value + 1);
-      frame = requestAnimationFrame(animate);
+      quietFrames = moving ? 0 : quietFrames + 1;
+      if (quietFrames < 12) frame = requestAnimationFrame(animate);
     }
 
-    frame = requestAnimationFrame(animate);
-    return () => {
-      running = false;
-      cancelAnimationFrame(frame);
-    };
-  }, [clusterByFolder, clusterCenters, radiusScale, visibleGraph.edges]);
+    let frame = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(frame);
+  }, [clusterByFolder, clusterCenters, gestureKind, radiusScale, visibleGraph.edges]);
 
-  const positioned = [...nodesRef.current.values()];
-  const visibleLabelIds = chooseNonOverlappingLabels(
-    positioned,
-    adjacency,
-    viewport,
-    svgUnitScale,
-    hoveredId,
-    selectedPathSet
+  const positioned = useMemo(() => [...nodesRef.current.values()], [tick]);
+  const visibleLabelIds = useMemo(
+    () => showLabels
+      ? chooseNonOverlappingLabels(positioned, adjacency, viewport.scale, svgUnitScale, hoveredId, selectedPathSet)
+      : new Set<string>(),
+    [showLabels, positioned, adjacency, viewport.scale, svgUnitScale, hoveredId, selectedPathSet]
   );
 
-  function viewPositionFromClient(clientX: number, clientY: number) {
+  function viewPositionFromClient(clientX: number, clientY: number): Point | null {
     const svg = svgRef.current;
     const matrix = svg?.getScreenCTM();
-    if (!svg || !matrix) return { x: 0, y: 0 };
+    if (!svg || !matrix) return null;
     const point = svg.createSVGPoint();
     point.x = clientX;
     point.y = clientY;
-    const transformed = point.matrixTransform(matrix.inverse());
-    return {
-      x: transformed.x,
-      y: transformed.y
-    };
+    const { x, y } = point.matrixTransform(matrix.inverse());
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
   }
 
-  function viewPosition(event: ReactPointerEvent<SVGElement>) {
-    return viewPositionFromClient(event.clientX, event.clientY);
-  }
+  function startGesture(event: ReactPointerEvent<SVGElement>, node?: SimNode) {
+    if (node) event.stopPropagation();
+    if (event.button !== 0 || event.isPrimary === false || gestureRef.current) return;
+    const start = viewPositionFromClient(event.clientX, event.clientY);
+    if (!start) return;
 
-  function graphPosition(event: ReactPointerEvent<SVGElement>) {
-    const position = viewPosition(event);
-    return {
-      x: (position.x - viewport.x) / viewport.scale,
-      y: (position.y - viewport.y) / viewport.scale
-    };
-  }
-
-  function beginSelection(event: ReactPointerEvent<SVGSVGElement | SVGGElement>) {
-    panRef.current = null;
-    dragRef.current = null;
-    setPanning(false);
-    const position = graphPosition(event);
-    const selection = {
-      startX: position.x,
-      startY: position.y,
-      currentX: position.x,
-      currentY: position.y
-    };
-    selectionRef.current = selection;
-    setSelectionBox(selection);
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }
-
-  function finishSelection(event: ReactPointerEvent<SVGSVGElement | SVGGElement>) {
-    const selection = selectionRef.current;
-    if (!selection) return false;
-    selectionRef.current = null;
-    setSelectionBox(null);
-    const left = Math.min(selection.startX, selection.currentX);
-    const right = Math.max(selection.startX, selection.currentX);
-    const top = Math.min(selection.startY, selection.currentY);
-    const bottom = Math.max(selection.startY, selection.currentY);
-    const paths = selectNodesInBounds([...nodesRef.current.values()], { left, right, top, bottom });
-    onSelectionChange?.(paths);
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    return true;
-  }
-
-  function startDrag(event: ReactPointerEvent<SVGGElement>, id: string) {
-    event.stopPropagation();
-    if (event.ctrlKey || ctrlPressedRef.current) {
-      beginSelection(event);
-      return;
-    }
-    if (shouldClearSelectionOnGraphClick(selectedPaths, id)) {
-      onSelectionChange?.([]);
-    }
     userViewportRef.current = true;
     cancelSmoothViewport();
-    const position = graphPosition(event);
-    const node = nodesRef.current.get(id);
-    if (!node) return;
-    node.fixed = true;
-    node.x = position.x;
-    node.y = position.y;
-    node.vx = 0;
-    node.vy = 0;
-    dragRef.current = { id, startX: position.x, startY: position.y, moved: false };
+    const base = {
+      pointerId: event.pointerId,
+      capture: event.currentTarget,
+      clientStart: { x: event.clientX, y: event.clientY },
+      start,
+      viewport: viewportRef.current,
+      moved: false
+    };
+    if (event.ctrlKey || ctrlPressedRef.current) {
+      gestureRef.current = { ...base, kind: "box" };
+      setSelectionBox(selectionBetween(start, start, base.viewport));
+    } else if (isOverGraphTrash(event.clientX, event.clientY)) {
+      // The trash overlay lets pointer events through to the SVG (including nodes beneath it).
+      if (!onDeleteMany || !selectedPaths.length || event.shiftKey || event.altKey || event.metaKey) return;
+      gestureRef.current = { ...base, kind: "trash", paths: selectedPaths };
+    } else if (node) {
+      gestureRef.current = { ...base, kind: "node", node, origin: { x: node.x, y: node.y }, toggle: event.shiftKey };
+    } else {
+      gestureRef.current = { ...base, kind: "pan" };
+    }
+    setGestureKind(gestureRef.current.kind);
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function moveDrag(event: ReactPointerEvent<SVGGElement>) {
-    const dragging = dragRef.current;
-    if (!dragging) return;
-    const position = graphPosition(event);
-    const node = nodesRef.current.get(dragging.id);
-    if (!node) return;
-    dragging.moved ||= Math.hypot(position.x - dragging.startX, position.y - dragging.startY) > 3;
-    node.x = position.x;
-    node.y = position.y;
-    node.vx = 0;
-    node.vy = 0;
-    setTrashArmed(isOverGraphTrash(event.clientX, event.clientY));
-    setTick((value) => value + 1);
+  function releaseGesture(gesture: Gesture) {
+    gestureRef.current = null;
+    setGestureKind(undefined);
+    if (gesture.kind === "box") setSelectionBox(null);
+    if (gesture.kind === "node") {
+      gesture.node.fixed = false;
+      setTrashArmed(false);
+    }
+    if (gesture.capture.hasPointerCapture?.(gesture.pointerId)) {
+      gesture.capture.releasePointerCapture(gesture.pointerId);
+    }
   }
 
-  function endDrag(event: ReactPointerEvent<SVGGElement>, id: string) {
-    if (finishSelection(event)) return;
-    const dragging = dragRef.current;
-    const node = nodesRef.current.get(id);
-    if (node) node.fixed = false;
-    dragRef.current = null;
-    const deleteTarget = Boolean(dragging?.moved && isOverGraphTrash(event.clientX, event.clientY));
-    setTrashArmed(false);
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    if (deleteTarget) {
-      onDelete?.(id);
+  function cancelGesture(pointerId?: number) {
+    const gesture = gestureRef.current;
+    if (!gesture || (pointerId !== undefined && gesture.pointerId !== pointerId)) return;
+    if (gesture.kind === "node" && gesture.moved) {
+      Object.assign(gesture.node, gesture.origin);
+      setTick((value) => value + 1);
+    }
+    releaseGesture(gesture);
+  }
+
+  function handleGesture(event: ReactPointerEvent<SVGSVGElement>) {
+    const gesture = gestureRef.current;
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    const finished = event.type === "pointerup";
+    const position = viewPositionFromClient(event.clientX, event.clientY);
+    if (!position || (finished && event.button !== 0)) {
+      cancelGesture(event.pointerId);
       return;
     }
-    if (!dragging?.moved) {
-      onSelect(id);
+
+    const { start, viewport: camera, clientStart } = gesture;
+    gesture.moved ||= Math.hypot(event.clientX - clientStart.x, event.clientY - clientStart.y) > DRAG_THRESHOLD_PX;
+    if (finished) releaseGesture(gesture);
+
+    if (gesture.kind === "trash") {
+      if (!finished || gesture.moved || !isOverGraphTrash(event.clientX, event.clientY)) return;
+      if (gesture.paths.length === selectedPaths.length && gesture.paths.every((path) => selectedPathSet.has(path))) {
+        onDeleteMany?.(selectedPaths);
+      }
+      return;
     }
+
+    if (gesture.kind === "box") {
+      const box = selectionBetween(start, position, camera);
+      if (!finished) {
+        setSelectionBox(box);
+        return;
+      }
+      const paths = selectNodesInBounds(positioned, {
+        left: Math.min(box.startX, box.currentX),
+        right: Math.max(box.startX, box.currentX),
+        top: Math.min(box.startY, box.currentY),
+        bottom: Math.max(box.startY, box.currentY)
+      });
+      onSelectionChange?.(paths.filter((path) => selectableIds.has(path)));
+      return;
+    }
+
+    if (!gesture.moved) {
+      if (!finished) return;
+      if (gesture.kind === "node" && gesture.toggle) {
+        const { id } = gesture.node;
+        if (selectableIds.has(id)) {
+          onSelectionChange?.(selectedPathSet.has(id) ? selectedPaths.filter((path) => path !== id) : [...selectedPaths, id]);
+        }
+        return;
+      }
+      const id = gesture.kind === "node" ? gesture.node.id : undefined;
+      if (shouldClearSelectionOnGraphClick(selectedPaths, id)) onSelectionChange?.([]);
+      if (id !== undefined) onSelect(id);
+      return;
+    }
+
+    const dx = position.x - start.x;
+    const dy = position.y - start.y;
+    if (gesture.kind === "pan") {
+      const x = camera.x + dx;
+      const y = camera.y + dy;
+      if (x !== viewportRef.current.x || y !== viewportRef.current.y) {
+        updateViewport({ ...camera, x, y });
+      }
+      return;
+    }
+
+    const { node, origin } = gesture;
+    node.fixed = !finished;
+    node.x = origin.x + dx / camera.scale;
+    node.y = origin.y + dy / camera.scale;
+    node.vx = 0;
+    node.vy = 0;
+    setTick((value) => value + 1);
+    const overTrash = selectableIds.has(node.id) && isOverGraphTrash(event.clientX, event.clientY);
+    if (!finished) setTrashArmed(overTrash);
+    else if (overTrash) onDelete?.(node.id);
   }
 
   function isOverGraphTrash(clientX: number, clientY: number) {
-    const rect = trashRef.current?.getBoundingClientRect();
-    if (!rect) return false;
-    return clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
+    const trash = trashRef.current;
+    if (!trash || trash.disabled) return false;
+    const rect = trash.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 &&
+      clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
   }
 
-  function startPan(event: ReactPointerEvent<SVGSVGElement>) {
-    if (event.button !== 0) return;
-    userViewportRef.current = true;
-    cancelSmoothViewport();
-    if (event.ctrlKey || ctrlPressedRef.current) {
-      beginSelection(event);
-      return;
-    }
-    if ((event.target as Element).closest(".graph-node")) return;
-    const position = viewPosition(event);
-    panRef.current = {
-      startX: position.x,
-      startY: position.y,
-      originX: viewport.x,
-      originY: viewport.y,
-      moved: false
-    };
-    setPanning(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }
-
-  function movePan(event: ReactPointerEvent<SVGSVGElement>) {
-    const selection = selectionRef.current;
-    if (selection) {
-      const position = graphPosition(event);
-      const nextSelection = { ...selection, currentX: position.x, currentY: position.y };
-      selectionRef.current = nextSelection;
-      setSelectionBox(nextSelection);
-      return;
-    }
-    const panningState = panRef.current;
-    if (!panningState) return;
-    const position = viewPosition(event);
-    panningState.moved ||= Math.hypot(position.x - panningState.startX, position.y - panningState.startY) > 3;
-    updateViewport((current) => ({
-      ...current,
-      x: panningState.originX + position.x - panningState.startX,
-      y: panningState.originY + position.y - panningState.startY
-    }));
-  }
-
-  function endPan(event: ReactPointerEvent<SVGSVGElement>) {
-    if (finishSelection(event)) return;
-    const panningState = panRef.current;
-    if (!panningState) return;
-    panRef.current = null;
-    setPanning(false);
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    if (!panningState.moved && shouldClearSelectionOnGraphClick(selectedPaths)) {
-      onSelectionChange?.([]);
-    }
-  }
-
-  function zoomAt(position: { x: number; y: number }, deltaY: number) {
+  function zoomAt(position: Point, deltaY: number) {
     userViewportRef.current = true;
     const current = targetViewportRef.current;
     const nextScale = clamp(current.scale * Math.exp(-deltaY * ZOOM_WHEEL_SENSITIVITY), MIN_ZOOM, MAX_ZOOM);
+    if (nextScale === current.scale) return;
     const graphX = (position.x - current.x) / current.scale;
     const graphY = (position.y - current.y) / current.scale;
     smoothViewportTo({
@@ -497,13 +487,14 @@ export function StarGraph({
     <section className="graph-panel" aria-label="Vault overview graph" data-tick={tick}>
       <svg
         ref={svgRef}
-        className={panning ? "panning" : undefined}
+        className={gestureKind === "pan" ? "panning" : undefined}
         viewBox={`0 0 ${VIEWBOX.width} ${VIEWBOX.height}`}
         role="img"
-        onPointerDown={startPan}
-        onPointerMove={movePan}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
+        onPointerDown={startGesture}
+        onPointerMove={handleGesture}
+        onPointerUp={handleGesture}
+        onPointerCancel={(event) => cancelGesture(event.pointerId)}
+        onLostPointerCapture={(event) => cancelGesture(event.pointerId)}
       >
         <g className="graph-viewport" transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.scale})`}>
           {visibleGraph.edges.map((edge, index) => {
@@ -547,10 +538,7 @@ export function StarGraph({
               <g
                 className={nodeClass(node, hoveredId, active, selected)}
                 key={node.id}
-                onPointerDown={(event) => startDrag(event, node.id)}
-                onPointerMove={moveDrag}
-                onPointerUp={(event) => endDrag(event, node.id)}
-                onPointerCancel={(event) => endDrag(event, node.id)}
+                onPointerDown={(event) => startGesture(event, node)}
                 onPointerEnter={() => setHoveredId(node.id)}
                 onPointerLeave={() => setHoveredId(undefined)}
                 style={{ "--node-radius": `${radius}px` } as CSSProperties}
@@ -601,7 +589,7 @@ export function StarGraph({
           className={trashArmed || selectedPaths.length > 0 ? "graph-trash active" : "graph-trash"}
           disabled={selectedPaths.length > 0 && !onDeleteMany}
           onClick={() => {
-            if (selectedPaths.length > 0) onDeleteMany?.(selectedPaths);
+            if (!gestureRef.current && selectedPaths.length > 0) onDeleteMany?.(selectedPaths);
           }}
           ref={trashRef}
           title={selectedPaths.length > 0 ? `${t("删除")} ${selectedPaths.length} ${t("文档")}` : t("将单个图谱节点拖到这里删除")}
@@ -619,8 +607,18 @@ export function StarGraph({
   );
 }
 
+function selectionBetween(start: Point, end: Point, viewport: Viewport): SelectionDrag {
+  return {
+    startX: (start.x - viewport.x) / viewport.scale,
+    startY: (start.y - viewport.y) / viewport.scale,
+    currentX: (end.x - viewport.x) / viewport.scale,
+    currentY: (end.y - viewport.y) / viewport.scale
+  };
+}
+
 function filterGraph(graph: NoteGraph, filterText: string, showSecondHop: boolean): NoteGraph {
   const query = filterText.trim().toLowerCase();
+  if (!query && showSecondHop) return graph;
   const adjacency = buildAdjacency(graph.edges);
   const nodes = graph.nodes.filter((node) => {
     if (!showSecondHop && node.depth === 2) return false;
@@ -638,9 +636,17 @@ function seedNodes(current: Map<string, SimNode>, nodes: GraphNode[]) {
   const centerX = VIEWBOX.width / 2;
   const centerY = VIEWBOX.height / 2;
   const count = Math.max(nodes.length, 1);
+  const visible = new Set(nodes.map((node) => node.id));
+  for (const id of current.keys()) {
+    if (!visible.has(id)) current.delete(id);
+  }
 
   nodes.forEach((node, index) => {
-    if (current.has(node.id)) return;
+    const previous = current.get(node.id);
+    if (previous) {
+      Object.assign(previous, node);
+      return;
+    }
     const angle = (Math.PI * 2 * index) / count - Math.PI / 2;
     const radius = 90 + 150 * ((index % 5) / 5);
     current.set(node.id, {
@@ -653,6 +659,20 @@ function seedNodes(current: Map<string, SimNode>, nodes: GraphNode[]) {
   });
 }
 
+function graphBounds(nodes: Point[]) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const { x, y } of nodes) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
 export function fitGraphViewport(
   nodes: Array<{ x: number; y: number }>,
   viewbox = VIEWBOX,
@@ -662,19 +682,14 @@ export function fitGraphViewport(
     return { x: 0, y: 0, scale: 1 };
   }
 
-  const xs = nodes.map((node) => node.x);
-  const ys = nodes.map((node) => node.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
+  const { minX, minY, maxX, maxY } = graphBounds(nodes);
   const graphWidth = Math.max(maxX - minX, 1);
   const graphHeight = Math.max(maxY - minY, 1);
   const usableWidth = Math.max(viewbox.width - padding * 2, 1);
   const usableHeight = Math.max(viewbox.height - padding * 2, 1);
   const scale = clamp(Math.min(usableWidth / graphWidth, usableHeight / graphHeight, 1.25), MIN_ZOOM, 1.25);
-  const centerX = minX + graphWidth / 2;
-  const centerY = minY + graphHeight / 2;
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
 
   return {
     scale,
@@ -731,11 +746,11 @@ function labelReadabilityOpacity(screenPx: number) {
 
 function stepSimulation(
   nodes: SimNode[],
+  nodeById: Map<string, SimNode>,
   edges: GraphEdge[],
   radiusScale: number,
   clusterCenters?: Map<string, { x: number; y: number }>
 ) {
-  const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const centerX = VIEWBOX.width / 2;
   const centerY = VIEWBOX.height / 2;
   const desiredLink = 145 * Math.min(Math.max(radiusScale, 0.7), 1.35);
@@ -759,8 +774,9 @@ function stepSimulation(
       const dy = right.y - left.y || 0.01;
       const distanceSq = Math.max(dx * dx + dy * dy, 36);
       const force = Math.min(1850 / distanceSq, 2.1);
-      const fx = (dx / Math.sqrt(distanceSq)) * force;
-      const fy = (dy / Math.sqrt(distanceSq)) * force;
+      const distance = Math.sqrt(distanceSq);
+      const fx = (dx / distance) * force;
+      const fy = (dy / distance) * force;
       if (!left.fixed) {
         left.vx -= fx;
         left.vy -= fy;
@@ -792,13 +808,16 @@ function stepSimulation(
     }
   }
 
+  let moving = false;
   for (const node of nodes) {
     if (node.fixed) continue;
     node.vx *= 0.86;
     node.vy *= 0.86;
     node.x += node.vx;
     node.y += node.vy;
+    moving ||= node.vx * node.vx + node.vy * node.vy > 0.002 ** 2;
   }
+  return moving;
 }
 
 function buildClusterCenters(nodes: GraphNode[]) {
@@ -824,7 +843,7 @@ function topLevelFolder(path: string) {
 function chooseNonOverlappingLabels(
   nodes: SimNode[],
   adjacency: Map<string, Set<string>>,
-  viewport: Viewport,
+  scale: number,
   svgUnitScale: number,
   hoveredId: string | undefined,
   selectedPaths: Set<string>
@@ -832,7 +851,7 @@ function chooseNonOverlappingLabels(
   const accepted = new Set<string>();
   const boxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
   const fontSize = BASE_LABEL_FONT_SIZE / clamp(svgUnitScale, LABEL_MIN_SIZE_COMPENSATION, LABEL_MAX_SIZE_COMPENSATION);
-  const screenPx = fontSize * viewport.scale * svgUnitScale;
+  const screenPx = fontSize * scale * svgUnitScale;
   if (screenPx <= LABEL_HIDE_BELOW_PX) {
     if (hoveredId) accepted.add(hoveredId);
     selectedPaths.forEach((path) => accepted.add(path));
@@ -844,8 +863,9 @@ function chooseNonOverlappingLabels(
     return rightPriority - leftPriority;
   });
   for (const node of sorted) {
-    const x = (node.x * viewport.scale + viewport.x) * svgUnitScale;
-    const y = (node.y * viewport.scale + viewport.y) * svgUnitScale;
+    // All labels share the same translation, so panning cannot change collisions.
+    const x = node.x * scale * svgUnitScale;
+    const y = node.y * scale * svgUnitScale;
     const width = Math.max(24, node.label.length * screenPx * 0.62);
     const box = {
       left: x - width / 2 - 3,
@@ -869,14 +889,11 @@ function boxesOverlap(
 }
 
 function GraphMinimap({ label, nodes, viewport }: { label: string; nodes: SimNode[]; viewport: Viewport }) {
+  const { minX, minY, maxX, maxY } = useMemo(() => graphBounds(nodes), [nodes]);
   if (nodes.length === 0) return null;
   const width = 132;
   const height = 88;
   const padding = 8;
-  const minX = Math.min(...nodes.map((node) => node.x));
-  const maxX = Math.max(...nodes.map((node) => node.x));
-  const minY = Math.min(...nodes.map((node) => node.y));
-  const maxY = Math.max(...nodes.map((node) => node.y));
   const worldWidth = Math.max(maxX - minX, 1);
   const worldHeight = Math.max(maxY - minY, 1);
   const scale = Math.min((width - padding * 2) / worldWidth, (height - padding * 2) / worldHeight);
@@ -901,9 +918,14 @@ function GraphMinimap({ label, nodes, viewport }: { label: string; nodes: SimNod
 
 function buildAdjacency(edges: GraphEdge[]): Map<string, Set<string>> {
   const adjacency = new Map<string, Set<string>>();
+  function link(from: string, to: string) {
+    const neighbors = adjacency.get(from);
+    if (neighbors) neighbors.add(to);
+    else adjacency.set(from, new Set([to]));
+  }
   for (const edge of edges) {
-    adjacency.set(edge.source, new Set([...(adjacency.get(edge.source) ?? []), edge.target]));
-    adjacency.set(edge.target, new Set([...(adjacency.get(edge.target) ?? []), edge.source]));
+    link(edge.source, edge.target);
+    link(edge.target, edge.source);
   }
   return adjacency;
 }
