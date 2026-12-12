@@ -1,9 +1,10 @@
-import { isMarkdownFile, normalizePath, safetyDecisionForPath, type NoteFile, type SafetyManifest } from "@knowledge-agent/core";
+import { isMarkdownFile, normalizePath, safetyDecisionForPath, type NoteFile, type SafetyDecision, type SafetyManifest } from "@knowledge-agent/core";
+import { KB_IGNORE, readLocalIgnore, readLocalNote, vaultDecision } from "./vaultText";
 
 export function createLocalFileInput(win: Window): HTMLInputElement | null {
   const browser = win as typeof window;
   if (typeof win.document?.createElement !== "function" || typeof browser.File !== "function") return null;
-  if (typeof browser.File.prototype?.text !== "function" && typeof browser.FileReader !== "function") return null;
+  if (typeof browser.File.prototype?.arrayBuffer !== "function" && typeof browser.FileReader !== "function") return null;
   const input = win.document.createElement("input");
   if (!input || !("files" in input) || !("multiple" in input) ||
       typeof input.click !== "function" || typeof input.addEventListener !== "function") return null;
@@ -69,11 +70,21 @@ export async function pickLocalSnapshot(win: Window, input: HTMLInputElement) {
   const root = entries.every(({ file, path }) => file.webkitRelativePath && path.startsWith(`${first}/`)) ? first : "";
   if (root && !safetyDecisionForPath(root).allowed) throw new Error("所选文件夹已被安全规则排除。");
 
+  const relative = (path: string) => root ? path.slice(root.length + 1) : path;
+  let rules: File | undefined;
+  for (const { file, path } of entries) {
+    const name = relative(path).toLowerCase();
+    if (name.startsWith(KB_IGNORE + "/")) throw new Error("根目录 .kbignore 必须是文件。");
+    if (name !== KB_IGNORE) continue;
+    if (rules) throw new Error("根目录存在重复的 .kbignore。");
+    rules = file;
+  }
+  const ignore = await readLocalIgnore(rules, win);
   const safetyManifest: SafetyManifest = { allowed: [], excluded: [] };
-  const allowed = new Map<string, { file: File; path: string }>();
+  const allowed = new Map<string, { file: File; decision: SafetyDecision }>();
   for (const { file, path } of entries) {
     if (!isMarkdownFile(path)) continue;
-    const decision = safetyDecisionForPath(root ? path.slice(root.length + 1) : path);
+    const decision = vaultDecision(relative(path), ignore);
     if (!decision.allowed) {
       safetyManifest.excluded.push(decision);
       continue;
@@ -81,14 +92,14 @@ export async function pickLocalSnapshot(win: Window, input: HTMLInputElement) {
     // The workspace indexes notes by case-insensitive relative path.
     const key = decision.path.toLowerCase();
     if (allowed.has(key)) throw new Error("所选文件中存在重复的笔记路径。");
-    allowed.set(key, { file, path: decision.path });
-    safetyManifest.allowed.push(decision);
+    allowed.set(key, { file, decision });
   }
   if (!allowed.size) throw new Error("没有可安全读取的 Markdown 文件。");
 
   const files: NoteFile[] = [];
-  for (const { file, path } of allowed.values()) {
-    files.push({ path, content: await readText(win, file), modifiedAt: new Date(file.lastModified).toISOString() });
+  for (const { file, decision } of allowed.values()) {
+    const note = await readLocalNote(file, decision, safetyManifest, win);
+    if (note) files.push(note);
   }
   files.sort((left, right) => left.path.localeCompare(right.path));
   return { files, safetyManifest, sourceName: root || "本地 Markdown 文件" };

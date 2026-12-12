@@ -1,4 +1,5 @@
 export * from "./indexer";
+export * from "./kbIgnore";
 export * from "./linkMoves";
 export * from "./parser";
 export * from "./path";

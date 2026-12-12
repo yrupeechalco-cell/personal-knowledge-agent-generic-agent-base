@@ -13,11 +13,11 @@ import {
   saveBrowserCanvasDocument
 } from "./vaultSources";
 
-function file(name: string, content = ""): BrowserFileSystemFileHandle {
+function file(name: string, content: BlobPart = ""): BrowserFileSystemFileHandle {
   return {
     kind: "file",
     name,
-    getFile: vi.fn(async () => ({ lastModified: 0, text: async () => content }) as File),
+    getFile: vi.fn(async () => new File([content], name, { lastModified: 0 })),
     createWritable: vi.fn(async () => {
       let pending = "";
       return {
@@ -61,11 +61,13 @@ function browser(root: BrowserFileSystemDirectoryHandle, search = "") {
   return { win, showDirectoryPicker, replaceState, location };
 }
 
-function selectedFile(path: string, content = "") {
+function selectedFile(path: string, content: BlobPart = "") {
   const name = path.split(/[\\/]/).at(-1)!;
-  return Object.assign(new File([content], name, { lastModified: 0 }), {
+  const file = new File([content], name, { lastModified: 0 });
+  return Object.assign(file, {
     webkitRelativePath: path === name ? "" : path,
-    text: vi.fn(async () => content)
+    arrayBuffer: vi.fn(file.arrayBuffer.bind(file)),
+    text: vi.fn(file.text.bind(file))
   });
 }
 
@@ -261,6 +263,57 @@ describe("web vault sources", () => {
     expect(root.values).not.toHaveBeenCalled();
     expect(root.getDirectoryHandle).not.toHaveBeenCalled();
   });
+
+  it("reads only the root .kbignore before opening notes or descending into ignored directories", async () => {
+    const rules = file(".kbignore", "\uFEFF# test\r\nArchive/\n*.draft.md\nSecrets\n/OnlyHere");
+    const nested = file(".kbignore", "!invalid");
+    const archive = directory("archive", file("Old.md"));
+    const blocked = directory("Secrets");
+    const draft = file("New.DRAFT.md");
+    const kept = file("Note.md", "ok");
+    const notes = directory("Notes", archive.root, nested, draft, directory("OnlyHere", kept).root);
+    const root = directory("Lab", notes.root, blocked.root, rules).root;
+    const fetchMock = vi.fn<typeof fetch>();
+    const vault = await createWebVaultAdapter(browser(root).win, fetchMock).openVault();
+    expect(vault.files).toMatchObject([{ path: "Notes/OnlyHere/Note.md", content: "ok" }]);
+    expect(rules.getFile).toHaveBeenCalledBefore(vi.mocked(kept.getFile));
+    expect(nested.getFile).not.toHaveBeenCalled();
+    expect(archive.root.values).not.toHaveBeenCalled();
+    expect(draft.getFile).not.toHaveBeenCalled();
+    expect(blocked.root.values).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(vault.safetyManifest.excluded).toEqual(expect.arrayContaining([
+      { path: "Notes/archive", allowed: false, reason: ".kbignore" },
+      { path: "Notes/New.DRAFT.md", allowed: false, reason: ".kbignore" },
+      { path: "Secrets", allowed: false, reason: "sensitive keyword: secret" }
+    ]));
+  });
+
+  it("isolates invalid bytes and NUL in a directory without mistaking a real replacement character for corruption", async () => {
+    const root = directory("Lab", file("A.md", new Uint8Array([0xc3, 0x28])),
+      file("B.md", "a\0b"), file("C.md", "\uFEFF\uFFFD")).root;
+    const vault = await loadBrowserDirectoryVault(browser(root).win);
+    expect(vault.files).toMatchObject([{ path: "C.md", content: "\uFFFD" }]);
+    expect(vault.safetyManifest.allowed.map(({ path }) => path)).toEqual(["C.md"]);
+    expect(vault.safetyManifest.excluded).toEqual([
+      { path: "A.md", allowed: false, reason: "unreadable" },
+      { path: "B.md", allowed: false, reason: "unreadable" }
+    ]);
+  });
+
+  it("does not open a note when a root .kbignore is unsafe or cannot be read", async () => {
+    const note = file("Good.md");
+    const broken = file(".kbignore");
+    vi.mocked(broken.getFile).mockRejectedValueOnce(new Error("No access"));
+    for (const rules of [
+      broken, file(".kbignore", "!no"), file(".kbignore", new Uint8Array([0xff])),
+      file(".kbignore", "\uFEFF#" + "a".repeat(65533)), directory(".kbignore").root
+    ]) {
+      const root = directory("Lab", note, rules).root;
+      await expect(loadBrowserDirectoryVault(browser(root).win)).rejects.toThrow(".kbignore");
+    }
+    expect(note.getFile).not.toHaveBeenCalled();
+  });
 });
 
 describe("local file snapshots", () => {
@@ -310,8 +363,71 @@ describe("local file snapshots", () => {
     expect(vault.safetyManifest.excluded.map(({ path }) => path)).toEqual(
       expect.arrayContaining([".knowledge-agent/Internal.md", "Secrets/Plan.md", "账号.md", "../Outside.md", ".env.md"])
     );
-    for (const item of skipped) expect(item.text).not.toHaveBeenCalled();
+    for (const item of skipped) {
+      expect(item.text).not.toHaveBeenCalled();
+      expect(item.arrayBuffer).not.toHaveBeenCalled();
+    }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("applies .kbignore relative to the snapshot root and never reads excluded or nested rule files", async () => {
+    const { win, input } = inputBrowser();
+    const rules = selectedFile("Lab/.kbignore", "\uFEFF# comment\nlab/**/x?.md\n**/hide\n/OnlyHere\n资料/");
+    const kept = selectedFile("Lab/sub/OnlyHere/ok.md", "好");
+    const skipped = ["lab/x文.md", "lab/a/x𠮷.md", "sub/hide/a.md", "OnlyHere/a.md", "sub/资料/a.md", "sub/.kbignore"]
+      .map((path) => selectedFile("Lab/" + path, "!bad"));
+    input.files = [kept, ...skipped, rules];
+    const vault = await loadBrowserDirectoryVault(win);
+    expect(vault.files).toMatchObject([{ path: "sub/OnlyHere/ok.md", content: "好" }]);
+    expect(rules.arrayBuffer).toHaveBeenCalledBefore(kept.arrayBuffer);
+    expect(vault.safetyManifest.excluded).toHaveLength(5);
+    expect(vault.safetyManifest.excluded.every(({ reason }) => reason === ".kbignore")).toBe(true);
+    for (const entry of skipped) {
+      expect(entry.arrayBuffer).not.toHaveBeenCalled();
+      expect(entry.text).not.toHaveBeenCalled();
+    }
+  });
+
+  it("handles a flat snapshot with corrupt notes, but never falls back on bad rules", async () => {
+    const { win, input } = inputBrowser(undefined, false);
+    const good = selectedFile("Good.md", "ok");
+    const ignored = selectedFile("bad.draft.md");
+    const broken = selectedFile(".kbignore");
+    broken.arrayBuffer.mockRejectedValueOnce(new Error("No access"));
+    for (const rule of [broken, selectedFile(".kbignore", "x//y"), selectedFile(".kbignore", new Uint8Array([0xff]))]) {
+      input.files = [good, rule];
+      await expect(loadBrowserDirectoryVault(win)).rejects.toThrow(".kbignore");
+    }
+    expect(good.arrayBuffer).not.toHaveBeenCalled();
+    input.files = [
+      selectedFile("Bad.md", new Uint8Array([0xe4])), selectedFile("Nul.md", "\0"),
+      good, ignored, selectedFile(".kbignore", "*.draft.md")
+    ];
+    const vault = await loadBrowserDirectoryVault(win);
+    expect(ignored.arrayBuffer).not.toHaveBeenCalled();
+    expect(vault.files).toMatchObject([{ path: "Good.md", content: "ok" }]);
+    expect(vault.safetyManifest.allowed.map(({ path }) => path)).toEqual(["Good.md"]);
+    expect(vault.safetyManifest.excluded).toEqual(expect.arrayContaining([
+      { path: "Bad.md", allowed: false, reason: "unreadable" },
+      { path: "Nul.md", allowed: false, reason: "unreadable" },
+      { path: "bad.draft.md", allowed: false, reason: ".kbignore" }
+    ]));
+  });
+
+  it("refuses partial, duplicate or non-file snapshot rules before touching notes", async () => {
+    const { win, input } = inputBrowser();
+    const good = selectedFile("Lab/Good.md");
+    const partial = selectedFile("Lab/.kbignore", "Good.md");
+    partial.arrayBuffer.mockResolvedValueOnce(new ArrayBuffer(0));
+    for (const rules of [
+      [partial],
+      [selectedFile("Lab/.kbignore"), selectedFile("Lab/.KBIGNORE")],
+      [selectedFile("Lab/.kbignore/other.md")]
+    ]) {
+      input.files = [good, ...rules];
+      await expect(loadBrowserDirectoryVault(win)).rejects.toThrow(".kbignore");
+    }
+    expect(good.arrayBuffer).not.toHaveBeenCalled();
   });
 
   it("accepts multiple Markdown files without directory support and never merges separate roots", async () => {
@@ -334,11 +450,15 @@ describe("local file snapshots", () => {
     input.files = [blocked];
     await expect(loadBrowserDirectoryVault(win)).rejects.toThrow("安全规则");
     expect(blocked.text).not.toHaveBeenCalled();
+    expect(blocked.arrayBuffer).not.toHaveBeenCalled();
 
     const duplicates = [selectedFile("Idea.md"), selectedFile("idea.MD")];
     input.files = duplicates;
     await expect(loadBrowserDirectoryVault(win)).rejects.toThrow("重复");
-    for (const duplicate of duplicates) expect(duplicate.text).not.toHaveBeenCalled();
+    for (const duplicate of duplicates) {
+      expect(duplicate.text).not.toHaveBeenCalled();
+      expect(duplicate.arrayBuffer).not.toHaveBeenCalled();
+    }
   });
 
   it("never reads absolute or mismatched paths or switches to a selection without safe notes", async () => {
@@ -351,6 +471,7 @@ describe("local file snapshots", () => {
       input.files = [note];
       await expect(adapter.openVault()).rejects.toThrow("路径");
       expect(note.text).not.toHaveBeenCalled();
+      expect(note.arrayBuffer).not.toHaveBeenCalled();
     }
     input.files = [selectedFile("Lab/Preview.png"), selectedFile("Lab/Secrets/Plan.md")];
     await expect(adapter.openVault()).rejects.toThrow("Markdown");
@@ -394,7 +515,7 @@ describe("local file snapshots", () => {
     input.click.mockImplementationOnce(() => { throw new Error("Picker failed"); });
     await expect(adapter.openVault()).rejects.toThrow("Picker failed");
     const broken = selectedFile("Lab/Broken.md");
-    broken.text.mockRejectedValueOnce(new Error("Read failed"));
+    broken.arrayBuffer.mockRejectedValueOnce(new Error("Read failed"));
     input.files = [selectedFile("Lab/Good.md"), broken];
     await expect(adapter.openVault()).rejects.toThrow("Read failed");
     replaceState.mockImplementationOnce(() => { throw new Error("History failed"); });
@@ -432,15 +553,15 @@ describe("local file snapshots", () => {
   it("does not let a late snapshot detach a newer writable directory", async () => {
     const latest = directory("Latest");
     const { win, input, showDirectoryPicker } = inputBrowser(latest.root);
-    const pending = deferred<string>();
+    const pending = deferred<ArrayBuffer>();
     const note = selectedFile("Lab/Note.md");
-    note.text.mockReturnValueOnce(pending.promise);
+    note.arrayBuffer.mockReturnValueOnce(pending.promise);
     input.files = [note];
     const adapter = createWebVaultAdapter(win);
     const opening = adapter.openVault();
     Object.assign(win, { showDirectoryPicker });
     await adapter.openVault();
-    pending.resolve("late");
+    pending.resolve(new TextEncoder().encode("late").buffer);
     await expect(opening).rejects.toMatchObject({ name: "AbortError" });
     await adapter.saveCanvasDocument(createEmptyCanvasDocument("Latest"));
     expect(latest.canvas.createWritable).toHaveBeenCalledOnce();
@@ -516,8 +637,10 @@ describe("web vault adapter", () => {
     const { win, location, showDirectoryPicker } = browser(local.root, "?view=graph#topic");
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(publicManifest())
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
       .mockResolvedValueOnce(publicManifest())
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockResolvedValueOnce(new Response("abc"));
     const adapter = createWebVaultAdapter(win, fetchMock);
     const draft = createEmptyCanvasDocument("Research");
@@ -549,6 +672,7 @@ describe("web vault adapter", () => {
     const { win, showDirectoryPicker, replaceState } = browser(directory("Local").root, "?repo=owner/repo");
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(publicManifest())
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockResolvedValueOnce(new Response("abc"));
     const adapter = createWebVaultAdapter(win, fetchMock);
     await expect(adapter.loadInitialVault()).resolves.toMatchObject({ sourceKind: "github-public" });

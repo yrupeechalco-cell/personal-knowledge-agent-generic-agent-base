@@ -19,10 +19,12 @@ function apiFetch(tree: unknown, read: typeof fetch, branch = "main") {
   });
 }
 
-function manifestFetch(files: unknown[], read: typeof fetch, branch = "main") {
-  return vi.fn<typeof fetch>(async (input, init) =>
-    String(input) === MANIFEST ? jsonResponse({ version: 1, branch, files }) : read(input, init)
-  );
+function manifestFetch(files: unknown[], read: typeof fetch, branch = "main", rules?: () => Response) {
+  return vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input) === MANIFEST) return jsonResponse({ version: 1, branch, files });
+    if (String(input) === `${RAW}/${encodeURIComponent(branch)}/.kbignore`) return rules?.() ?? new Response(null, { status: 404 });
+    return read(input, init);
+  });
 }
 
 function notePaths(count: number, size = 1) {
@@ -42,6 +44,133 @@ describe("GitHub public vault source", () => {
     expect(() => parseGitHubRepository("https://user@example.invalid@github.com/owner/repo")).toThrow();
     expect(() => parseGitHubRepository("../repo")).toThrow();
     expect(() => parseGitHubRepository("owner/..")).toThrow();
+  });
+
+  it("only reads a regular root .kbignore at the selected commit before requesting any allowed body", async () => {
+    const rules = "\uFEFF# example\nArchive/\n*.draft.md\nSecrets\nlab/**/x?.md\n**/hide";
+    const paths = ["Archive/A.md", "b.draft.md", "Secrets/c.md", "Lab/一/x𠮷.md", "hide/d.md", "keep.md"];
+    const fetchMock = apiFetch({ tree: [
+      ...paths.map((path) => ({ path, type: "blob", size: 1 })),
+      { path: "nested/.kbignore", type: "blob", size: 2 },
+      { path: ".kbignore", type: "blob", size: new TextEncoder().encode(rules).length, mode: "100644" }
+    ] }, async (url) => new Response(String(url).endsWith("/.kbignore") ? rules : "a"));
+    const vault = await loadPublicGitHubVault("owner/repo", fetchMock);
+    expect(fetchMock.mock.calls.slice(4).map(([url]) => url)).toEqual([
+      `${RAW}/${COMMIT}/.kbignore`, `${RAW}/${COMMIT}/keep.md`
+    ]);
+    expect(vault.files).toEqual([{ path: "keep.md", content: "a" }]);
+    expect(vault.safetyManifest.allowed.map(({ path }) => path)).toEqual(["keep.md"]);
+    expect(vault.safetyManifest.excluded.filter(({ reason }) => reason === ".kbignore").map(({ path }) => path).sort())
+      .toEqual(["Archive/A.md", "Lab/一/x𠮷.md", "b.draft.md", "hide/d.md"]);
+    expect(vault.safetyManifest.excluded).toContainEqual({
+      path: "Secrets/c.md", allowed: false, reason: "sensitive keyword: secret"
+    });
+  });
+
+  it("checks the raw root even when a Markdown-only static manifest does not mention .kbignore", async () => {
+    const fetchMock = manifestFetch(notePaths(2), async () => new Response("a"), COMMIT, () => new Response("note-0.md"));
+    const vault = await loadPublicGitHubVault("owner/repo", fetchMock);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      MANIFEST, `${RAW}/${COMMIT}/.kbignore`, `${RAW}/${COMMIT}/note-1.md`
+    ]);
+    expect(vault.files).toEqual([{ path: "note-1.md", content: "a" }]);
+    expect(vault.safetyManifest.excluded).toEqual([{ path: "note-0.md", allowed: false, reason: ".kbignore" }]);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+      expect(init?.body).toBeUndefined();
+    }
+  });
+
+  it("treats a selected public directory as the vault root without opening siblings or the parent rules", async () => {
+    const address = "https://github.com/owner/repo/tree/main/docs/%E8%AF%BE";
+    const paths = [".kbignore", "other.md", "docs/课/.kbignore", "docs/课/a.md", "docs/课/sub/a.md", "docs/课程/b.md"];
+    const fetchMock = apiFetch({ tree: paths.map((path) => ({ path, size: path.endsWith(".md") ? 1 : 5, type: "blob" })) },
+      async (url) => new Response(String(url).endsWith(".kbignore") ? "/a.md" : "a"));
+    const vault = await loadPublicGitHubVault(address, fetchMock);
+    expect(vault.files).toEqual([{ path: "sub/a.md", content: "a" }]);
+    expect(vault.safetyManifest.excluded).toEqual([{ path: "a.md", allowed: false, reason: ".kbignore" }]);
+    const base = `${RAW}/${COMMIT}/docs/%E8%AF%BE/`;
+    expect(fetchMock.mock.calls.slice(4).map(([url]) => url)).toEqual([base + ".kbignore", base + "sub/a.md"]);
+    expect(githubRepositorySlug(address)).toBe("owner/repo/tree/main/docs/%E8%AF%BE");
+    expect(parseGitHubRepository(githubRepositorySlug(address))).toEqual(parseGitHubRepository(address));
+  });
+
+  it("never widens a selected directory to the whole repository or switches branches", async () => {
+    for (const suffix of ["main/Secrets", "main/.hidden", "main/folder%2F..", "other/docs", "main/missing"]) {
+      const read = vi.fn<typeof fetch>();
+      const fetchMock = apiFetch({ tree: [{ path: "docs/ok.md", type: "blob", size: 1 }] }, read);
+      await expect(loadPublicGitHubVault("owner/repo/tree/" + suffix, fetchMock)).rejects.toThrow();
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
+  it("revalidates paths after removing the selected directory prefix", async () => {
+    const read = vi.fn<typeof fetch>(async () => new Response("a"));
+    const mock = apiFetch({ tree: [{ path: "docs/C:/outside.md", type: "blob", size: 1 }] }, read);
+    await expect(loadPublicGitHubVault("owner/repo/tree/main/docs", mock)).rejects.toThrow("不安全路径");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("uses a selected directory's declared static rules, including their size and presence", async () => {
+    const entries = [
+      { path: "docs/.kbignore", size: 5 }, { path: "docs/A.md", size: 1 },
+      { path: "docs/B.md", size: 1 }, { path: "outside.md", size: 1 }
+    ];
+    const root = `${RAW}/main/docs/`;
+    const repo = "owner/repo/tree/main/docs";
+    for (const response of [new Response(null, { status: 404 }), new Response("A.md")]) {
+      const mock = manifestFetch(entries, async () => response);
+      await expect(loadPublicGitHubVault(repo, mock)).rejects.toThrow(".kbignore");
+      expect(mock.mock.calls.map(([url]) => url)).toEqual([MANIFEST, root + ".kbignore"]);
+    }
+    const mock = manifestFetch(entries, async (url) => new Response(String(url).endsWith(".kbignore") ? "/A.md" : "b"));
+    const vault = await loadPublicGitHubVault(repo, mock);
+    expect(mock.mock.calls.map(([url]) => url)).toEqual([MANIFEST, root + ".kbignore", root + "B.md"]);
+    expect(vault.files).toEqual([{ path: "B.md", content: "b" }]);
+  });
+
+  it("fails closed on unavailable, non-regular, malformed and oversized rules", async () => {
+    const read = vi.fn<typeof fetch>(async () => new Response("a"));
+    for (const response of [
+      new Response("!x"), new Response(new Uint8Array([0xff])), new Response("a\0b"),
+      new Response("#".repeat(65537)), new Response(null, { status: 503 }),
+      new Response("a", { headers: { "content-length": "10" } })
+    ]) {
+      const mock = manifestFetch(notePaths(1), read, "main", () => response);
+      await expect(loadPublicGitHubVault("owner/repo", mock)).rejects.toThrow(".kbignore");
+    }
+    expect(read).not.toHaveBeenCalled();
+    for (const entry of [
+      { type: "blob", mode: "120000", size: 1 }, { type: "tree" }, { type: "blob", size: 65537 },
+      { type: "blob", size: 0 }, { type: "blob", size: 2 }
+    ]) {
+      const mock = apiFetch({ tree: [{ path: ".kbignore", ...entry }, { path: "ok.md", type: "blob", size: 1 }] },
+        async () => entry.size === 0 ? new Response(null, { status: 404 }) : new Response("a"));
+      await expect(loadPublicGitHubVault("owner/repo", mock)).rejects.toThrow(".kbignore");
+      expect(mock.mock.calls.some(([url]) => String(url).endsWith("/ok.md"))).toBe(false);
+    }
+  });
+
+  it("isolates corrupt bodies in order while still rejecting byte count mismatches", async () => {
+    const read = async (url: RequestInfo | URL) => {
+      if (String(url).endsWith("0.md")) return new Response(new Uint8Array([0xff]));
+      if (String(url).endsWith("2.md")) return new Response("\0");
+      return new Response("a");
+    };
+    for (const mock of [
+      apiFetch({ tree: notePaths(4).map((note) => ({ ...note, type: "blob" })) }, read),
+      manifestFetch(notePaths(4), read)
+    ]) {
+      const vault = await loadPublicGitHubVault("owner/repo", mock);
+      expect(vault.files.map(({ path }) => path)).toEqual(["note-1.md", "note-3.md"]);
+      expect(vault.safetyManifest.allowed.map(({ path }) => path)).toEqual(["note-1.md", "note-3.md"]);
+      expect(vault.safetyManifest.excluded).toEqual([
+        { path: "note-0.md", allowed: false, reason: "unreadable" },
+        { path: "note-2.md", allowed: false, reason: "unreadable" }
+      ]);
+    }
+    await expect(loadPublicGitHubVault("owner/repo", manifestFetch(notePaths(1, 2), read))).rejects.toThrow("字节");
   });
 
   it("loads safe Markdown and excludes sensitive paths", async () => {
@@ -119,16 +248,19 @@ describe("GitHub public vault source", () => {
     expect(vault.files).toEqual([{ path: "开始.md", content: "# 开始" }]);
     expect(vault.safetyManifest.excluded.map((item) => item.path)).toContain("密码/账号.md");
     expect(fetchMock.mock.calls.some(([input]) => String(input).startsWith("https://api.github.com"))).toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      MANIFEST, `${RAW}/main/.kbignore`, `${RAW}/main/%E5%BC%80%E5%A7%8B.md`
+    ]);
     expect(fetchMock.mock.calls.every(([, init]) => init?.credentials === "omit")).toBe(true);
     expect(fetchMock.mock.calls[1][1]?.cache).toBe("no-store");
+    expect(fetchMock.mock.calls[2][1]?.cache).toBe("no-store");
   });
 
   it("honors an immutable manifest ref without spending API requests", async () => {
     const fetchMock = manifestFetch(notePaths(2), async () => new Response("a"), COMMIT);
     await loadPublicGitHubVault("owner/repo", fetchMock);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      MANIFEST, `${RAW}/${COMMIT}/note-0.md`, `${RAW}/${COMMIT}/note-1.md`
+      MANIFEST, `${RAW}/${COMMIT}/.kbignore`, `${RAW}/${COMMIT}/note-0.md`, `${RAW}/${COMMIT}/note-1.md`
     ]);
   });
 
@@ -302,7 +434,8 @@ describe("GitHub public vault source", () => {
     await expect(loadPublicGitHubVault("owner/repo", fetchMock)).rejects.toThrow(/note-0.md.*404/);
     expect(pending).toHaveLength(7);
     expect(pending.every((signal) => signal.aborted)).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(9);
+    expect(fetchMock.mock.calls[1][0]).toBe(`${RAW}/main/.kbignore`);
+    expect(fetchMock.mock.calls.slice(2)).toHaveLength(8);
   });
 
   it("honors cancellation before the first request and after a late successful response", async () => {
@@ -313,7 +446,7 @@ describe("GitHub public vault source", () => {
     });
     await expect(loadPublicGitHubVault("owner/repo", fetchMock, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
     await expect(loadPublicGitHubVault("owner/repo", fetchMock, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([MANIFEST, `${RAW}/main/.kbignore`, `${RAW}/main/note-0.md`]);
   });
 
   it("does not relabel cancellation of a manifest stream as invalid JSON", async () => {

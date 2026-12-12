@@ -7,9 +7,10 @@ import {
 } from "@knowledge-agent/core";
 import { readStoredCanvas, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
 import { createEmptyVault, type KnowledgeWorkspaceAdapter, type LoadedVault } from "@knowledge-agent/workspace";
-import type { BrowserFileSystemDirectoryHandle, DirectoryPickerWindow } from "./browserTypes";
+import type { BrowserFileSystemDirectoryHandle, BrowserFileSystemFileHandle, DirectoryPickerWindow } from "./browserTypes";
 import { githubRepositorySlug, loadPublicGitHubVault } from "./githubVaultSource";
 import { createLocalFileInput, pickLocalSnapshot } from "./localFilePicker";
+import { KB_IGNORE, readLocalIgnore, readLocalNote, vaultDecision } from "./vaultText";
 
 const CANVAS_DIRECTORY = ".knowledge-agent";
 const CANVAS_FILE = "canvas.json";
@@ -191,29 +192,32 @@ async function scanDirectory(root: BrowserFileSystemDirectoryHandle) {
   const files: NoteFile[] = [];
   const safetyManifest: SafetyManifest = { allowed: [], excluded: [] };
 
-  async function walkDirectory(directory: BrowserFileSystemDirectoryHandle, prefix: string) {
-    for await (const entry of directory.values()) {
+  type Entry = BrowserFileSystemDirectoryHandle | BrowserFileSystemFileHandle;
+  const entries: Entry[] = [];
+  for await (const entry of root.values()) entries.push(entry);
+  const rules = entries.filter((entry) => entry.name.toLowerCase() === KB_IGNORE);
+  const [rule] = rules;
+  if (rules.length > 1 || rule?.kind === "directory") throw new Error("无效的根目录 .kbignore 文件。");
+  const ignore = await readLocalIgnore(rule?.getFile());
+
+  async function walkDirectory(items: Entry[] | AsyncIterable<Entry>, prefix: string) {
+    for await (const entry of items) {
       if (entry.kind === "file" && !isMarkdownFile(entry.name)) continue;
-      const decision = safetyDecisionForPath(prefix ? `${prefix}/${entry.name}` : entry.name);
+      const decision = vaultDecision(prefix ? `${prefix}/${entry.name}` : entry.name, ignore);
       if (!decision.allowed) {
         safetyManifest.excluded.push(decision);
         continue;
       }
       if (entry.kind === "directory") {
-        await walkDirectory(entry, decision.path);
+        await walkDirectory(entry.values(), decision.path);
         continue;
       }
-      const file = await entry.getFile();
-      files.push({
-        path: decision.path,
-        content: await file.text(),
-        modifiedAt: new Date(file.lastModified).toISOString()
-      });
-      safetyManifest.allowed.push(decision);
+      const note = await readLocalNote(await entry.getFile(), decision, safetyManifest);
+      if (note) files.push(note);
     }
   }
 
-  await walkDirectory(root, "");
+  await walkDirectory(entries, "");
   files.sort((left, right) => left.path.localeCompare(right.path));
   return { files, safetyManifest };
 }
