@@ -1,7 +1,7 @@
 import { buildVaultIndex, type NoteFile } from "@knowledge-agent/core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildKnowledgeRoleModel } from "./knowledgeRoleModel";
-import { buildTagKnowledgeModel, buildTagRootDomain, domainNodeWeight, globalNodeScale, relationLineOpacity } from "./tagKnowledgeModel";
+import { buildTagKnowledgeModel, buildTagRootDomain, domainNodeWeight, globalNodeScale, placeTagLabels, relationLineOpacity } from "./tagKnowledgeModel";
 
 describe("tag knowledge model", () => {
   const files: NoteFile[] = [
@@ -50,5 +50,39 @@ describe("tag knowledge model", () => {
     expect(root.label).toBe("导数");
     expect(root.notePaths).toEqual(expect.arrayContaining(["数学/导数.md", "项目/优化案例.md"]));
     expect(root.contributions.map((item) => item.path)).toEqual(expect.arrayContaining(root.notePaths));
+  });
+
+  it("preserves explicit tags without a word segmenter and counts only participating sources", () => {
+    const index = buildVaultIndex([...files, { path: "Unrelated/Empty.md", content: "# Empty" }]);
+    const segmenter = vi.spyOn(Intl, "Segmenter", "get");
+    try {
+      segmenter.mockReturnValue(undefined as unknown as typeof Intl.Segmenter);
+      const model = buildTagKnowledgeModel(index);
+      expect(model.nodes.find((node) => node.label === "导数")?.documentPaths).toHaveLength(2);
+      expect(model.sourceCount).toBe(2);
+    } finally {
+      segmenter.mockRestore();
+    }
+  });
+
+  it("keeps the scene bounded without dropping searchable tags from the list", () => {
+    const index = buildVaultIndex(Array.from({ length: 90 }, (_, i) => ({
+      path: `S/Doc${i}.md`, content: `---\ntags: [Tag${i}]\n---\n# Doc${i}`
+    })));
+    expect(buildTagKnowledgeModel(index).nodes).toHaveLength(84);
+    expect(buildTagKnowledgeModel(index, "list").nodes).toHaveLength(90);
+  });
+
+  it("places dense labels by priority, avoiding overlays, each other and clipped edges", () => {
+    const candidates = [
+      { id: "low", x: 100, y: 80, width: 148, priority: 0.2 },
+      { id: "focused", x: 100, y: 80, width: 148, priority: Infinity },
+      { id: "offscreen", x: -10, y: 100, width: 70, priority: 1 },
+      { id: "edge", x: 5, y: 130, width: 100, priority: 0.8 }
+    ];
+    const positions = placeTagLabels(candidates, 240, 180, [{ left: 0, top: 0, right: 240, bottom: 70 }]);
+    expect([...positions.keys()]).toEqual(["focused", "edge"]);
+    expect(positions.get("edge")!.x).toBeGreaterThanOrEqual(50);
+    expect(positions.get("edge")!.y - positions.get("focused")!.y).toBeGreaterThanOrEqual(16);
   });
 });

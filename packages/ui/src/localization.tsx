@@ -6,6 +6,13 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "关系列表": "Relationship list",
+  "三维图谱": "3D map",
+  "重试三维图谱": "Retry 3D map",
+  "三维图谱不可用": "3D map unavailable",
+  "搜索标签或来源文章": "Search tags or source articles",
+  "同篇共现": "Same article",
+  "显示更多": "Show more",
   "保存笔记和画布": "Save notes and canvas",
   "另存失败": "Could not save a copy",
   "草稿已变化，请重新选择。": "This draft changed. Select it again.",

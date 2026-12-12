@@ -1,5 +1,5 @@
 import type { KnowledgeTagKind, VaultIndex } from "@knowledge-agent/core";
-import { LayoutGrid, Map as MapIcon, Maximize2, RotateCcw, Sparkles } from "lucide-react";
+import { Box, FileText, LayoutGrid, List, Map as MapIcon, Maximize2, RefreshCw, RotateCcw, Search, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -9,14 +9,18 @@ import {
   buildTagRootDomain,
   domainNodeWeight,
   globalNodeScale,
+  placeTagLabels,
   relationLineOpacity,
+  tagRelationshipRows,
   type KnowledgeViewDomain,
+  type TagLabelRect,
   type TagKnowledgeModel,
   type TagKnowledgeNode
 } from "./tagKnowledgeModel";
-import { buildKnowledgeRoleModel } from "./knowledgeRoleModel";
+import { buildKnowledgeRoleModel, type KnowledgeContribution, type KnowledgeRoleModel } from "./knowledgeRoleModel";
 import { DomainRootMap } from "./KnowledgeRoleMap";
 import type { AppTheme } from "./themeModel";
+import "./tagKnowledgeMap.css";
 
 interface TagKnowledgeMapProps {
   index: VaultIndex;
@@ -34,6 +38,7 @@ interface VisualNode {
   emphasis: number;
   targetEmphasis: number;
   label: HTMLDivElement;
+  labelWidth: number;
 }
 
 interface VisualRelation {
@@ -45,10 +50,17 @@ interface VisualRelation {
 }
 
 interface SceneState {
-  nodes: Map<string, VisualNode>;
   applyDomain(domain: KnowledgeViewDomain): void;
+  measureLabels(): void;
   fitCamera(): void;
   resetCamera(): void;
+}
+
+type MapView = "scene" | "list" | "unavailable";
+
+interface CameraPose {
+  position: THREE.Vector3;
+  target: THREE.Vector3;
 }
 
 const DOMAIN_OPTIONS: Array<{ value: KnowledgeViewDomain; label: string }> = [
@@ -66,9 +78,11 @@ const TAG_COLORS: Record<KnowledgeTagKind, number> = {
 };
 
 export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapProps) {
-  const { runtime, t } = useLocalization();
-  const model = useMemo(() => buildTagKnowledgeModel(index), [index]);
-  const roleModel = useMemo(() => buildKnowledgeRoleModel(index), [index]);
+  const { locale, t } = useLocalization();
+  const [view, setView] = useState<MapView>("scene");
+  const [query, setQuery] = useState("");
+  const inList = view !== "scene";
+  const model = useMemo(() => buildTagKnowledgeModel(index, inList ? "list" : "scene"), [index, inList]);
   const [domain, setDomain] = useState<KnowledgeViewDomain>("classification");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -77,26 +91,76 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
   const labelLayerRef = useRef<HTMLDivElement>(null);
   const minimapRef = useRef<HTMLCanvasElement>(null);
   const sceneStateRef = useRef<SceneState | null>(null);
+  const cameras = useRef(new Map<KnowledgeViewDomain, CameraPose>());
   const domainRef = useRef(domain);
   const showMinimapRef = useRef(showMinimap);
   domainRef.current = domain;
   showMinimapRef.current = showMinimap;
   const selected = model.nodes.find((node) => node.id === selectedId) ?? null;
-  const selectedDomain = useMemo(() => selected ? buildTagRootDomain(selected, roleModel) : null, [roleModel, selected]);
+  const needsRoles = (inList && model.nodes.length > 0) || Boolean(selected);
+  const roleModel = useMemo(() => needsRoles ? buildKnowledgeRoleModel(index) : null, [index, needsRoles]);
+  const selectedDomain = useMemo(() => selected && roleModel ? buildTagRootDomain(selected, roleModel) : null, [roleModel, selected]);
   const hovered = model.nodes.find((node) => node.id === hoveredId) ?? null;
+
+  useEffect(() => {
+    if (!selected && selectedId) setSelectedId(null);
+    if (!model.nodes.length) cameras.current.clear();
+  }, [model, selected, selectedId]);
 
   useEffect(() => {
     sceneStateRef.current?.applyDomain(domain);
   }, [domain]);
 
   useEffect(() => {
-    if (selectedId || !sceneHostRef.current || !labelLayerRef.current || model.nodes.length === 0) return;
-    const host = sceneHostRef.current;
-    const labelLayer = labelLayerRef.current;
+    sceneStateRef.current?.measureLabels();
+  }, [domain, hovered, locale, showMinimap]);
+
+  useEffect(() => {
+    if (inList || selected || !sceneHostRef.current || !labelLayerRef.current || !model.nodes.length) return;
+    setHoveredId(null);
+    const dispose: Array<() => void> = [];
+    let stopped = false;
+    function unavailable() {
+      if (stopped) return;
+      stopped = true;
+      setHoveredId(null);
+      setView("unavailable");
+    }
+    try {
+      mountScene(sceneHostRef.current, labelLayerRef.current, (release) => dispose.push(release), unavailable);
+    } catch {
+      unavailable();
+    }
+    return () => {
+      stopped = true;
+      sceneStateRef.current = null;
+      for (const release of dispose.reverse()) {
+        try {
+          release();
+        } catch {
+          // A lost context can also throw during disposal. Still release the remaining resources.
+        }
+      }
+    };
+  }, [inList, model, selected, theme]);
+
+  function mountScene(
+    host: HTMLDivElement,
+    labelLayer: HTMLDivElement,
+    onDispose: (release: () => void) => void,
+    unavailable: () => void
+  ) {
     labelLayer.replaceChildren();
+    onDispose(() => labelLayer.replaceChildren());
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(44, 1, 0.1, 180);
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+    onDispose(() => renderer.dispose());
+    renderer.domElement.addEventListener("webglcontextlost", unavailable);
+    onDispose(() => {
+      renderer.domElement.removeEventListener("webglcontextlost", unavailable);
+      renderer.domElement.remove();
+    });
     const lightTheme = theme === "light";
     renderer.setClearColor(lightTheme ? 0xfafafd : 0x1e1e1e, 1);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.7));
@@ -104,9 +168,9 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     host.appendChild(renderer.domElement);
 
     const radius = mapRadius(model.nodes.length);
-    const initialCameraPosition = new THREE.Vector3(radius * 0.62, radius * 0.32, radius * 3.15);
-    camera.position.copy(initialCameraPosition);
+    camera.position.set(radius * 0.62, radius * 0.32, radius * 3.15);
     const controls = new OrbitControls(camera, renderer.domElement);
+    onDispose(() => controls.dispose());
     controls.enableDamping = true;
     controls.dampingFactor = 0.075;
     controls.rotateSpeed = 0.46;
@@ -126,12 +190,26 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     const group = new THREE.Group();
     scene.add(group);
     const washTexture = createWashTexture();
+    onDispose(() => washTexture.dispose());
     const rimTexture = createRimTexture();
+    onDispose(() => rimTexture.dispose());
     const coreTexture = createCoreTexture();
+    onDispose(() => coreTexture.dispose());
+    onDispose(() => {
+      group.traverse((object) => {
+        if (object instanceof THREE.Line) {
+          object.geometry.dispose();
+          object.material.dispose();
+        } else if (object instanceof THREE.Sprite) {
+          object.material.dispose();
+        }
+      });
+    });
     const visualNodes = new Map<string, VisualNode>();
     const modelNodesById = new Map(model.nodes.map((node) => [node.id, node]));
-    const initialPositions = domainPositions(model, domain);
-    let visibleLabelIds = rankedLabelIds(model, domain, host.clientWidth);
+    let activeDomain = domainRef.current;
+    const initialPositions = domainPositions(model, activeDomain);
+    let overlays: TagLabelRect[] = [];
 
     for (const node of model.nodes) {
       const color = new THREE.Color(TAG_COLORS[node.kind]).multiplyScalar(lightTheme ? 0.72 : 0.6);
@@ -166,8 +244,8 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       label.textContent = node.label;
       labelLayer.appendChild(label);
       const targetScale = globalNodeScale(node);
-      const emphasis = domainNodeWeight(node, domain);
-      const visual = { root, wash, rim, core, target: root.position.clone(), targetScale, emphasis, targetEmphasis: emphasis, label };
+      const emphasis = domainNodeWeight(node, activeDomain);
+      const visual = { root, wash, rim, core, target: root.position.clone(), targetScale, emphasis, targetEmphasis: emphasis, label, labelWidth: 0 };
       setVisualNodeScale(visual, targetScale);
       visualNodes.set(node.id, visual);
     }
@@ -202,8 +280,9 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+    const targets = [...visualNodes.values()].flatMap((node) => [node.wash, node.rim, node.core]);
     let focusedId: string | null = null;
-    let pointerStart = { x: 0, y: 0 };
+    let pointerStart: { x: number; y: number; id: number } | null = null;
     let cameraWasAdjusted = false;
 
     function nodeAt(clientX: number, clientY: number): string | null {
@@ -211,7 +290,6 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       pointer.x = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
       pointer.y = -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const targets = [...visualNodes.values()].flatMap((node) => [node.wash, node.rim, node.core]);
       const hit = raycaster.intersectObjects(targets, false)[0];
       return (hit?.object.userData.id as string | undefined) ?? null;
     }
@@ -238,11 +316,13 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     }
 
     function onPointerDown(event: PointerEvent) {
-      pointerStart = { x: event.clientX, y: event.clientY };
+      pointerStart = event.isPrimary === false || event.button !== 0 ? null : { x: event.clientX, y: event.clientY, id: event.pointerId };
     }
 
     function onPointerUp(event: PointerEvent) {
+      if (!pointerStart || pointerStart.id !== event.pointerId) return;
       const moved = Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 5;
+      pointerStart = null;
       if (!moved) {
         const nextId = nodeAt(event.clientX, event.clientY);
         if (nextId) {
@@ -252,17 +332,65 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       }
     }
 
-    renderer.domElement.addEventListener("pointermove", onPointerMove);
-    renderer.domElement.addEventListener("pointerdown", onPointerDown);
-    renderer.domElement.addEventListener("pointerup", onPointerUp);
-    renderer.domElement.addEventListener("pointerleave", () => focus(null));
-    controls.addEventListener("start", () => {
+    const events = new AbortController();
+    onDispose(() => events.abort());
+    const { signal } = events;
+    renderer.domElement.addEventListener("pointermove", onPointerMove, { signal });
+    renderer.domElement.addEventListener("pointerdown", onPointerDown, { signal });
+    renderer.domElement.addEventListener("pointerup", onPointerUp, { signal });
+    renderer.domElement.addEventListener("pointerleave", () => focus(null), { signal });
+    renderer.domElement.addEventListener("pointercancel", () => { pointerStart = null; }, { signal });
+    function markAdjusted() {
       cameraWasAdjusted = true;
-    });
+    }
+    controls.addEventListener("start", markAdjusted);
+    onDispose(() => controls.removeEventListener("start", markAdjusted));
+
+    function rememberCamera() {
+      if (cameraWasAdjusted) {
+        cameras.current.set(activeDomain, { position: camera.position.clone(), target: controls.target.clone() });
+      }
+    }
+    onDispose(rememberCamera);
+
+    function restoreCamera() {
+      // Flush any remaining orbit inertia before applying a different domain's pose.
+      controls.enableDamping = false;
+      controls.update();
+      const saved = cameras.current.get(activeDomain);
+      cameraWasAdjusted = Boolean(saved);
+      if (saved) {
+        controls.target.copy(saved.target);
+        camera.position.copy(saved.position);
+      } else {
+        const halfFov = THREE.MathUtils.degToRad(camera.fov * 0.5);
+        const aspect = Math.max(camera.aspect, 0.1);
+        const verticalFit = radius / Math.sin(halfFov);
+        controls.target.set(0, 0, 0);
+        camera.position.set(radius * 0.62, radius * 0.32, verticalFit * 0.94 / Math.min(1, aspect));
+        camera.lookAt(controls.target);
+        // The application layout can extend beyond the nominal map radius on one side.
+        const inverse = camera.quaternion.clone().invert();
+        const point = new THREE.Vector3();
+        const slope = Math.tan(halfFov) * 0.92;
+        let distance = camera.position.length();
+        for (const { target } of visualNodes.values()) {
+          point.copy(target).applyQuaternion(inverse);
+          const extent = Math.max(Math.abs(point.x) / aspect, Math.abs(point.y));
+          distance = Math.max(distance, point.z + extent / slope);
+        }
+        camera.position.setLength(distance);
+      }
+      controls.update();
+      controls.enableDamping = true;
+    }
 
     function applyDomain(nextDomain: KnowledgeViewDomain) {
+      if (activeDomain === nextDomain) return;
+      rememberCamera();
+      activeDomain = nextDomain;
+      focus(null);
       const positions = domainPositions(model, nextDomain);
-      visibleLabelIds = rankedLabelIds(model, nextDomain, host.clientWidth);
       for (const node of model.nodes) {
         const visual = visualNodes.get(node.id);
         if (!visual) continue;
@@ -270,6 +398,7 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
         visual.targetScale = globalNodeScale(node);
         visual.targetEmphasis = domainNodeWeight(node, nextDomain);
       }
+      restoreCamera();
     }
 
     function fitCamera() {
@@ -277,8 +406,8 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       if (points.length === 0) return;
       const sphere = new THREE.Box3().setFromPoints(points).getBoundingSphere(new THREE.Sphere());
       const verticalDistance = sphere.radius / Math.max(Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)), 0.1);
-      const horizontalDistance = verticalDistance / Math.max(camera.aspect, 0.62);
-      const distance = Math.max(verticalDistance, horizontalDistance) * 1.22;
+      const horizontalDistance = verticalDistance / Math.max(camera.aspect, 0.1);
+      const distance = Math.max(controls.minDistance, Math.max(verticalDistance, horizontalDistance) * 1.22);
       const direction = camera.position.clone().sub(controls.target);
       if (direction.lengthSq() < 0.001) direction.set(0.35, 0.2, 1);
       direction.normalize();
@@ -289,35 +418,57 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
     }
 
     function resetCamera() {
-      controls.target.set(0, 0, 0);
-      camera.position.copy(initialCameraPosition);
-      cameraWasAdjusted = false;
-      controls.update();
+      cameras.current.delete(activeDomain);
+      restoreCamera();
     }
 
-    sceneStateRef.current = { nodes: visualNodes, applyDomain, fitCamera, resetCamera };
+    function measureLabels() {
+      const rect = host.getBoundingClientRect();
+      for (const visual of visualNodes.values()) visual.labelWidth = visual.label.offsetWidth;
+      const panel = host.parentElement;
+      if (!panel) return;
+      const elements = [...panel.querySelectorAll<HTMLElement>("[data-tag-overlay]")];
+      const perspective = panel.parentElement?.querySelector<HTMLElement>(":scope > .graph-perspective-switch");
+      if (perspective) elements.push(perspective);
+      overlays = elements.map((element) => {
+        const bounds = element.getBoundingClientRect();
+        return {
+          left: bounds.left - rect.left - 4, right: bounds.right - rect.left + 4,
+          top: bounds.top - rect.top - 4, bottom: bounds.bottom - rect.top + 4
+        };
+      });
+    }
+
+    sceneStateRef.current = { applyDomain, fitCamera, resetCamera, measureLabels };
 
     function resize() {
       const rect = host.getBoundingClientRect();
       renderer.setSize(Math.max(1, rect.width), Math.max(1, rect.height), false);
       camera.aspect = Math.max(1, rect.width) / Math.max(1, rect.height);
-      const verticalFit = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov * 0.5));
-      const narrowFit = camera.aspect < 1 ? 1 / Math.max(camera.aspect, 0.62) : 1;
-      const fitDistance = verticalFit * 0.94 * narrowFit;
-      if (!cameraWasAdjusted) camera.position.set(radius * 0.62, radius * 0.32, fitDistance);
-      visibleLabelIds = rankedLabelIds(model, domainRef.current, rect.width);
+      controls.maxDistance = radius * 5.6 / Math.min(1, Math.max(camera.aspect, 0.1));
+      camera.far = Math.max(180, controls.maxDistance + radius * 2);
+      if (!cameraWasAdjusted) restoreCamera();
+      measureLabels();
       camera.updateProjectionMatrix();
     }
 
-    const observer = new ResizeObserver(resize);
+    const observer = new ResizeObserver(() => {
+      if (signal.aborted) return;
+      try {
+        resize();
+      } catch {
+        unavailable();
+      }
+    });
+    onDispose(() => observer.disconnect());
     observer.observe(host);
     resize();
     const projected = new THREE.Vector3();
     const cameraSpacePosition = new THREE.Vector3();
     const cameraSpaceTarget = new THREE.Vector3();
     let frame = 0;
-    function animate() {
-      frame = requestAnimationFrame(animate);
+    let ticks = 0;
+    function renderFrame() {
       controls.update();
       camera.updateMatrixWorld();
       cameraSpaceTarget.copy(controls.target).applyMatrix4(camera.matrixWorldInverse);
@@ -353,91 +504,93 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       const rect = renderer.domElement.getBoundingClientRect();
       const labelCandidates: Array<{
         id: string;
-        visual: VisualNode;
+        width: number;
         x: number;
         y: number;
         priority: number;
       }> = [];
       for (const [id, visual] of visualNodes) {
         projected.copy(visual.root.position).project(camera);
+        if (projected.z < -1 || projected.z > 1 || Math.abs(projected.x) > 1 || Math.abs(projected.y) > 1) continue;
         const x = (projected.x * 0.5 + 0.5) * rect.width;
         const y = (-projected.y * 0.5 + 0.5) * rect.height;
-        visual.label.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px)`;
-        if (projected.z < 1 && (focusedId === id || visibleLabelIds.has(id))) {
-          labelCandidates.push({
-            id,
-            visual,
-            x,
-            y,
-            priority: focusedId === id ? Number.POSITIVE_INFINITY : domainNodeWeight(modelNodesById.get(id)!, domainRef.current)
-          });
-        } else {
-          visual.label.style.opacity = "0";
-        }
+        labelCandidates.push({
+          id, x, y, width: visual.labelWidth,
+          priority: focusedId === id ? Infinity : visual.targetEmphasis + (connected?.has(id) ? 2 : 0)
+        });
       }
-      applyCollisionAwareLabels(labelCandidates, rect.width, rect.height, focusedId);
-      if (showMinimapRef.current && frame % 3 === 0 && minimapRef.current) {
+      const placed = placeTagLabels(labelCandidates, rect.width, rect.height, overlays);
+      for (const [id, { label }] of visualNodes) {
+        const point = placed.get(id);
+        label.style.visibility = point ? "visible" : "hidden";
+        if (point) label.style.transform = `translate(-50%, -50%) translate(${point.x}px, ${point.y}px)`;
+      }
+      if (showMinimapRef.current && ticks++ % 3 === 0 && minimapRef.current) {
         drawTagMinimap(minimapRef.current, visualNodes, visualRelations, controls.target, modelNodesById, theme);
       }
     }
-    animate();
 
-    return () => {
-      sceneStateRef.current = null;
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-      controls.dispose();
-      renderer.domElement.removeEventListener("pointermove", onPointerMove);
-      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      renderer.domElement.removeEventListener("pointerup", onPointerUp);
-      scene.traverse((object) => {
-        if (object instanceof THREE.Line) {
-          object.geometry.dispose();
-          object.material.dispose();
-        } else if (object instanceof THREE.Sprite) {
-          object.material.dispose();
-        }
-      });
-      washTexture.dispose();
-      rimTexture.dispose();
-      coreTexture.dispose();
-      renderer.dispose();
-      renderer.domElement.remove();
-      labelLayer.replaceChildren();
-    };
-  }, [model, selectedId, theme]);
+    function animate() {
+      if (signal.aborted) return;
+      try {
+        renderFrame();
+        frame = requestAnimationFrame(animate);
+      } catch {
+        unavailable();
+      }
+    }
+    onDispose(() => cancelAnimationFrame(frame));
+    animate();
+  }
 
   if (model.nodes.length === 0) {
     return (
-      <section className="tag-knowledge-map empty">
+      <section className="tag-knowledge-map empty" aria-label={t("标签知识图谱")}>
         <Sparkles size={18} />
         <strong>{t("标签知识图谱尚未形成")}</strong>
-        <span>{t("先为资料添加标签，或在笔记中使用 Agent 拆解。")}</span>
+        {index.notes.length ? (
+          <>
+            <span>{t("先为资料添加标签，或在笔记中使用 Agent 拆解。")}</span>
+            <UntaggedNotes index={index} onSelectNote={onSelectNote} />
+          </>
+        ) : <span>{t("当前知识库没有可分析的 Markdown 文档。")}</span>}
       </section>
     );
   }
 
-  if (selectedDomain) {
+  if (selectedDomain && roleModel) {
     return (
-      <DomainRootMap
-        domain={selectedDomain}
-        model={roleModel}
-        onBack={() => setSelectedId(null)}
-        onSelectNote={onSelectNote}
-      />
+      <div className="tag-knowledge-map tag-root-view">
+        <DomainRootMap
+          domain={selectedDomain}
+          model={roleModel}
+          onBack={() => setSelectedId(null)}
+          onSelectNote={onSelectNote}
+        />
+        <div className="tag-root-sources tag-list-results">
+          <ArticleButtons articles={selectedDomain.contributions} onSelectNote={onSelectNote} />
+        </div>
+      </div>
     );
   }
 
+  const toggleTitle = t(view === "unavailable" ? "重试三维图谱" : inList ? "三维图谱" : "关系列表");
   return (
-    <section className="tag-knowledge-map" aria-label={t("标签知识图谱")}>
-      <div className="tag-knowledge-scene" ref={sceneHostRef} />
-      <div className="tag-knowledge-label-layer" ref={labelLayerRef} />
-      <header className="tag-knowledge-heading">
+    <section className={`tag-knowledge-map ${inList ? "tag-list-mode" : "tag-scene-mode"}`} aria-label={t("标签知识图谱")}>
+      {!inList && (
+        <>
+          <div className="tag-knowledge-scene" ref={sceneHostRef} />
+          <div className="tag-knowledge-label-layer" ref={labelLayerRef} aria-hidden="true" />
+        </>
+      )}
+      <header className="tag-knowledge-heading" data-tag-overlay>
         <span><Sparkles size={13} /> {t("标签知识图谱")}</span>
         <strong>{t(domainHeading(domain))}</strong>
-        <small>{runtime(`${model.nodes.length} 个标签 · ${model.relations.length} 条本地关系 · ${model.sourceCount} 个来源`)}</small>
+        <small>{locale === "en"
+          ? `${t("标签")}: ${model.nodes.length} · ${t("关系")}: ${model.relations.length} · ${t("来源")}: ${model.sourceCount}`
+          : `${model.nodes.length} 个标签 · ${model.relations.length} 条本地关系 · ${model.sourceCount} 个来源`}</small>
       </header>
-      <div className="knowledge-domain-switch" aria-label={t("知识观察域")} role="tablist">
+      <div className="knowledge-domain-switch" aria-label={t("知识观察域")} role="tablist" data-tag-overlay>
         {DOMAIN_OPTIONS.map((option) => (
           <button
             aria-selected={domain === option.value}
@@ -451,57 +604,199 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
           </button>
         ))}
       </div>
-      <div className="tag-knowledge-camera-tools" aria-label={t("图谱镜头工具")}>
-        <button aria-label={t("适配全部节点")} onClick={() => sceneStateRef.current?.fitCamera()} title={t("适配全部节点")} type="button">
-          <Maximize2 size={14} />
+      <div className="tag-knowledge-camera-tools" aria-label={t("图谱镜头工具")} data-tag-overlay>
+        <button aria-label={toggleTitle} title={toggleTitle} type="button" onClick={() => {
+          setHoveredId(null);
+          setView(inList ? "scene" : "list");
+        }}>
+          {view === "unavailable" ? <RefreshCw size={14} /> : inList ? <Box size={14} /> : <List size={14} />}
         </button>
-        <button aria-label={t("重置镜头")} onClick={() => sceneStateRef.current?.resetCamera()} title={t("重置镜头")} type="button">
-          <RotateCcw size={14} />
-        </button>
-        <button
-          aria-label={t("按知识类型聚类")}
-          className={domain === "classification" ? "active" : ""}
-          onClick={() => {
-            setDomain("classification");
-            sceneStateRef.current?.applyDomain("classification");
-            window.setTimeout(() => sceneStateRef.current?.fitCamera(), 180);
-          }}
-          title={t("按知识类型聚类")}
-          type="button"
-        >
-          <LayoutGrid size={14} />
-        </button>
-        <button
-          aria-label={t(showMinimap ? "隐藏小地图" : "显示小地图")}
-          className={showMinimap ? "active" : ""}
-          onClick={() => setShowMinimap((value) => !value)}
-          title={t(showMinimap ? "隐藏小地图" : "显示小地图")}
-          type="button"
-        >
-          <MapIcon size={14} />
-        </button>
+        {!inList && (
+          <>
+            <button aria-label={t("适配全部节点")} onClick={() => sceneStateRef.current?.fitCamera()} title={t("适配全部节点")} type="button">
+              <Maximize2 size={14} />
+            </button>
+            <button aria-label={t("重置镜头")} onClick={() => sceneStateRef.current?.resetCamera()} title={t("重置镜头")} type="button">
+              <RotateCcw size={14} />
+            </button>
+            <button
+              aria-label={t("按知识类型聚类")}
+              className={domain === "classification" ? "active" : ""}
+              onClick={() => {
+                setDomain("classification");
+                sceneStateRef.current?.applyDomain("classification");
+                sceneStateRef.current?.fitCamera();
+              }}
+              title={t("按知识类型聚类")}
+              type="button"
+            >
+              <LayoutGrid size={14} />
+            </button>
+            <button
+              aria-label={t(showMinimap ? "隐藏小地图" : "显示小地图")}
+              aria-pressed={showMinimap}
+              className={showMinimap ? "active" : ""}
+              onClick={() => setShowMinimap((value) => !value)}
+              title={t(showMinimap ? "隐藏小地图" : "显示小地图")}
+              type="button"
+            >
+              <MapIcon size={14} />
+            </button>
+          </>
+        )}
       </div>
-      {showMinimap ? <canvas aria-label={t("图谱小地图")} className="tag-knowledge-minimap" ref={minimapRef} /> : null}
-      <div className="tag-knowledge-legend">
-        <span><i className="concept" />{t("概念")}</span>
-        <span><i className="method" />{t("方法")}</span>
-        <span><i className="entity" />{t("对象")}</span>
-        <span><i className="evidence" />{t("证据")}</span>
-      </div>
-      {hovered ? (
-        <TagHoverInsight node={hovered} />
-      ) : null}
+      {inList && roleModel ? (
+        <TagRelationshipList
+          model={model}
+          roles={roleModel}
+          domain={domain}
+          unavailable={view === "unavailable"}
+          query={query}
+          onQuery={setQuery}
+          onSelectTag={setSelectedId}
+          onSelectNote={onSelectNote}
+        />
+      ) : (
+        <>
+          {showMinimap ? <canvas aria-label={t("图谱小地图")} className="tag-knowledge-minimap" ref={minimapRef} data-tag-overlay /> : null}
+          <div className="tag-knowledge-legend" data-tag-overlay>
+            <span><i className="concept" />{t("概念")}</span>
+            <span><i className="method" />{t("方法")}</span>
+            <span><i className="entity" />{t("对象")}</span>
+            <span><i className="evidence" />{t("证据")}</span>
+          </div>
+          {hovered ? <TagHoverInsight node={hovered} /> : null}
+        </>
+      )}
     </section>
+  );
+}
+
+type SourceArticle = Pick<KnowledgeContribution, "path" | "title"> & Partial<Pick<KnowledgeContribution, "score">>;
+
+function matchesArticle(article: SourceArticle, needle: string) {
+  return article.title.toLowerCase().includes(needle) || article.path.toLowerCase().includes(needle);
+}
+
+function ArticleButtons({ articles, onSelectNote }: {
+  articles: SourceArticle[];
+  onSelectNote(path: string): void;
+}) {
+  const { t } = useLocalization();
+  const [limit, setLimit] = useState(3);
+  return (
+    <div>
+      {articles.slice(0, limit).map(({ path, title, score }) => (
+        <button className="tag-source" key={path} title={path} onClick={() => onSelectNote(path)} type="button">
+          <FileText size={14} />
+          <span className="tag-source-name">{title}<small>{path}</small></span>
+          {score !== undefined && <span className="tag-source-score">{t("相对贡献")} <b>{Math.round(score * 100)}</b></span>}
+        </button>
+      ))}
+      {limit < articles.length && (
+        <button className="tag-list-more" type="button" onClick={() => setLimit(limit + 20)}>
+          {t("显示更多")} ({articles.length - limit})
+        </button>
+      )}
+    </div>
+  );
+}
+
+function TagSearch({ label, value, onQuery }: { label: string; value: string; onQuery(value: string): void }) {
+  return (
+    <label className="tag-list-search">
+      <Search size={14} />
+      <input aria-label={label} placeholder={label} type="search" value={value} onChange={(event) => onQuery(event.target.value)} />
+    </label>
+  );
+}
+
+function UntaggedNotes({ index, onSelectNote }: Pick<TagKnowledgeMapProps, "index" | "onSelectNote">) {
+  const { t } = useLocalization();
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const notes = index.notes.filter((note) => matchesArticle(note, needle));
+  return (
+    <div className="tag-untagged-notes">
+      <TagSearch label={t("搜索笔记")} value={query} onQuery={setQuery} />
+      <div className="tag-list-results" key={needle}>
+        {notes.length ? <ArticleButtons articles={notes} onSelectNote={onSelectNote} /> : <p role="status">{t("没有匹配结果")}</p>}
+      </div>
+    </div>
+  );
+}
+
+function TagRelationshipList({ model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote }: {
+  model: TagKnowledgeModel;
+  roles: KnowledgeRoleModel;
+  domain: KnowledgeViewDomain;
+  query: string;
+  unavailable: boolean;
+  onQuery(value: string): void;
+  onSelectTag(id: string): void;
+  onSelectNote(path: string): void;
+}) {
+  const { t, runtime } = useLocalization();
+  const [limit, setLimit] = useState(20);
+  const rows = useMemo(() => tagRelationshipRows(model, roles, domain), [model, roles, domain]);
+  const tagsOnly = query.trim().startsWith("#");
+  const needle = query.trim().replace(/^#/, "").toLowerCase();
+  const matches = rows.flatMap((row) => {
+    if (row.node.id.includes(needle)) return [row];
+    if (tagsOnly) return [];
+    if (row.node.dominantSource.toLowerCase().includes(needle)) return [row];
+    const articles = row.articles.filter((article) => matchesArticle(article, needle));
+    return articles.length ? [{ ...row, articles }] : [];
+  });
+
+  return (
+    <div className="tag-list-body">
+      <div className="tag-list-filter">
+        <TagSearch label={t("搜索标签或来源文章")} value={query} onQuery={onQuery} />
+        <span>{t("关系列表")} · {matches.length} / {rows.length}</span>
+        {unavailable && <span role="status">{t("三维图谱不可用")}</span>}
+      </div>
+      <div className="tag-list-results" key={`${domain}:${needle}`}>
+        {matches.length === 0 && <p role="status">{t("没有匹配结果")}</p>}
+        {matches.slice(0, limit).map(({ node, articles, links }) => (
+          <article className="tag-list-row" key={node.id}>
+            <div>
+              <button className="tag-list-tag" title={t("知识根系")} onClick={() => onSelectTag(node.id)} type="button">
+                <i style={{ backgroundColor: `#${TAG_COLORS[node.kind].toString(16)}` }} />
+                {node.label}
+              </button>
+              <div className="tag-list-meta">
+                {t(tagKindLabel(node.kind))} · {node.dominantSource === "根目录" ? t("根目录") : node.dominantSource} · {runtime(`${node.documentPaths.length} 篇`)}
+                {" · "}{domain === "application" ? t("应用") : t("领域影响")} {Math.round((domain === "application" ? node.application : node.weight) * 100)}
+              </div>
+              <div className="tag-list-links">
+                {links.map(({ label, basis }) => (
+                  <button key={label} title={t("筛选此标签")} type="button" onClick={() => onQuery(`#${label}`)}>
+                    #{label} <span>{basis === "explicit-link" ? t("原文双链") : t("同篇共现")}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <ArticleButtons articles={articles} onSelectNote={onSelectNote} />
+          </article>
+        ))}
+        {matches.length > limit && (
+          <button className="tag-list-more" type="button" onClick={() => setLimit(limit + 20)}>
+            {t("显示更多")} ({matches.length - limit})
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
 function TagHoverInsight({ node }: { node: TagKnowledgeNode }) {
   const { runtime, t } = useLocalization();
   return (
-    <aside className="tag-knowledge-insight hover">
+    <aside className="tag-knowledge-insight hover" data-tag-overlay>
       <span>{t(tagKindLabel(node.kind))}</span>
       <strong>{node.label}</strong>
-      <small>{runtime(`${node.documentPaths.length} 篇资料 · ${node.dominantSource}`)}</small>
+      <small>{runtime(`${node.documentPaths.length} 篇`)} · {node.dominantSource === "根目录" ? t("根目录") : node.dominantSource}</small>
     </aside>
   );
 }
@@ -517,45 +812,6 @@ function domainHeading(domain: KnowledgeViewDomain): string {
 
 function tagKindLabel(kind: KnowledgeTagKind): string {
   return ({ concept: "概念", method: "方法", entity: "对象", evidence: "证据" } as Record<KnowledgeTagKind, string>)[kind];
-}
-
-function rankedLabelIds(model: TagKnowledgeModel, domain: KnowledgeViewDomain, width: number): Set<string> {
-  const count = Math.min(model.nodes.length, Math.max(12, Math.min(28, Math.round(width / 34))));
-  return new Set(
-    [...model.nodes]
-      .sort((left, right) => domainNodeWeight(right, domain) - domainNodeWeight(left, domain))
-      .slice(0, count)
-      .map((node) => node.id)
-  );
-}
-
-function applyCollisionAwareLabels(
-  candidates: Array<{ id: string; visual: VisualNode; x: number; y: number; priority: number }>,
-  width: number,
-  height: number,
-  focusedId: string | null
-) {
-  const occupied: Array<{ left: number; right: number; top: number; bottom: number }> = [];
-  candidates.sort((left, right) => right.priority - left.priority);
-  for (const candidate of candidates) {
-    const labelWidth = Math.min(148, Math.max(54, (candidate.visual.label.textContent?.length ?? 0) * 12 + 20));
-    const box = {
-      left: candidate.x - labelWidth / 2,
-      right: candidate.x + labelWidth / 2,
-      top: candidate.y - 2,
-      bottom: candidate.y + 58
-    };
-    const inBounds = box.right > 4 && box.left < width - 4 && box.bottom > 4 && box.top < height - 4;
-    const overlaps = occupied.some((existing) => (
-      box.left < existing.right
-      && box.right > existing.left
-      && box.top < existing.bottom
-      && box.bottom > existing.top
-    ));
-    const visible = inBounds && (candidate.id === focusedId || !overlaps);
-    candidate.visual.label.style.opacity = visible ? "1" : "0";
-    if (visible) occupied.push(box);
-  }
 }
 
 function drawTagMinimap(
