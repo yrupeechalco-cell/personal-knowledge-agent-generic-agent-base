@@ -3859,7 +3859,7 @@ body.resizing-columns {
   justify-content: center;
   padding: 24px;
   position: fixed;
-  z-index: 30;
+  z-index: 100;
 }
 
 .graph-delete-dialog {
@@ -3869,7 +3869,9 @@ body.resizing-columns {
   box-shadow: 0 28px 80px rgb(0 0 0 / 52%);
   color: #dedede;
   max-width: min(440px, 100%);
-  overflow: hidden;
+  max-height: 100%;
+  overflow: auto;
+  overflow-wrap: anywhere;
   padding: 22px;
   position: relative;
   width: 440px;
@@ -3924,13 +3926,21 @@ body.resizing-columns {
 }
 
 .graph-delete-copy span {
-  color: #8c8c8c;
+  color: #aaa;
   display: block;
   font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
+.theme-light .graph-delete-copy span { color: #595967; }
+.obsidian-shell.theme-light .graph-delete-dialog pre {
+  background: #f6f6fa;
+  border-color: #dddde5;
+  color: #43444d;
+}
+.graph-delete-dialog button:focus-visible {
+  outline: 2px solid #a98ce3;
+  outline-offset: 2px;
+}
+.status-line > .icon-button { flex: 0 0 auto; }
 
 .graph-delete-dialog pre {
   background: #191919;
@@ -3949,6 +3959,7 @@ body.resizing-columns {
 
 .graph-delete-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   justify-content: flex-end;
   margin-top: 18px;

@@ -103,7 +103,8 @@ import { prepareMove, type ReviewedMove } from "./movePlan";
 import { MoveReview } from "./MoveReview";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
-import { agentMutationApprovalFor, reportedUsage, requestedTarget } from "./agentRequestModel";
+import { checkDeleteReview, deletionSnapshot } from "./deleteReview";
+import { agentMutationApprovalFor, reportedUsage, requestedTarget, restoreTarget } from "./agentRequestModel";
 import {
   createAgentConversationSession, removeAgentConversationSession, updateConversationById,
   useAgentConversations, type AgentConversationSession, type AgentSessionSnapshot
@@ -299,6 +300,7 @@ export interface WriteChangesResult {
   files?: NoteFile[];
   safetyManifest?: SafetyManifest;
   trashEntries?: TrashEntry[];
+  restoredPath?: string;
 }
 
 export interface ModelConnectionSettings {
@@ -431,9 +433,8 @@ interface NoteClipboard {
 }
 
 interface PendingGraphDelete {
-  paths: string[];
+  notes: NoteFile[];
   title: string;
-  preview: string;
 }
 
 interface TrashAuthorization {
@@ -479,7 +480,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [workspaceTabs, setWorkspaceTabs] = useState<WorkspaceTab[]>([{ id: GRAPH_TAB_ID, mode: "graph" }]);
   const [activeTabId, setActiveTabId] = useState(GRAPH_TAB_ID);
-  const [trashEntries, setTrashEntries] = useState<TrashEntry[]>([]);
+  const [trashEntries, setTrashEntries, trashEntriesRef] = useLiveValue<TrashEntry[]>([]);
+  const trashRequest = useRef(0);
+  const previewRequest = useRef(0);
+  const [removedFromSession, setRemovedFromSession] = useState<NoteFile[]>([]);
   const [trashPreview, setTrashPreview] = useState<TrashEntryPreview | null>(null);
   const [trashPreviewLoadingId, setTrashPreviewLoadingId] = useState<string | null>(null);
   const [trashAuthorizations, setTrashAuthorizations] = useState<Record<string, TrashAuthorization>>({});
@@ -601,12 +605,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const canvasDocumentRef = useRef(canvasDocument);
   const canvasDirtyRef = useRef(false);
   const canvasRevisionRef = useRef(0);
-  const trashEntriesRef = useRef<TrashEntry[]>(trashEntries);
   currentPathRef.current = currentPath;
   sourceKindRef.current = sourceKind;
   sourceNameRef.current = sourceName;
   canvasDocumentRef.current = canvasDocument;
-  trashEntriesRef.current = trashEntries;
   const selectedAgentMode = normalizeAgentMode(modelSettings.agentMode);
   const selectedAgentModel = normalizeAgentModel(modelSettings.model, Boolean(adapter.runModel));
   const selectedAgentProvider = providerForAgentModel(selectedAgentModel);
@@ -656,6 +658,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function createRequestAgent(sessionId: string, message: string, proposals: AgentDiff[]) {
     const revision = sourceRevision.current;
     const approval = agentMutationApprovalFor(message);
+    const restoreSnapshot = trashEntriesRef.current;
+    let restoreUsed = false;
     function checkSource() {
       if (switchingRef.current || revision !== sourceRevision.current) throw new Error(t("知识库已切换，操作已取消。"));
     }
@@ -871,20 +875,17 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         parameters: objectSchema({ path: stringSchema("Original vault-relative Markdown path to restore; optional for the newest trash entry.") }, []),
         async run(input) {
           const { path } = parseAgentToolArguments(input);
-          const requestedPath = normalizePath(String(path ?? "")).toLowerCase();
-          const entry = requestedPath
-            ? trashEntriesRef.current.find((candidate) => normalizePath(candidate.originalPath).toLowerCase() === requestedPath)
-            : trashEntriesRef.current[0];
-          if (!entry) return requestedPath ? `No trash entry found for: ${String(path)}` : "The local trash is empty.";
-
-          if (!approval.restore || !adapter.restoreTrashEntry || sourceKind !== "desktop") return "Restore requires explicit user approval.";
-          const latest = /最近|刚才|上次|刚刚|latest|last/i.test(message) && entry.id === trashEntriesRef.current[0]?.id;
-          const deleted = trashEntriesRef.current.map((item) => ({ path: item.originalPath, content: "" }));
-          if (!latest && !requestedTarget(message, entry.originalPath, "", deleted)) return "Please specify the original file path to restore.";
-          await commitVaultOperation(() => adapter.restoreTrashEntry!(entry.id));
-          openNoteTab(entry.originalPath);
-          setStatus(`Agent 已按本轮用户指令恢复文档：${entry.originalPath}`);
-          return `Restored from the 30-day trash: ${entry.originalPath}`;
+          if (restoreUsed || !approval.restore || !adapter.restoreTrashEntry || sourceKind !== "desktop") {
+            return "Restore requires a separate, explicit request for one note.";
+          }
+          const entry = restoreTarget(message, String(path ?? ""), restoreSnapshot);
+          if (!entry) return "Cannot match this request to one deleted note. Ask the user for the original file path.";
+          restoreUsed = true;
+          const result = await restoreDeletedNote(entry);
+          const restored = result.restoredPath ?? entry.originalPath;
+          openNoteTab(restored);
+          setStatus(t("已从回收站恢复：{path}", { path: restored }));
+          return `Restored from the 30-day trash: ${restored}`;
         }
       },
       {
@@ -908,11 +909,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             setStatus(`Agent 已按本轮用户授权将文档移入回收站：${note.path}`);
             return `Deleted directly to the 30-day trash: ${note.path}. User authorization applies only to this request.`;
           }
-          setGraphDeleteTarget({
-            paths: [note.path],
-            title: leafName(note.path),
-            preview: firstUsefulLines(note.content)
-          });
+          reviewDelete([note], leafName(note.path));
           return `Deletion confirmation opened for: ${note.path}`;
         }
       }
@@ -985,7 +982,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
-      if (event.isComposing || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
+      if (event.isComposing || graphDeleteTarget || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
       if (event.key === "Escape" && drawer && !launcherOpen && !storageOpen && !treeContextMenu && !changesOpen) {
         setDrawer(null);
         return;
@@ -1499,7 +1496,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       const { allowed } = buildSafetyManifest(disk.map((row) => row.path));
       setSourceSafety((current) => ({ ...current, allowed }));
     }
-    if (result.trashEntries) setTrashEntries(result.trashEntries);
+    if (result.trashEntries) {
+      trashRequest.current++;
+      setTrashEntries(result.trashEntries);
+    }
   }
 
   async function writeToVault(changes: DraftChange[], before?: NoteFile[]) {
@@ -1511,7 +1511,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       acceptDiskResult(result, changes, before);
       return result;
     } catch (error) {
-      if (error instanceof PartialWriteError) acceptDiskResult({ message: error.message }, error.completed, before);
+      if (error instanceof PartialWriteError) {
+        acceptDiskResult({ message: error.message }, error.completed, before);
+        const deleted = error.completed.filter((change) => change.kind === "deleted");
+        if (deleted.length) {
+          removeDeletedNotesFromUi(deleted.map((change) => change.path));
+          await refreshTrash();
+        }
+      }
       throw error;
     }
   }
@@ -1548,7 +1555,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   function commitDirectChanges(changes: DraftChange[]) {
     return serializeNotes(async () => {
+      validateDelete(changes);
       await persistDrafts();
+      validateDelete(changes);
       return writeToVault(changes, baseRef.current);
     });
   }
@@ -1570,23 +1579,26 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     });
   }, [trashEntries]);
 
-  useEffect(() => {
-    if (!adapter.listTrashEntries || sourceKind !== "desktop") {
-      setTrashEntries([]);
-      return;
+  async function refreshTrash() {
+    if (!adapter.listTrashEntries || sourceKindRef.current !== "desktop") return;
+    const request = ++trashRequest.current;
+    try {
+      const entries = await adapter.listTrashEntries();
+      if (request === trashRequest.current) setTrashEntries(entries);
+    } catch (error) {
+      if (request === trashRequest.current) setStatus(t("无法刷新回收站：{error}", { error: errorMessage(error) }));
     }
-    let cancelled = false;
-    Promise.resolve(adapter.listTrashEntries())
-      .then((entries) => {
-        if (!cancelled) setTrashEntries(entries);
-      })
-      .catch(() => {
-        if (!cancelled) setTrashEntries([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [adapter, sourceKind, sourceName, loadedSourceId]);
+  }
+
+  useEffect(() => {
+    if (sourceKind !== "desktop") return;
+    void refreshTrash();
+    return () => { trashRequest.current++; };
+  }, [adapter, sourceKind, sourceName, loadedSourceId, centerMode === "trash", changesOpen]);
+
+  useEffect(() => {
+    if (trashPreview && !trashEntries.some((entry) => entry.id === trashPreview.id)) setTrashPreview(null);
+  }, [trashEntries, trashPreview]);
 
   useEffect(() => {
     if (!adapter.watchVault || sourceKind !== "desktop") return;
@@ -1670,7 +1682,13 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       resetConversations();
       setRunningAgentSessionIds(new Set());
     }
-    if (vault.sourceKind !== "desktop") setTrashEntries([]);
+    trashRequest.current++;
+    previewRequest.current++;
+    setTrashEntries([]);
+    setTrashAuthorizations({});
+    setTrashPreviewLoadingId(null);
+    setRestoringTrashId(null);
+    setRemovedFromSession([]);
     setTrashPreview(null);
     setNoteFilter("");
     setSelectedTag("");
@@ -2019,27 +2037,18 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       return;
     }
     if (target.type === "note") {
-      setGraphDeleteTarget({
-        paths: [target.note.path],
-        title: target.note.title || leafName(target.note.path),
-        preview: firstUsefulLines(target.note.content)
-      });
+      reviewDelete([target.note], target.note.title || leafName(target.note.path));
       setTreeContextMenu(null);
       return;
     }
     const folderPath = target.folder.path;
-    const folderNotes = files.filter((file) => isPathInsideFolder(file.path, folderPath));
-    const paths = folderNotes.map((file) => file.path);
-    if (paths.length === 0) {
+    const folderNotes = files.filter((file) => normalizePath(file.path).startsWith(normalizePath(folderPath) + "/"));
+    if (folderNotes.length === 0) {
       setStatus("这个文件夹里没有可删除的文档。");
       setTreeContextMenu(null);
       return;
     }
-    setGraphDeleteTarget({
-      paths,
-      title: `${folderPath}（${paths.length} 篇文档）`,
-      preview: folderNotes.slice(0, 8).map((note) => `- ${note.path}`).join("\n")
-    });
+    reviewDelete(folderNotes, folderPath);
     setTreeContextMenu(null);
   }
 
@@ -3295,6 +3304,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("回收站只属于当前打开的本地桌面知识库。");
       return;
     }
+    if (centerMode === "trash") void refreshTrash();
     setWorkspaceTabs((current) =>
       current.some((tab) => tab.id === TRASH_TAB_ID) ? current : [...current, { id: TRASH_TAB_ID, mode: "trash" }]
     );
@@ -3304,14 +3314,15 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   async function previewTrash(entry: TrashEntry) {
     if (!adapter.previewTrashEntry) return;
+    const request = ++previewRequest.current;
     setTrashPreviewLoadingId(entry.id);
     try {
       const preview = await adapter.previewTrashEntry(entry.id);
-      setTrashPreview(preview);
+      if (request === previewRequest.current && preview.id === entry.id) setTrashPreview(preview);
     } catch (error) {
-      setStatus(error instanceof Error ? `回收站预览失败：${error.message}` : "回收站预览失败。");
+      if (request === previewRequest.current) setStatus(t("回收站预览失败：{error}", { error: errorMessage(error) }));
     } finally {
-      setTrashPreviewLoadingId(null);
+      if (request === previewRequest.current) setTrashPreviewLoadingId(null);
     }
   }
 
@@ -3525,32 +3536,65 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setSelectedGraphPaths([]);
   }
 
-  function deleteNotesFromSession(paths: string[]) {
-    const normalizedPaths = new Set(paths.map((path) => normalizePath(path).toLowerCase()));
-    if (normalizedPaths.size === 0) return;
-    setFiles((current) => current.filter((file) => !normalizedPaths.has(normalizePath(file.path).toLowerCase())));
-    removeDeletedNotesFromUi(paths);
-    setStatus(`已将 ${normalizedPaths.size} 篇文档加入回收站待写回。写回本地后会移入 .knowledge-agent-trash，并保留 30 天。`);
+  function validateDelete(changes: DraftChange[]) {
+    const error = checkDeleteReview(changes, filesRef.current);
+    if (error === "ambiguous") throw new Error(t("路径大小写冲突，删除已取消。"));
+    if (error) throw new Error(t("文档已变化，删除已取消。请重新查看最新内容。"));
   }
 
-  async function deleteConfirmedNotesToTrash(paths: string[]) {
-    const normalizedPaths = new Set(paths.map((path) => normalizePath(path).toLowerCase()));
-    const changes = filesRef.current
-      .filter((file) => normalizedPaths.has(normalizePath(file.path).toLowerCase()))
-      .map((file) => ({ path: file.path, kind: "deleted" as const, before: file.content }));
-    if (changes.length === 0) return;
+  function reviewDelete(notes: NoteFile[], title: string) {
+    if (!notes.length || isReadOnlyContent || switchingRef.current) return;
+    try {
+      validateDelete(deletionSnapshot(notes));
+      setGraphDeleteTarget({ notes, title });
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
 
-    if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) {
-      deleteNotesFromSession(paths);
+  function undoSessionRemoval() {
+    const existing = new Set(filesRef.current.map((note) => note.path.toLowerCase()));
+    if (removedFromSession.some((note) => existing.has(note.path.toLowerCase()))) {
+      setStatus(t("已存在同名文档，无法撤销移除。请先重命名。"));
       return;
     }
+    setFiles((current) => [...current, ...removedFromSession]);
+    setRemovedFromSession([]);
+    setStatus(t("已撤销移除。磁盘文件未改动。"));
+  }
 
+  async function confirmGraphDelete() {
+    if (!graphDeleteTarget || isReadOnlyContent || switchingRef.current) return;
+    const { notes } = graphDeleteTarget;
+    const changes = deletionSnapshot(notes);
+    const paths = notes.map((note) => note.path);
+    setGraphDeleteTarget(null);
     try {
-      const result = await commitDirectChanges(changes);
+      validateDelete(changes);
+      if (sourceKindRef.current !== "desktop" || !adapter.writeChanges) {
+        const removed = new Set(paths);
+        setRemovedFromSession(notes);
+        setFiles((current) => current.filter((file) => !removed.has(file.path)));
+        removeDeletedNotesFromUi(paths);
+        setStatus(t("已从当前会话移除 {count} 篇，磁盘文件未改动。", { count: notes.length }));
+        return;
+      }
+      await commitDirectChanges(changes);
       removeDeletedNotesFromUi(paths);
-      setStatus(`${result.message} 已确认删除的 ${changes.length} 篇文档可以由 Agent 在 30 天内恢复。`);
+      setStatus(t("已移入回收站 {count} 篇，可在 30 天内恢复。", { count: notes.length }));
     } catch (error) {
-      setStatus(error instanceof Error ? `删除失败：${error.message}` : "删除失败，原文件未被修改。");
+      if (error instanceof PartialWriteError) {
+        const completed = error.completed.filter((change) => change.kind === "deleted");
+        if (completed.length) {
+          const remaining = paths.slice(completed.length);
+          setStatus(t("已移入回收站 {count} 篇，未删除 {remaining} 篇。{detail}", {
+            count: completed.length, remaining: remaining.length,
+            detail: [remaining[0], error.message].filter(Boolean).join(": ")
+          }));
+          return;
+        }
+      }
+      setStatus(t("删除未完成：{error}", { error: errorMessage(error) }));
     }
   }
 
@@ -3565,11 +3609,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus(`图谱节点不是可删除的本地文档：${normalized}`);
       return;
     }
-    setGraphDeleteTarget({
-      paths: [note.path],
-      title: note.title || leafName(note.path),
-      preview: firstUsefulLines(note.content)
-    });
+    reviewDelete([note], note.title || leafName(note.path));
   }
 
   function requestGraphDeleteMany(paths: string[]) {
@@ -3584,18 +3624,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       setStatus("没有可删除的已框选文档。");
       return;
     }
-    setGraphDeleteTarget({
-      paths: selectedNotes.map((note) => note.path),
-      title: `已框选 ${selectedNotes.length} 篇文档`,
-      preview: selectedNotes.slice(0, 8).map((note) => `- ${note.path}`).join("\n")
-    });
-  }
-
-  async function confirmGraphDelete() {
-    const target = graphDeleteTarget;
-    if (!target) return;
-    setGraphDeleteTarget(null);
-    await deleteConfirmedNotesToTrash(target.paths);
+    reviewDelete(selectedNotes, t("图谱选区"));
   }
 
   useEffect(() => {
@@ -3722,6 +3751,26 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     );
   }
 
+  async function restoreDeletedNote(entry: TrashEntry) {
+    return commitVaultOperation(async () => {
+      if (!adapter.restoreTrashEntry || !trashEntriesRef.current.some((item) => item.id === entry.id && item.originalPath === entry.originalPath)) {
+        throw new Error(t("该条目已经变化，请刷新回收站。"));
+      }
+      const review = classifyRestore(entry.originalPath, entry.purgeAfterMs);
+      if (review.permission === "blocked") throw new Error(review.reason);
+      try {
+        return await adapter.restoreTrashEntry(entry.id);
+      } catch (error) {
+        if (error instanceof Error && error.name === "TrashRestoreReloadError") {
+          setTrashEntries((entries) => entries.filter((item) => item.id !== entry.id));
+          await refreshTrash();
+          setStatus(error.message);
+        }
+        throw error;
+      }
+    });
+  }
+
   async function restoreAuthorizedTrashEntry(entry: TrashEntry) {
     if (!adapter.restoreTrashEntry) return;
     const authorization = trashAuthorizations[entry.id];
@@ -3735,11 +3784,12 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     }
     setRestoringTrashId(entry.id);
     try {
-      const result = await commitVaultOperation(() => adapter.restoreTrashEntry!(entry.id));
+      const result = await restoreDeletedNote(entry);
       if (trashPreview?.id === entry.id) setTrashPreview(null);
-      setStatus(`${result.message} 原路径：${entry.originalPath}`);
+      setStatus(t("已从回收站恢复：{path}", { path: result.restoredPath ?? entry.originalPath }));
     } catch (error) {
-      setStatus(error instanceof Error ? `回收站恢复失败：${error.message}` : "回收站恢复失败。");
+      setStatus(error instanceof Error && error.name === "TrashRestoreReloadError"
+        ? error.message : t("回收站恢复失败：{error}", { error: errorMessage(error) }));
     } finally {
       setRestoringTrashId(null);
     }
@@ -4176,6 +4226,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       {graphDeleteTarget ? (
         <GraphDeleteConfirmDialog
           target={graphDeleteTarget}
+          local={sourceKind === "desktop" && Boolean(adapter.writeChanges)}
           onCancel={() => setGraphDeleteTarget(null)}
           onConfirm={confirmGraphDelete}
         />
@@ -4273,6 +4324,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         </header>
         <div className="status-line">
           <span title={runtime(status)}>{runtime(status)}</span>
+          {removedFromSession.length > 0 && (
+            <button className="icon-button" onClick={undoSessionRemoval} type="button"
+              aria-label={t("撤销移除")} title={t("撤销移除")}><RotateCcw size={15} /></button>
+          )}
           {centerMode === "canvas" && (canvasNeedsRecovery || sourceKind === "empty") && (
             <div className="canvas-recovery">
               {canvasDirtyRef.current && (
@@ -4556,12 +4611,14 @@ function TreeContextMenuPanel({
 
 interface GraphDeleteConfirmDialogProps {
   target: PendingGraphDelete;
+  local: boolean;
   onCancel(): void;
   onConfirm(): void;
 }
 
-function GraphDeleteConfirmDialog({ target, onCancel, onConfirm }: GraphDeleteConfirmDialogProps) {
-  const { runtime, t } = useLocalization();
+function GraphDeleteConfirmDialog({ target, local, onCancel, onConfirm }: GraphDeleteConfirmDialogProps) {
+  const { t } = useLocalization();
+  const paths = target.notes.map((note) => note.path);
   return (
     <div
       className="graph-delete-overlay"
@@ -4570,7 +4627,19 @@ function GraphDeleteConfirmDialog({ target, onCancel, onConfirm }: GraphDeleteCo
       }}
       role="presentation"
     >
-      <section aria-label={t("确认删除图谱文档")} aria-modal="true" className="graph-delete-dialog" role="dialog">
+      <section aria-label={t("确认删除图谱文档")} aria-modal="true" className="graph-delete-dialog" role="dialog"
+        onKeyDown={(event) => {
+          if (event.key !== "Tab") return;
+          const buttons = event.currentTarget.querySelectorAll("button");
+          const last = buttons[buttons.length - 1];
+          if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            buttons[0].focus();
+          } else if (event.shiftKey && document.activeElement === buttons[0]) {
+            event.preventDefault();
+            last.focus();
+          }
+        }}>
         <button aria-label={t("关闭")} className="graph-delete-close" onClick={onCancel} type="button">
           <X size={14} />
         </button>
@@ -4578,18 +4647,20 @@ function GraphDeleteConfirmDialog({ target, onCancel, onConfirm }: GraphDeleteCo
           <Trash2 size={20} />
         </div>
         <div className="graph-delete-copy">
-          <p>{target.paths.length > 1 ? t("确认移除这些文档？") : t("确认移除这个文档？")}</p>
+          <p>{paths.length > 1 ? t("确认移除这些文档？") : t("确认移除这个文档？")}</p>
           <h2>{target.title}</h2>
-          <span>{target.paths.length > 1 ? runtime(`${target.paths.length} 个已框选路径`) : target.paths[0]}</span>
+          <span>{paths.length > 1 ? t("共 {count} 个文件", { count: paths.length }) : paths[0]}</span>
         </div>
-        <pre>{target.preview}</pre>
-        <p className="graph-delete-note">{t("这一步只会加入回收站待写回；写回本地后会移入 .knowledge-agent-trash，并保留 30 天。")}</p>
+        <pre tabIndex={0}>{paths.length > 1 ? paths.join("\n") : firstUsefulLines(target.notes[0].content)}</pre>
+        <p className="graph-delete-note">{local
+          ? t("确认后立即移入当前知识库的回收站，30 天内可恢复。")
+          : t("只从本次会话移除，磁盘文件不会改变。未下载的草稿可能丢失。")}</p>
         <div className="graph-delete-actions">
-          <button onClick={onCancel} type="button">
+          <button autoFocus onClick={onCancel} type="button">
             {t("取消")}
           </button>
           <button className="danger" onClick={onConfirm} type="button">
-            {t("加入回收站")}
+            {t(local ? "移入回收站" : "从会话移除")}
           </button>
         </div>
       </section>
@@ -5556,12 +5627,12 @@ function demoteMarkdownHeadings(content: string): string {
 }
 
 export function buildDraftChanges(baseFiles: NoteFile[], files: NoteFile[]): DraftChange[] {
-  const baseByPath = new Map(baseFiles.map((file) => [normalizePath(file.path).toLowerCase(), file]));
-  const nextByPath = new Map(files.map((file) => [normalizePath(file.path).toLowerCase(), file]));
+  const baseByPath = new Map(baseFiles.map((file) => [normalizePath(file.path), file]));
+  const nextByPath = new Map(files.map((file) => [normalizePath(file.path), file]));
   const changes: DraftChange[] = [];
 
   for (const file of files) {
-    const key = normalizePath(file.path).toLowerCase();
+    const key = normalizePath(file.path);
     const base = baseByPath.get(key);
     if (!base) {
       changes.push({ path: file.path, kind: "created", after: file.content });
@@ -5573,7 +5644,7 @@ export function buildDraftChanges(baseFiles: NoteFile[], files: NoteFile[]): Dra
   }
 
   for (const file of baseFiles) {
-    const key = normalizePath(file.path).toLowerCase();
+    const key = normalizePath(file.path);
     if (!nextByPath.has(key)) {
       changes.push({ path: file.path, kind: "deleted", before: file.content });
     }

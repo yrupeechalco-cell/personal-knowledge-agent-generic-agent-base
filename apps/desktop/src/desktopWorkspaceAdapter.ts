@@ -36,6 +36,17 @@ interface VaultChangedPayload {
   paths: string[];
 }
 
+class TrashRestoreReloadError extends Error {
+  readonly name = "TrashRestoreReloadError";
+  readonly restoredPath: string;
+
+  constructor(restoredPath: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`文档已恢复至「${restoredPath}」，但刷新失败。请重新加载知识库：${detail}`, { cause });
+    this.restoredPath = restoredPath;
+  }
+}
+
 export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
   let activeVaultPath = "";
   let canvas: { revision: string | null } = { revision: null };
@@ -214,15 +225,20 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
         throw new Error("还没有选择本地 vault，不能恢复回收站文档。");
       }
       const root = activeVaultPath;
-      await invoke("restore_trash_entry", { root, id });
-      const reloaded = await loadVault(root);
-      const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
-      return {
-        message: "已从回收站恢复文档。",
-        files: reloaded.files,
-        safetyManifest: reloaded.safetyManifest,
-        trashEntries
-      };
+      const restoredPath = await invoke<string>("restore_trash_entry", { root, id });
+      try {
+        const reloaded = await loadVault(root);
+        const trashEntries = await invoke<TrashEntry[]>("list_trash_entries", { root });
+        return {
+          message: "已从回收站恢复文档。",
+          restoredPath,
+          files: reloaded.files,
+          safetyManifest: reloaded.safetyManifest,
+          trashEntries
+        };
+      } catch (error) {
+        throw new TrashRestoreReloadError(restoredPath, error);
+      }
     },
     async loadCanvasDocument() {
       if (!activeVaultPath) return null;

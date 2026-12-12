@@ -1,8 +1,9 @@
 //! Desktop commands hold note_write::lock across validation, file moves and index publication.
 use super::vault_files::{checked_file, directories, file_exists, metadata, move_new};
 use super::{
-    ensure_allowed_path, ensure_safe_relative, note_write, now_ms, replace_file_atomic, TrashEntry,
-    TrashIndex, TRASH_DIR, TRASH_FILES_DIR, TRASH_INDEX_FILE, TRASH_RETENTION_MS,
+    ensure_allowed_path, ensure_safe_relative, has_markdown_extension, note_write, now_ms,
+    replace_file_atomic, safe_join, TrashEntry, TrashIndex, TRASH_DIR, TRASH_FILES_DIR,
+    TRASH_INDEX_FILE, TRASH_RETENTION_MS,
 };
 use std::{
     collections::HashSet,
@@ -26,7 +27,7 @@ fn validate_name(name: &str) -> Result<(), String> {
         || name
             .split('/')
             .any(|s| s.is_empty() || s.ends_with(['.', ' ']))
-        || Path::new(name).extension().and_then(|ext| ext.to_str()) != Some("md")
+        || !has_markdown_extension(Path::new(name))
     {
         return Err(format!("无效的笔记路径：{name}"));
     }
@@ -36,9 +37,9 @@ fn validate_name(name: &str) -> Result<(), String> {
 pub(super) fn checked_note_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     let normalized = name.replace('\\', "/");
     validate_name(&normalized)?;
-    let full = root.join(&normalized);
-    file_exists(root, &full)?;
-    note_write::checked_path(root, &normalized)
+    // Check the actual spelling for redirects and non-files before canonicalizing the parent.
+    file_exists(root, &root.join(&normalized))?;
+    safe_join(root, &normalized)
 }
 
 fn sanitize_trash_id(value: &str) -> String {
@@ -279,23 +280,23 @@ fn move_at(
     Ok(entry)
 }
 
-fn unique_restore_path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let stem = name.strip_suffix(".md").ok_or("invalid restore path")?;
+fn unique_restore_path(root: &Path, name: &str) -> Result<(String, PathBuf), String> {
+    let (stem, extension) = name.rsplit_once('.').ok_or("invalid restore path")?;
     for n in 0..=999 {
         let candidate = if n == 0 {
             name.to_owned()
         } else {
-            format!("{stem} restored {n}.md")
+            format!("{stem} restored {n}.{extension}")
         };
         let full = checked_note_path(root, &candidate)?;
         if !file_exists(root, &full)? {
-            return Ok(full);
+            return Ok((candidate, full));
         }
     }
     Err("could not find a non-conflicting restore path".into())
 }
 
-pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<(), String> {
+pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<String, String> {
     let mut snapshot = Snapshot::load(root)?;
     let entries = &mut snapshot.index.entries;
     let position = entries
@@ -304,12 +305,12 @@ pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<(), Str
         .ok_or("trash entry not found or already purged")?;
     let entry = entries.remove(position);
     let (from, _) = payload(root, &entry)?;
-    let to = unique_restore_path(root, &entry.original_path)?;
+    let (restored_path, to) = unique_restore_path(root, &entry.original_path)?;
     directories(root, to.parent().ok_or("invalid restore path")?, true)?;
     let moves = [(from, to)];
     snapshot.commit(root, &moves, None)?;
     cleanup_empty_parents(root, &moves[0].0);
-    Ok(())
+    Ok(restored_path)
 }
 
 pub(super) fn purge_expired_trash(root: &Path) -> Result<(), String> {

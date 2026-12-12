@@ -612,7 +612,7 @@ fn delete_note(root: String, path: String, expected_content: Option<String>) -> 
 }
 
 #[tauri::command]
-fn restore_trash_entry(root: String, id: String) -> Result<(), String> {
+fn restore_trash_entry(root: String, id: String) -> Result<String, String> {
     let root_path = PathBuf::from(root);
     ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
@@ -1005,6 +1005,12 @@ pub fn run() {
         .expect("error while running knowledge agent desktop");
 }
 
+fn has_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
 fn collect_markdown_files(
     root: &Path,
     current: &Path,
@@ -1023,7 +1029,7 @@ fn collect_markdown_files(
         }
         if path.is_dir() {
             collect_markdown_files(root, &path, files)?;
-        } else if path.extension().and_then(|value| value.to_str()) == Some("md") {
+        } else if has_markdown_extension(&path) {
             let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
             let modified_at = entry
                 .metadata()
@@ -1984,10 +1990,7 @@ fn watched_relative_path(root: &Path, path: &Path) -> Option<String> {
         return None;
     }
 
-    let is_markdown = Path::new(&normalized)
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+    let is_markdown = has_markdown_extension(Path::new(&normalized));
     let is_directory = path.is_dir() || Path::new(&normalized).extension().is_none();
     if is_markdown || is_directory {
         Some(normalized)
@@ -2754,6 +2757,14 @@ mod tests {
             loaded[0].content,
             "# Persistent overview\n\n[[Generated/Systems/node-a]]"
         );
+
+        let mixed = "Generated/Systems/Notes.Md";
+        let directory = root.to_string_lossy().to_string();
+        save_note(directory.clone(), mixed.into(), "one".into(), None, Some(true)).unwrap();
+        save_note(directory.clone(), mixed.into(), "two".into(), Some("one".into()), None).unwrap();
+        let rows = load_vault_notes(directory.clone()).unwrap();
+        assert!(rows.iter().any(|note| note.path == mixed && note.content == "two"));
+        assert!(save_note(directory, "wrong.MD.txt".into(), "x".into(), None, None).is_err());
 
         fs::remove_dir_all(&root).expect("test vault should be removed");
     }

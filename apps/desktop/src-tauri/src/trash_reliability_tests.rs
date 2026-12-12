@@ -60,14 +60,74 @@ fn same_millisecond_deletions_and_restore_collisions_keep_all_versions() {
     assert_ne!(first.id, second.id);
     assert_eq!(load_trash_index(root).unwrap().entries.len(), 2);
     fs::write(root.join(NOTE), "current").unwrap();
-    restore_trash_entry_by_id(root, &first.id).unwrap();
-    restore_trash_entry_by_id(root, &second.id).unwrap();
+    assert_eq!(
+        restore_trash_entry_by_id(root, &first.id).unwrap(),
+        "folder/note restored 1.md"
+    );
+    assert_eq!(
+        restore_trash_entry_by_id(root, &second.id).unwrap(),
+        "folder/note restored 2.md"
+    );
     for (name, content) in [
         (NOTE, "current"),
         ("folder/note restored 1.md", "first"),
         ("folder/note restored 2.md", "second"),
     ] {
         assert_eq!(fs::read_to_string(root.join(name)).unwrap(), content);
+    }
+}
+
+#[test]
+fn restore_command_returns_the_collision_path_visible_after_reload() {
+    for (name, expected) in [
+        ("folder/A.md", "folder/A restored 1.md"),
+        ("folder/A.v2.MD", "folder/A.v2 restored 1.MD"),
+    ] {
+        let vault = Vault::new();
+        let root = vault.0.to_str().unwrap();
+        let note = vault.0.join(name);
+        fs::write(&note, "old").unwrap();
+        delete_note(root.into(), name.into(), Some("old".into())).unwrap();
+        let entry = list_trash_entries(root.into()).unwrap().pop().unwrap();
+        fs::write(&note, "current").unwrap();
+
+        let restored = restore_trash_entry(root.into(), entry.id).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+        let files = load_vault_notes(root.into()).unwrap();
+        assert!(files
+            .iter()
+            .any(|f| f.path == expected && f.content == "old"));
+        assert!(files
+            .iter()
+            .any(|f| f.path == name && f.content == "current"));
+        assert!(list_trash_entries(root.into()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn restore_preserves_mixed_case_markdown_without_a_collision() {
+    let vault = Vault::new();
+    let name = "folder/A.Md";
+    let note = vault.0.join(name);
+    fs::write(&note, "old").unwrap();
+    let entry = move_note_to_trash_at(&vault.0, name, &note, DELETED).unwrap();
+    let restored = restore_trash_entry_by_id(&vault.0, &entry.id).unwrap();
+    assert_eq!(restored, name);
+    assert_eq!(fs::read_to_string(note).unwrap(), "old");
+}
+
+#[test]
+fn markdown_case_handling_still_rejects_unsafe_and_non_note_paths() {
+    let vault = Vault::new();
+    for name in [
+        "../A.MD",
+        ".git/A.MD",
+        "folder/private.MD",
+        "folder/A.MD.txt",
+        "folder/A.MD:stream.MD",
+        "folder./A.MD",
+    ] {
+        assert!(trash::checked_note_path(&vault.0, name).is_err(), "{name}");
     }
 }
 

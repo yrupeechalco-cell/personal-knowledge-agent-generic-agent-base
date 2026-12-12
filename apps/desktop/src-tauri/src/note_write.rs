@@ -19,7 +19,7 @@ pub(super) fn checked_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     ensure_allowed_path(path)?;
     ensure_existing_dir(root).map_err(|_| format!("笔记「{path}」所在的知识库不存在或不可用"))?;
     let full = safe_join(root, path)?;
-    if path.contains('\0') || full.extension().and_then(|ext| ext.to_str()) != Some("md") {
+    if path.contains('\0') || !super::has_markdown_extension(&full) {
         return Err(format!("只能写入或删除 Markdown 笔记：{path}"));
     }
     match fs::symlink_metadata(&full) {

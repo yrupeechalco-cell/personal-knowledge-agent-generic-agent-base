@@ -156,6 +156,50 @@ describe("desktop workspace startup", () => {
     });
   });
 
+  it("returns the exact collision path chosen by the restore command", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    const restoredPath = "folder/A restored 2.MD";
+    const files = [
+      { path: "folder/A.MD", content: "current" },
+      { path: "folder/A restored 1.MD", content: "other" },
+      { path: restoredPath, content: "old" }
+    ];
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce(files.slice(0, 2))
+      .mockResolvedValueOnce(restoredPath).mockResolvedValueOnce(files).mockResolvedValueOnce([]);
+    await adapter.loadInitialVault();
+
+    await expect(adapter.restoreTrashEntry!("entry")).resolves.toMatchObject({
+      restoredPath, files, trashEntries: []
+    });
+    expect(invokeMock).toHaveBeenCalledWith("restore_trash_entry", { root: "test", id: "entry" });
+  });
+
+  it.each(["load_vault_notes", "list_trash_entries"])("identifies an already restored note when %s fails", async (command) => {
+    const adapter = createDesktopWorkspaceAdapter();
+    const restoredPath = "folder/A restored 1.md";
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce([])
+      .mockResolvedValueOnce(restoredPath);
+    if (command === "list_trash_entries") invokeMock.mockResolvedValueOnce([]);
+    invokeMock.mockRejectedValueOnce("reload failed");
+    await adapter.loadInitialVault();
+
+    await expect(adapter.restoreTrashEntry!("entry")).rejects.toMatchObject({
+      name: "TrashRestoreReloadError", restoredPath, cause: "reload failed",
+      message: expect.stringContaining(restoredPath)
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith(command, { root: "test" });
+  });
+
+  it("passes through a failed restore command without reloading", async () => {
+    const adapter = createDesktopWorkspaceAdapter();
+    invokeMock.mockResolvedValueOnce({ vaultPath: "test" }).mockResolvedValueOnce([])
+      .mockRejectedValueOnce("restore failed");
+    await adapter.loadInitialVault();
+
+    await expect(adapter.restoreTrashEntry!("entry")).rejects.toBe("restore failed");
+    expect(invokeMock).toHaveBeenLastCalledWith("restore_trash_entry", { root: "test", id: "entry" });
+  });
+
   it("loads the real local Codex connection status", async () => {
     invokeMock.mockResolvedValueOnce({
       available: true,

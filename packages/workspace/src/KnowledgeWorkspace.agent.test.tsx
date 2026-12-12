@@ -310,6 +310,46 @@ describe("independent agent conversations", () => {
     expect(turn).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["撤回刚才对 A.md 的删除", {}, "a"],
+    ["撤销刚才对 A.md 的删除", {}, "a"],
+    ["撤回刚才对 A.md 的删除", { path: "B.md" }, null],
+    ["恢复刚才删除的 Missing.md", {}, null],
+    ["撤回刚才删除的文档", {}, "b"],
+    ["Restore the last deleted note", {}, "b"],
+    ["Restore A.md", { path: "A.md" }, "a"]
+  ] as const)("binds %s to the named trash entry before considering recency (%o)", async (message, args, expected) => {
+    const entries = ["B.md", "A.md"].map((path, i) => ({
+      id: i ? "a" : "b", originalPath: path, trashPath: "trash/" + path,
+      deletedAtMs: Date.now() - 100 - i, purgeAfterMs: Date.now() + 86400000
+    }));
+    const restore = vi.fn(async (id: string) => ({
+      message: "restored", restoredPath: "A restored 1.md", trashEntries: entries.filter((entry) => entry.id !== id),
+      files: [...vault("one").files, { path: "A.md", content: "other" }, { path: "A restored 1.md", content: "original" }]
+    }));
+    const { turn } = await openAgent({ listTrashEntries: () => entries, restoreTrashEntry: restore });
+    turn.mockResolvedValueOnce(tool("app_restore_note", args));
+    send(message);
+    await screen.findByText("completed");
+    if (expected) {
+      expect(restore).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(document.querySelector(".markdown-preview")?.textContent).toContain("original");
+    } else expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("does not let the same request restore two versions of the same note", async () => {
+    const entries = [0, 1].map((i) => ({
+      id: String(i), originalPath: "A.md", trashPath: "trash/" + i,
+      deletedAtMs: Date.now() - 100 - i, purgeAfterMs: Date.now() + 86400000
+    }));
+    const restore = vi.fn(async () => ({ message: "ok", trashEntries: entries.slice(1) }));
+    const { turn } = await openAgent({ listTrashEntries: () => entries, restoreTrashEntry: restore });
+    turn.mockResolvedValueOnce(tool("app_restore_note", {})).mockResolvedValueOnce(tool("app_restore_note", {}));
+    send("撤回刚才删除的文档");
+    await screen.findByText("completed");
+    expect(restore).toHaveBeenCalledExactlyOnceWith("0");
+  });
+
   it("does not extend permission for one named file to an unrelated note", async () => {
     const { turn, write } = await openAgent();
     turn.mockResolvedValueOnce(tool("app_request_delete_note", { path: "Second.md" }));
