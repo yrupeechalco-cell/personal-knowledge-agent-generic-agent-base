@@ -498,6 +498,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [workspaceTabs, setWorkspaceTabs] = useState<WorkspaceTab[]>([{ id: GRAPH_TAB_ID, mode: "graph" }]);
   const [activeTabId, setActiveTabId] = useState(GRAPH_TAB_ID);
+  const [visits, setVisits] = useState({ back: [] as string[], current: GRAPH_TAB_ID, forward: [] as string[] });
+  const focusActiveTab = useRef(false);
   const [trashEntries, setTrashEntries, trashEntriesRef] = useLiveValue<TrashEntry[]>([]);
   const trashRequest = useRef(0);
   const previewRequest = useRef(0);
@@ -1773,6 +1775,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       ? { id: EXPLORER_TAB_ID, mode: "explorer" as const }
       : { id: GRAPH_TAB_ID, mode: "graph" as const };
     setWorkspaceTabs([initialTab]);
+    setVisits({ back: [], current: initialTab.id, forward: [] });
     setActiveTabId(initialTab.id);
     if (!options?.preserveAgentSessions) {
       resetConversations();
@@ -2907,10 +2910,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         openWorkspaceLauncher("search");
         break;
       case "navigate-back":
+        followHistory(-1);
+        break;
       case "previous-tab":
         navigateWorkspaceTabs(-1);
         break;
       case "navigate-forward":
+        followHistory(1);
+        break;
       case "next-tab":
         navigateWorkspaceTabs(1);
         break;
@@ -3448,6 +3455,19 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     if (tab.path) setCurrentPath(tab.path);
   }
 
+  function followHistory(direction: -1 | 1) {
+    const backward = direction === -1;
+    const stack = backward ? visits.back : visits.forward;
+    const target = workspaceTabs.find((tab) => tab.id === stack.at(-1));
+    if (!target) return;
+    setVisits({
+      current: target.id,
+      back: backward ? stack.slice(0, -1) : [...visits.back, activeTabId],
+      forward: backward ? [...visits.forward, activeTabId] : stack.slice(0, -1)
+    });
+    activateTab(target);
+  }
+
   function navigateWorkspaceTabs(direction: -1 | 1) {
     const target = adjacentWorkspaceTab(workspaceTabs, activeTabId, direction);
     if (target) activateTab(target);
@@ -3589,27 +3609,35 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function replacePathInTabs(oldPath: string, nextPath: string) {
     const oldId = tabIdForPath(oldPath);
     const nextId = tabIdForPath(nextPath);
+    remapVisits((id) => id === oldId ? nextId : id);
     setWorkspaceTabs((current) => current.map((tab) => (tab.id === oldId ? { ...tab, id: nextId, path: nextPath } : tab)));
     setActiveTabId((id) => (id === oldId ? nextId : id));
     setCurrentPath((path) => (normalizePath(path).toLowerCase() === normalizePath(oldPath).toLowerCase() ? nextPath : path));
   }
 
+  function remapVisits(relocate: (id: string) => string) {
+    setVisits((past) => ({
+      current: relocate(past.current), back: past.back.map(relocate), forward: past.forward.map(relocate)
+    }));
+  }
+
   function replaceManyPathsInTabs(replacements: Map<string, string>) {
     const normalized = new Map([...replacements].map(([from, to]) => [normalizePath(from).toLowerCase(), to]));
+    const nextId = (id: string) => {
+      const prefix = id.startsWith("slides:") ? "slides:" : "note:";
+      if (!id.startsWith(prefix)) return id;
+      const path = normalized.get(id.slice(prefix.length));
+      return path ? prefix + normalizePath(path).toLowerCase() : id;
+    };
+    remapVisits(nextId);
     setWorkspaceTabs((current) =>
       current.map((tab) => {
         if (!tab.path) return tab;
         const nextPath = normalized.get(normalizePath(tab.path).toLowerCase());
-        return nextPath ? { ...tab, id: tabIdForPath(nextPath), path: nextPath } : tab;
+        return nextPath ? { ...tab, id: nextId(tab.id), path: nextPath } : tab;
       })
     );
-    setActiveTabId((id) => {
-      const notePrefix = "note:";
-      if (!id.startsWith(notePrefix)) return id;
-      const key = id.slice(notePrefix.length);
-      const nextPath = normalized.get(key);
-      return nextPath ? tabIdForPath(nextPath) : id;
-    });
+    setActiveTabId(nextId);
     const relocate = (path: string) => normalized.get(normalizePath(path).toLowerCase()) ?? path;
     setCurrentPath(relocate);
     setRecentNotePaths((paths) => paths.map(relocate));
@@ -3734,8 +3762,47 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     const active = shellRef.current?.querySelector<HTMLElement>(".tabs-scroll .tab.active");
+    if (focusActiveTab.current) {
+      active?.focus({ preventScroll: true });
+      focusActiveTab.current = false;
+    }
     active?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [activeTabId, workspaceTabs.length]);
+
+    // Remain on open pages only: closing or deleting a page prunes its visits.
+    const open = new Set(workspaceTabs.map((tab) => tab.id));
+    setVisits((past) => {
+      const changed = past.current !== activeTabId;
+      const prune = (stack: string[]) => {
+        const clean = stack.filter((id) => open.has(id));
+        while (clean.at(-1) === activeTabId) clean.pop();
+        return clean.slice(-100);
+      };
+      const back = prune(changed ? [...past.back, past.current] : past.back);
+      const forward = changed ? [] : prune(past.forward);
+      return !changed && past.back.length === back.length && past.forward.length === forward.length
+        ? past : { back, current: activeTabId, forward };
+    });
+  }, [activeTabId, workspaceTabs]);
+
+  function onTabKey(event: React.KeyboardEvent<HTMLDivElement>, tab: WorkspaceTab) {
+    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+    const position = workspaceTabs.indexOf(tab);
+    const size = workspaceTabs.length;
+    const target = event.key === "ArrowRight" ? workspaceTabs[(position + 1) % size]
+      : event.key === "ArrowLeft" ? workspaceTabs[(position + size - 1) % size]
+      : event.key === "Home" ? workspaceTabs[0]
+      : event.key === "End" ? workspaceTabs[size - 1]
+      : event.key === "Enter" || event.key === " " ? tab : undefined;
+    if (target) {
+      event.preventDefault();
+      focusActiveTab.current = target.id !== activeTabId;
+      activateTab(target);
+    } else if (event.key === "Delete" && tab.id !== GRAPH_TAB_ID && sourceKind !== "structure") {
+      event.preventDefault();
+      focusActiveTab.current = true;
+      closeTab(tab.id);
+    }
+  }
 
   function startColumnResize(target: "left" | "agent", event: ReactPointerEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -3982,7 +4049,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           </IconButton>
         </div>
         <div className="tab-strip">
-          <div className="tabs-scroll" role="tablist" aria-label="Open workspace tabs">
+          <div className="tabs-scroll" role="tablist" aria-label={t("已打开的工作区标签")}>
             {workspaceTabs.map((tab) => (
               <div
                 aria-selected={tab.id === activeTabId}
@@ -3990,8 +4057,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
                 key={tab.id}
                 onClick={() => activateTab(tab)}
                 role="tab"
-                tabIndex={0}
-                title={tab.path ?? "Graph"}
+                onKeyDown={(event) => onTabKey(event, tab)}
+                tabIndex={tab.id === activeTabId ? 0 : -1}
+                title={tab.path ?? t(tabTitle(tab, index))}
               >
                 {tab.mode === "graph"
                   ? <GitBranch size={13} />
@@ -4007,10 +4075,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
                         ? <Trash2 size={13} />
                       : <BookOpen size={13} />}
                 <span>{t(tabTitle(tab, index))}</span>
-                {tab.path && dirtyPaths.includes(tab.path) ? <b className="tab-dirty" aria-label="Unsaved changes" /> : null}
+                {tab.path && dirtyPaths.includes(tab.path) ? <b className="tab-dirty" aria-label={t("未保存的改动")} /> : null}
                 {tab.id !== GRAPH_TAB_ID && !(sourceKind === "structure" && tab.id === EXPLORER_TAB_ID) ? (
                   <button
-                    aria-label={`Close ${tabTitle(tab, index)}`}
+                    aria-label={t("关闭 {title}", { title: t(tabTitle(tab, index)) })}
+                    tabIndex={-1}
                     className="tab-close"
                     onClick={(event) => {
                       event.stopPropagation();
@@ -4025,7 +4094,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             ))}
           </div>
           <button
-            aria-label="New note tab"
+            aria-label={t("新建笔记标签页")}
             className="tab-plus"
             disabled={isReadOnlyContent}
             onClick={createSessionNote}
@@ -4450,10 +4519,10 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       <main className="workspace">
         <header className="workspace-toolbar">
           <div className="nav-controls">
-            <IconButton label={t("后退")} onClick={() => navigateWorkspaceTabs(-1)}>
+            <IconButton label={t("后退")} disabled={!visits.back.length} onClick={() => followHistory(-1)}>
               <ChevronLeft />
             </IconButton>
-            <IconButton label={t("前进")} onClick={() => navigateWorkspaceTabs(1)}>
+            <IconButton label={t("前进")} disabled={!visits.forward.length} onClick={() => followHistory(1)}>
               <ChevronRight />
             </IconButton>
           </div>
@@ -5367,17 +5436,19 @@ function DraftChangesPanelWithTrash({
 
 function IconButton({
   active,
+  disabled,
   children,
   label,
   onClick
 }: {
   active?: boolean;
+  disabled?: boolean;
   children: React.ReactElement<{ size?: number }>;
   label: string;
   onClick?(): void;
 }) {
   return (
-    <button aria-label={label} className={active ? "icon-button active" : "icon-button"} onClick={onClick} title={label} type="button">
+    <button aria-label={label} disabled={disabled} className={active ? "icon-button active" : "icon-button"} onClick={onClick} title={label} type="button">
       {children}
     </button>
   );
@@ -6036,15 +6107,15 @@ function workspaceCommandItems(
     {
       id: "navigate-back",
       kind: "command",
-      label: t("后退到上一个标签页"),
-      detail: t("在当前打开的工作区标签中向后移动"),
+      label: t("后退到上一处"),
+      detail: t("返回上一次访问的页面"),
       keywords: ["back", "previous", "tab", "后退", "上一个"]
     },
     {
       id: "navigate-forward",
       kind: "command",
-      label: t("前进到下一个标签页"),
-      detail: t("在当前打开的工作区标签中向前移动"),
+      label: t("前进到下一处"),
+      detail: t("回到刚刚离开的页面"),
       keywords: ["forward", "next", "tab", "前进", "下一个"]
     },
     {

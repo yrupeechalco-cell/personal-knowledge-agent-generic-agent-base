@@ -6,6 +6,14 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "已打开的工作区标签": "Open workspace tabs",
+  "未保存的改动": "Unsaved changes",
+  "关闭 {title}": "Close {title}",
+  "新建笔记标签页": "New note tab",
+  "后退到上一处": "Go back",
+  "前进到下一处": "Go forward",
+  "返回上一次访问的页面": "Return to the previously visited page",
+  "回到刚刚离开的页面": "Return to the page you just left",
   "保存冲突 · {count} 篇草稿已暂停写回，请查看改动。": "Save conflict: {count} drafts paused. Review Changes.",
   "请先在改动面板处理保存冲突。": "Resolve the save conflict in Changes first.",
   "确定放弃 {path} 的本地草稿？将重新读取磁盘，磁盘上没有原文时将关闭这篇笔记。": "Discard your local draft for {path}? This will reload the file from disk or close the note if it is no longer available.",

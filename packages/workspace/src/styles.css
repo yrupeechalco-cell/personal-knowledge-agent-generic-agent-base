@@ -347,6 +347,17 @@ body.resizing-columns {
   width: 100%;
 }
 
+.nav-controls .icon-button:disabled {
+  opacity: .4;
+  cursor: default;
+  background: transparent;
+}
+
+.tabs-scroll .tab:focus-visible {
+  outline: 2px solid var(--light-accent, #b69ce7);
+  outline-offset: -2px;
+}
+
 .tabs-scroll::-webkit-scrollbar {
   display: none;
 }

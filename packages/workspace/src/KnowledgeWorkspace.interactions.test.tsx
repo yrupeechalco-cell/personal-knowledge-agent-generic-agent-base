@@ -41,6 +41,50 @@ function createLoadedAdapter(): KnowledgeWorkspaceAdapter {
 }
 
 describe("KnowledgeWorkspace navigation", () => {
+  it("keeps chronological history separate from physical tab order and drops closed pages", async () => {
+    const { container } = render(<KnowledgeWorkspace adapter={createLoadedAdapter()} />);
+    const active = () => container.querySelector(".tabs-scroll .tab.active")?.getAttribute("title");
+    const visit = (path: string) => fireEvent.click(screen.getAllByTitle(path)[0]);
+    const navigation = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+    await screen.findByTitle("A.md");
+    expect(navigation("后退").disabled).toBe(true);
+    visit("A.md");
+    visit("B.md");
+    visit("A.md");
+    fireEvent.click(navigation("后退"));
+    expect(active()).toBe("B.md");
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    expect(active()).toBe("A.md");
+    fireEvent.keyDown(window, { key: "PageUp", ctrlKey: true });
+    expect(container.querySelector(".tabs-scroll .tab.active")?.textContent).toContain("关系图谱");
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    expect(active()).toBe("A.md");
+    visit("B.md");
+    expect(navigation("前进").disabled).toBe(true);
+    fireEvent.click(container.querySelector('.tabs-scroll [title="A.md"] .tab-close')!);
+    fireEvent.click(navigation("后退"));
+    expect(container.querySelector(".tabs-scroll .tab.active")?.textContent).toContain("关系图谱");
+    expect(container.querySelector('.tabs-scroll [title="A.md"]')).toBeNull();
+  });
+
+  it("supports roving keyboard focus and close in the workspace tab strip", async () => {
+    const { container } = render(<KnowledgeWorkspace adapter={createLoadedAdapter()} />);
+    fireEvent.click(await screen.findByTitle("A.md"));
+    fireEvent.click(screen.getAllByTitle("B.md")[0]);
+    const active = () => container.querySelector<HTMLElement>(".tabs-scroll .tab.active")!;
+    expect(container.querySelectorAll('.tabs-scroll [role="tab"][tabindex="0"]')).toHaveLength(1);
+    active().focus();
+    fireEvent.keyDown(active(), { key: "ArrowLeft" });
+    expect(active().title).toBe("A.md");
+    expect(document.activeElement).toBe(active());
+    fireEvent.keyDown(active(), { key: "End" });
+    expect(active().title).toBe("B.md");
+    fireEvent.keyDown(active(), { key: "Delete" });
+    expect(active().title).toBe("A.md");
+    expect(document.activeElement).toBe(active());
+    expect(screen.getByTitle("B.md")).toBeTruthy();
+  });
+
   it("starts with the Agent panel collapsed and opens it only on demand", () => {
     const { container } = render(<KnowledgeWorkspace adapter={createEmptyAdapter()} />);
     const shell = container.querySelector(".obsidian-shell");
