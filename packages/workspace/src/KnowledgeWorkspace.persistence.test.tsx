@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildSafetyManifest } from "@knowledge-agent/core";
-import { DraftChangesPanel, KnowledgeWorkspace, type KnowledgeWorkspaceAdapter, type LoadedVault, type WriteChangesResult } from "./KnowledgeWorkspace";
+import { createRef } from "react";
+import { DraftChangesPanel, KnowledgeWorkspace, type WorkspaceUpdateGuard, type KnowledgeWorkspaceAdapter, type LoadedVault, type WriteChangesResult } from "./KnowledgeWorkspace";
 
 vi.mock("./TagKnowledgeMap", () => ({ TagKnowledgeMap: () => null }));
 
@@ -39,12 +40,13 @@ async function openEditor(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
     },
     ...overrides
   };
-  render(<KnowledgeWorkspace adapter={adapter} />);
+  const guard = createRef<WorkspaceUpdateGuard>();
+  render(<KnowledgeWorkspace adapter={adapter} updateGuard={guard} />);
   fireEvent.click(await screen.findByTitle("A.md"));
   fireEvent.keyDown(window, { key: "e", ctrlKey: true });
   const editor = screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement;
   return {
-    write, open, editor,
+    write, open, editor, guard,
     edit: (value: string) => fireEvent.change(editor, { target: { value } }),
     close: async () => {
       let allowed: boolean | undefined;
@@ -64,6 +66,17 @@ describe("desktop persistence boundaries", () => {
       onClose={vi.fn()} onWrite={vi.fn()} safety={buildSafetyManifest(["A.md"])} writing={false} />);
     expect(screen.getByRole("button", { name: "下载 Markdown" })).toBeTruthy();
     expect(document.querySelector(".draft-warning")).toBeNull();
+  });
+
+  it("drains pending changes before updates and never consents to losing a draft", async () => {
+    const { guard, write, edit } = await openEditor();
+    edit("latest");
+    write.mockRejectedValueOnce("busy");
+    await act(async () => { expect(await guard.current?.prepare()).toBe(false); });
+    expect(write).toHaveBeenCalledOnce();
+    await act(async () => { expect(await guard.current?.prepare()).toBe(true); });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith([{ path: "A.md", kind: "modified", before: "first", after: "latest" }]);
   });
 
   it("saves the last keystroke on close without waiting for debounce", async () => {

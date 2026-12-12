@@ -91,6 +91,8 @@ import {
   lazy,
   Suspense,
   useDeferredValue,
+  useImperativeHandle,
+  type Ref,
   useEffect,
   useCallback,
   useMemo,
@@ -469,7 +471,14 @@ interface ExplorerModel {
   totalNotes: number;
 }
 
-export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAdapter }) {
+export interface WorkspaceUpdateGuard {
+  prepare(): Promise<boolean>;
+}
+
+export function KnowledgeWorkspace({ adapter, updateGuard }: {
+  adapter: KnowledgeWorkspaceAdapter;
+  updateGuard?: Ref<WorkspaceUpdateGuard>;
+}) {
   const { locale, runtime, setLocale, t } = useLocalization();
   const initialVault = useMemo(() => createEmptyVault(), []);
   const [appTheme, setAppTheme] = useState<AppTheme>(() => {
@@ -1025,6 +1034,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   useEffect(() => {
     function handleGlobalShortcut(event: KeyboardEvent) {
+      if (document.querySelector(".desktop-update-layer")) return;
       if (event.isComposing || graphDeleteTarget || appSettingsOpen || switchingRef.current || movePlan || movingRef.current) return;
       if (event.key === "Escape" && drawer && !launcherOpen && !storageOpen && !treeContextMenu && !changesOpen) {
         setDrawer(null);
@@ -1098,6 +1108,25 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   useEffect(() => () => {
     if (canvasSaveTimerRef.current) clearTimeout(canvasSaveTimerRef.current);
   }, []);
+
+  useImperativeHandle(updateGuard, () => ({
+    async prepare() {
+      if (runningAgentSessionIds.size || restoringTrashId || movingRef.current || writingChanges ||
+          tagExtractingPath || agentAttachmentBusySessionId || scanErrorRef.current ||
+          document.querySelector(".article-profile.editing, .tag-cloud-rename, .tag-cloud-editor") ||
+          !beginSourceChange()) return false;
+      try {
+        // Never use the close flow's discard confirmation for an installer.
+        await flushWorkspace();
+        return !hasPendingDrafts();
+      } catch (error) {
+        setStatus(t("保存失败") + ": " + errorMessage(error));
+        return false;
+      } finally {
+        finishSourceChange();
+      }
+    }
+  }));
 
   const closeRef = useRef(prepareToClose);
   closeRef.current = prepareToClose;

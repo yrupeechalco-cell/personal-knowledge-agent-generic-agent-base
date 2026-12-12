@@ -6,6 +6,11 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "正在检查更新…": "Checking for updates…",
+  "已是最新版本": "You’re up to date",
+  "更新已暂停": "Update paused",
+  "请先完成当前操作，保存草稿或处理冲突，再重试。": "Finish the current operation, save drafts or resolve conflicts, then try again.",
+  "预览构建 {commit}": "Preview {commit}",
   "{folder}，{count} 篇笔记": "{folder}, notes: {count}",
   "知识库文件": "Vault files",
   "笔记链接": "Note links",
