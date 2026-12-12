@@ -1,5 +1,8 @@
-import { parseNote } from "./parser";
+import { filterBodyTags, normalizeTagKey, TAG_KEYS, textForTagCloud, uniqueTags } from "./parserTags";
+import { parseFrontmatter } from "./propertiesFrontmatter";
 import type { ParsedNote } from "./types";
+
+export { normalizeTagKey };
 
 export type TagGranularity = 1 | 2 | 3 | 4 | 5;
 export type KnowledgeTagKind = "concept" | "method" | "entity" | "evidence";
@@ -35,7 +38,7 @@ export function buildNoteTagCloud(note: ParsedNote, granularity: TagGranularity)
   for (const heading of note.headings) {
     for (const term of extractTerms(heading)) addScore(scores, term, 2.8, 1, existingKeys.has(normalizeTagKey(term)));
   }
-  for (const term of extractTerms(stripMetadata(note.content))) {
+  for (const term of extractTerms(parseFrontmatter(note.content).body)) {
     addScore(scores, term, 1, 1, existingKeys.has(normalizeTagKey(term)));
   }
 
@@ -63,33 +66,10 @@ export function suggestLocalTags(note: ParsedNote, granularity: TagGranularity):
 
 export function setNoteTags(content: string, tags: string[]): string {
   const nextTags = uniqueTags(tags);
-  const current = parseNote({ path: "note.md", content });
   const nextKeys = new Set(nextTags.map(normalizeTagKey));
-  const removed = current.tags.filter((tag) => !nextKeys.has(normalizeTagKey(tag)));
-  const frontmatterMatch = /^(---\r?\n)([\s\S]*?)(\r?\n---)(\r?\n)?/.exec(content);
-  let body = frontmatterMatch ? content.slice(frontmatterMatch[0].length) : content;
-
-  for (const tag of removed) {
-    const escaped = escapeRegExp(tag);
-    body = body.replace(new RegExp(`(^|\\s)#${escaped}(?=\\s|$|[.,，。!！?？;；])`, "giu"), "$1");
-  }
-
-  const tagLine = `tags: ${JSON.stringify(nextTags)}`;
-  if (!frontmatterMatch) {
-    return nextTags.length > 0 ? `---\n${tagLine}\n---\n${body.replace(/^\r?\n/, "")}` : body;
-  }
-
-  const newline = frontmatterMatch[1].includes("\r\n") ? "\r\n" : "\n";
-  const lines = frontmatterMatch[2].split(/\r?\n/);
-  const tagIndex = lines.findIndex((line) => /^tags\s*:/.test(line));
-  if (tagIndex >= 0) {
-    if (nextTags.length > 0) lines[tagIndex] = tagLine;
-    else lines.splice(tagIndex, 1);
-  } else if (nextTags.length > 0) {
-    lines.push(tagLine);
-  }
-  const frontmatterBody = lines.filter((line, index) => line !== "" || index > 0).join(newline);
-  return `---${newline}${frontmatterBody}${newline}---${newline}${body.replace(/^\r?\n/, "")}`;
+  const { body, update } = parseFrontmatter(content);
+  const nextBody = filterBodyTags(body, nextKeys);
+  return update([{ key: "tags", aliases: TAG_KEYS, value: nextTags.length ? nextTags : null }], nextBody);
 }
 
 export function classifyKnowledgeTag(tag: string): KnowledgeTagKind {
@@ -99,13 +79,8 @@ export function classifyKnowledgeTag(tag: string): KnowledgeTagKind {
   return "concept";
 }
 
-export function normalizeTagKey(tag: string): string {
-  return tag.trim().replace(/^#/, "").replace(/\s+/g, " ").toLocaleLowerCase();
-}
-
 function extractTerms(content: string): string[] {
-  const clean = content
-    .replace(/^---[\s\S]*?---/m, " ")
+  const clean = textForTagCloud(content)
     .replace(/!?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, "$2 $1")
     .replace(/https?:\/\/\S+/g, " ")
     .replace(/[#*_`>()[\]{}:：;；,.，。!?！？“”'\"/\\|+=-]/g, " ");
@@ -127,10 +102,6 @@ function isUsefulTerm(term: string): boolean {
   return /^[\p{L}\p{N}][\p{L}\p{N}_+.-]{1,31}$/u.test(term);
 }
 
-function stripMetadata(content: string): string {
-  return content.replace(/^---[\s\S]*?---\r?\n?/, "").replace(/(^|\s)#[\p{L}\p{N}_/-]+/gu, "$1");
-}
-
 function addScore(
   scores: Map<string, { name: string; score: number; occurrences: number; existing: boolean }>,
   name: string,
@@ -148,23 +119,6 @@ function addScore(
     occurrences: (current?.occurrences ?? 0) + occurrences,
     existing: current?.existing || existing
   });
-}
-
-function uniqueTags(tags: string[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const raw of tags) {
-    const tag = raw.trim().replace(/^#/, "").replace(/[\r\n,[\]]/g, "").slice(0, 64);
-    const key = normalizeTagKey(tag);
-    if (!tag || seen.has(key)) continue;
-    seen.add(key);
-    result.push(tag);
-  }
-  return result;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function round(value: number): number {

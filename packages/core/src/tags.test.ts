@@ -3,6 +3,75 @@ import { parseNote } from "./parser";
 import { buildNoteTagCloud, setNoteTags, suggestLocalTags } from "./tags";
 
 describe("tag cloud", () => {
+  const parse = (content: string) => parseNote({ path: "sample.md", content });
+
+  it("reads legacy keywords and consolidates only top-level tag fields on edit", () => {
+    const other = "other:\r\n  tags: [nested]\r\n  keywords: [keep]\r\naliases:\r\n  - Keep\r\n";
+    const body = "---\r\n\r\n# Title\r\n\r\ntext #old，#new。";
+    const source = "---\r\nTags: # topics\r\n  - '#Old'\r\n  - 设计\r\ntag: new, old\r\nKeywords: 设计；文档\r\n关键字: [分类]\r\n" + other + body;
+    expect(parse(source).tags).toEqual(["Old", "new", "分类", "文档", "设计"]);
+
+    const updated = setNoteTags(source, ["#new", "NEW", "分类"]);
+    expect(updated).toBe('---\r\ntags: ["new","分类"] # topics\r\n' + other + body.replace("#old", ""));
+    expect(parse(updated).tags).toEqual(["new", "分类"]);
+    expect(setNoteTags(updated, ["new", "分类"])).toBe(updated);
+    const cleared = setNoteTags(source, []);
+    expect(parse(cleared).tags).toEqual([]);
+    expect(cleared).toContain(other);
+    expect(cleared).toContain("# topics");
+  });
+
+  it("uses the same token boundaries when finding and removing Markdown tags", () => {
+    const literals = [
+      "# Heading",
+      "CSS #abc #c0ffee #F00a #12345678 and issue #42",
+      "inline ` #remove #inline ` or `` a ` #remove ``",
+      "````js",
+      "```",
+      "#remove #fenced",
+      "````",
+      "~~~",
+      "const color = '#abc'; #tilde #remove",
+      "~~~",
+      "    #indent #remove",
+      "<!-- #hidden #remove -->",
+      "[link](#remove) https://example.org/#remove \\#remove"
+    ].join("\r\n");
+    const source = literals + "\r\n#remove，#保留/主题。 #remove!";
+    expect(parse(source).tags).toEqual(["remove", "保留/主题"]);
+    const updated = setNoteTags(source, ["保留/主题"]);
+    expect(updated.endsWith(literals + "\r\n，#保留/主题。 !")).toBe(true);
+    expect(parse(updated).tags).toEqual(["保留/主题"]);
+    expect(setNoteTags(literals, [])).toBe(literals);
+  });
+
+  it("does not suggest repeated code, colors or metadata as new keywords", () => {
+    const content = [
+      "---", "source: hidden hidden", "---", "# Text `example`",
+      "~~~", "#snippet snippet snippet", "# comment comment", "~~~",
+      "#c0ffee #c0ffee", "[[Calculus]] [[Calculus]]"
+    ].join("\n");
+    const suggestions = suggestLocalTags(parse(content), 5);
+    expect(suggestions).toContain("Calculus");
+    for (const term of ["snippet", "c0ffee", "hidden", "example", "comment"]) expect(suggestions).not.toContain(term);
+  });
+
+  it("preserves structured keyword metadata without blocking edits to a flat tags list", () => {
+    const nested = "keywords:\n  en: [internal]\n  zh: [保留]\n";
+    const source = "---\n" + nested + "tags:\n- before # reason\n# keep\n---\n\ntext #before";
+    expect(parse(source).tags).toEqual(["before"]);
+    const edited = setNoteTags(source, ["after"]);
+    expect(edited).toBe("---\n" + nested + 'tags: ["after"]\n# reason\n# keep\n---\n\ntext ');
+    expect(parse(edited).tags).toEqual(["after"]);
+    const unsupported = "---\ntags: {language: [internal]}\n---\ntext #before";
+    expect(setNoteTags(unsupported, ["after"])).toBe(unsupported);
+  });
+
+  it("leaves an unchanged canonical list and its comments in place", () => {
+    const source = "---\ntags:\n  - tag1 # first\n  - tag2\n---\n# Heading";
+    expect(setNoteTags(source, ["tag1", "tag2"])).toBe(source);
+  });
+
   it("uses granularity to reveal more meaningful concepts", () => {
     const note = parseNote({
       path: "数学/导数.md",

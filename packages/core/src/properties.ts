@@ -1,15 +1,17 @@
+import { parseFrontmatter } from "./propertiesFrontmatter";
+
 export type FrontmatterValue = string | string[] | boolean | number;
 
 export function setNoteProperty(content: string, key: string, value: FrontmatterValue): string {
   const propertyKey = normalizePropertyKey(key);
   if (!propertyKey) return content;
-  return updateFrontmatterLine(content, propertyKey, serializeFrontmatterValue(value));
+  return parseFrontmatter(content).update([{ key: propertyKey, value }]);
 }
 
 export function removeNoteProperty(content: string, key: string): string {
   const propertyKey = normalizePropertyKey(key);
   if (!propertyKey) return content;
-  return updateFrontmatterLine(content, propertyKey, null);
+  return parseFrontmatter(content).update([{ key: propertyKey, value: null }]);
 }
 
 export function parseEditablePropertyValue(value: string, current?: FrontmatterValue): FrontmatterValue {
@@ -35,42 +37,8 @@ export function parseEditablePropertyValue(value: string, current?: FrontmatterV
   return value;
 }
 
-function updateFrontmatterLine(content: string, key: string, serializedValue: string | null): string {
-  const frontmatter = /^(---\r?\n)([\s\S]*?)(\r?\n---)(\r?\n)?/.exec(content);
-  if (!frontmatter) {
-    if (serializedValue === null) return content;
-    return `---\n${key}: ${serializedValue}\n---\n${content.replace(/^\r?\n/, "")}`;
-  }
-
-  const newline = frontmatter[1].includes("\r\n") ? "\r\n" : "\n";
-  const lines = frontmatter[2].split(/\r?\n/);
-  const pattern = new RegExp(`^${escapeRegExp(key)}\\s*:`, "i");
-  const index = lines.findIndex((line) => pattern.test(line));
-  if (index >= 0) {
-    if (serializedValue === null) lines.splice(index, 1);
-    else lines[index] = `${key}: ${serializedValue}`;
-  } else if (serializedValue !== null) {
-    lines.push(`${key}: ${serializedValue}`);
-  }
-
-  const body = content.slice(frontmatter[0].length);
-  const frontmatterBody = lines.filter((line, lineIndex) => line !== "" || lineIndex > 0).join(newline);
-  if (!frontmatterBody.trim()) return body.replace(/^\r?\n/, "");
-  return `---${newline}${frontmatterBody}${newline}---${newline}${body.replace(/^\r?\n/, "")}`;
-}
-
-function serializeFrontmatterValue(value: FrontmatterValue): string {
-  if (Array.isArray(value)) return JSON.stringify(value);
-  if (typeof value === "string") return JSON.stringify(value);
-  return String(value);
-}
-
 function normalizePropertyKey(key: string): string {
   const trimmed = key.trim();
   if (!trimmed || /[\r\n:[\]{}#,]/.test(trimmed)) return "";
   return trimmed;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
