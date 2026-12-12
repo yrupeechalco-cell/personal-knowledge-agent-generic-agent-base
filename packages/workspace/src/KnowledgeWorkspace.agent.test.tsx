@@ -356,6 +356,28 @@ describe("independent agent conversations", () => {
     send("请删除文件 Topic.md");
     await screen.findByText("completed");
     expect(write).not.toHaveBeenCalled();
+    const receipt = document.querySelector(".agent-message.tool")?.textContent;
+    expect(receipt).toContain("未删除");
+    expect(receipt).not.toMatch(/已执行|app_request_delete_note/);
+  });
+
+  it("keeps a real write receipt when the next model response fails", async () => {
+    const { turn, write } = await openAgent();
+    turn.mockResolvedValueOnce(tool("app_create_note", { path: "Fresh.md", content: "# New" }))
+      .mockRejectedValueOnce(new Error("lost connection"));
+    send("请新建 Fresh.md 文件");
+    await screen.findByText(/智能体请求失败：lost connection/, { selector: ".agent-message.assistant *" });
+    expect(document.querySelector(".agent-message.tool")?.textContent).toContain("已写入：Fresh.md");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("does not treat a model's answer as evidence of a file action", async () => {
+    const { turn, write } = await openAgent();
+    turn.mockResolvedValueOnce({ content: "已完成", toolCalls: [] });
+    send("删除笔记 Topic.md");
+    await screen.findByText("已完成");
+    expect(write).not.toHaveBeenCalled();
+    expect(document.querySelector(".agent-message.tool")?.textContent).toContain("没有执行文件操作");
   });
 
   it("never silently applies model-generated replacements and rejects stale text", async () => {

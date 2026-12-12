@@ -171,6 +171,22 @@ const TagKnowledgeMap = lazy(() => import("./TagKnowledgeMap").then((module) => 
 const GRAPH_TAB_ID = "graph-overview";
 const CANVAS_TAB_ID = "knowledge-canvas";
 const EXPLORER_TAB_ID = "vault-explorer";
+const MUTATION_DECLINED: Record<string, string> = {
+  app_create_note: "未创建文档，请检查授权和目标路径。",
+  app_generate_stress_graph: "未生成测试资料，请检查授权和目标路径。",
+  app_request_delete_note: "未删除，请检查指令、文件路径和版本。",
+  app_restore_note: "未恢复，请在回收站核对目标后重试。",
+  app_replace_note: "未生成修改提案，原文未改动。"
+};
+
+const TOOL_LABELS: Record<string, string> = {
+  search_notes: "搜索笔记", read_note: "读取笔记", list_backlinks: "查看反链", list_outlinks: "查看出链",
+  build_graph: "查看关系图谱", suggest_links: "建议链接", summarize_note: "总结当前笔记",
+  create_moc: "生成目录", git_status: "查看 Git 状态", app_open_note: "打开笔记",
+  app_show_graph: "打开关系图谱", app_filter_graph: "筛选图谱", app_filter_notes: "筛选笔记",
+  app_show_explorer: "打开资源查询", app_list_trash: "查看回收站"
+};
+
 const TRASH_TAB_ID = "vault-trash";
 const BASES_TAB_ID = "vault-bases";
 
@@ -656,7 +672,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     description: option.description ? t(option.description) : option.description
   }));
 
-  function createRequestAgent(sessionId: string, message: string, proposals: AgentDiff[]) {
+  function createRequestAgent(sessionId: string, message: string, proposals: AgentDiff[], receipts: string[]) {
     const revision = sourceRevision.current;
     const approval = agentMutationApprovalFor(message);
     const restoreSnapshot = trashEntriesRef.current;
@@ -735,7 +751,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           const directResult = await writeApprovedAgentChanges([{ path: notePath, kind: "created", after: classifiedContent }]);
           if (directResult) {
             openNoteTab(notePath);
-            setStatus(`Agent 已按本轮用户授权直接创建本地文档：${notePath}`);
+            receipts.push(t("已写入：{path}", { path: notePath }));
             return `Created and wrote note directly: ${notePath}. User authorization applies only to this request.`;
           }
           const nextFiles = [...filesRef.current, { path: notePath, content: classifiedContent, modifiedAt: new Date().toISOString() }];
@@ -743,8 +759,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           setFiles(nextFiles);
           markDirty(notePath);
           openNoteTab(notePath);
-          setStatus(`Agent 已创建笔记草稿：${notePath}`);
-          return `Created note: ${notePath}. The desktop vault will save it automatically.`;
+          receipts.push(t("已创建会话草稿：{path}，未写入磁盘。", { path: notePath }));
+          return `Created an in-memory draft: ${notePath}. No file was written.`;
         }
       },
       {
@@ -772,6 +788,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             path: note.path, before: note.content, after: content, permission: "confirm",
             summary: t("修改笔记"), reason: t("请核对全文替换提案。")
           });
+          receipts.push(t("待审核：{path}，原文未改动。", { path: note.path }));
           return "Replacement proposed for review. The note is unchanged until the user applies the diff.";
         }
       },
@@ -807,7 +824,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             setGraphFilter("");
             setCenterMode("graph");
             setActiveTabId(GRAPH_TAB_ID);
-            setStatus(`Agent 已按本轮用户授权直接创建 ${generated.length} 篇图谱测试文档：${resolvedFolder}`);
+            receipts.push(t("已创建 {count} 篇测试文档：{path}", { count: generated.length, path: resolvedFolder }));
             return `已直接写入“${resolvedFolder}”中的 ${generated.length} 篇互相关联 Markdown 文档。`;
           }
           return "A writable desktop vault is required.";
@@ -886,7 +903,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           const result = await restoreDeletedNote(entry);
           const restored = result.restoredPath ?? entry.originalPath;
           openNoteTab(restored);
-          setStatus(t("已从回收站恢复：{path}", { path: restored }));
+          receipts.push(t("已从回收站恢复：{path}", { path: restored }));
           return `Restored from the 30-day trash: ${restored}`;
         }
       },
@@ -908,10 +925,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           const directResult = await writeApprovedAgentChanges([{ path: note.path, kind: "deleted", before: note.content }]);
           if (directResult) {
             removeDeletedNotesFromUi([note.path]);
-            setStatus(`Agent 已按本轮用户授权将文档移入回收站：${note.path}`);
+            receipts.push(t("已移入回收站：{path}", { path: note.path }));
             return `Deleted directly to the 30-day trash: ${note.path}. User authorization applies only to this request.`;
           }
           reviewDelete([note], leafName(note.path));
+          receipts.push(t("待确认：仅从本次会话移除 {path}。", { path: note.path }));
           return `Deletion confirmation opened for: ${note.path}`;
         }
       }
@@ -931,9 +949,13 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       } : undefined,
       tools: appAgentTools.map((tool) => ({
         ...tool,
-        run(input, context) {
+        async run(input, context) {
           checkSource();
-          return tool.run(input, context);
+          const count = receipts.length;
+          const output = await tool.run(input, context);
+          const declined = MUTATION_DECLINED[tool.name];
+          if (declined && count === receipts.length) receipts.push(t(declined));
+          return output;
         }
       }))
     });
@@ -2516,8 +2538,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setAgentSessionRunning(sessionId, true);
     const revision = sourceRevision.current;
     const proposals: AgentDiff[] = [];
+    const receipts: string[] = [];
+    function receiptMessages(): AgentMessage[] {
+      return receipts.length ? [{
+        id: crypto.randomUUID(), role: "tool", content: receipts.join("\n"), createdAt: new Date().toISOString()
+      }] : [];
+    }
     try {
-      const agent = createRequestAgent(sessionId, input, proposals);
+      const agent = createRequestAgent(sessionId, input, proposals, receipts);
       const result = await agent.run(input, {
         currentPath,
         files,
@@ -2528,51 +2556,38 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         attachments: agentAttachments
       });
       if (revision !== sourceRevision.current) return;
+      if (!receipts.length && Object.values(agentMutationApprovalFor(input)).some(Boolean)) {
+        receipts.push(t("本轮没有执行文件操作。"));
+      }
+      const labels = [...new Set(result.toolCalls.map((name) => TOOL_LABELS[name]).filter(Boolean))];
+      if (labels.length) receipts.unshift(t("使用工具：{tools}", {
+        tools: labels.map((label) => t(label)).join(locale === "en" ? ", " : "、")
+      }));
+      const updates = [...receiptMessages(), result.message];
       updateAgentSession(sessionId, (session) => ({
         ...session,
         messages: session.messages.flatMap((message) =>
-          message.id === thinkingMessage.id
-            ? [
-                ...(result.toolCalls.length > 0
-                  ? [
-                      {
-                        id: crypto.randomUUID(),
-                        role: "tool" as const,
-                        content: `已执行 ${result.toolCalls.join("、")}`,
-                        createdAt: new Date().toISOString()
-                      }
-                    ]
-                  : []),
-                result.message
-              ]
-            : [message]
+          message.id === thinkingMessage.id ? updates : [message]
         ),
         diffs: [...proposals, ...result.diffs, ...session.diffs].slice(0, 8)
       }));
-      setStatus(
-        result.toolCalls.length > 0
-          ? `Agent 已执行：${result.toolCalls.join("、")}`
-          : result.diffs.length > 0
-            ? "Agent 已生成 diff 提案，写回磁盘前仍需确认。"
-            : "Agent 已完成。"
-      );
+      setStatus(receipts.at(-1) ?? (result.diffs.length ? t("已生成待审核提案。") : t("已收到回复。")));
     } catch (error) {
       if (revision !== sourceRevision.current) return;
-      const content = t(errorMessage(error));
+      const content = t("智能体请求失败：{error}", { error: t(errorMessage(error)) });
+      if (error instanceof PartialWriteError && error.completed.length) {
+        receipts.push(t("已完成 {count} 项写入，其余操作未完成。", { count: error.completed.length }));
+      }
+      const failed: AgentMessage = {
+        id: crypto.randomUUID(), role: "assistant", content, createdAt: new Date().toISOString()
+      };
+      const updates = [...receiptMessages(), failed];
       updateAgentSession(sessionId, (session) => ({
         ...session,
-        messages: session.messages.map((message) =>
-          message.id === thinkingMessage.id
-            ? {
-                id: crypto.randomUUID(),
-                role: "assistant",
-                content: t("智能体请求失败：{error}", { error: content }),
-                createdAt: new Date().toISOString()
-              }
-            : message
-        )
+        messages: session.messages.flatMap((message) => message.id === thinkingMessage.id ? updates : [message]),
+        diffs: [...proposals, ...session.diffs].slice(0, 8)
       }));
-      setStatus(t("智能体请求失败：{error}", { error: content }));
+      setStatus(content);
     } finally {
       setAgentSessionRunning(sessionId, false);
     }
@@ -5707,7 +5722,9 @@ export function detectInterlinkedVaultRequest(input: string): InterlinkedVaultRe
   const wantsFDrive = /\bf:\\|f盘|f 盘|ｆ盘/i.test(input);
   const wantsLinkedFiles = /互相.*关联|相互.*关联|有关联|关系图谱|测试库|极端.*工况/.test(input);
   const wantsFiles = /文件|文档|笔记|markdown|md\b/i.test(input);
-  if (!wantsFDrive || !wantsLinkedFiles || !wantsFiles || !agentMutationApprovalFor(input).create) return null;
+  const testRequest = /模拟|测试库|测试(?:数据|文件|文档|笔记)|压力测试|极端.*工况|演示资料/.test(input);
+  if (!wantsFDrive || !testRequest || /[a-z]:[\\/][^\\/\s]/i.test(input)) return null;
+  if (!wantsLinkedFiles || !wantsFiles || !agentMutationApprovalFor(input).create) return null;
   const count = parseRequestedCount(input) ?? 30;
   if (count < 1 || count > 200) return null;
   return {

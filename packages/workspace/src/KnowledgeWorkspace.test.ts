@@ -154,7 +154,10 @@ describe("buildStressGraphNotes", () => {
 
 describe("detectInterlinkedVaultRequest", () => {
   it("recognizes a local F drive request for interlinked notes", () => {
-    expect(detectInterlinkedVaultRequest("帮我建立三十个互相有关联的文件，地方放开f盘新建一个文件夹")).toEqual({
+    expect(detectInterlinkedVaultRequest("帮我建立三十个互相有关联的文件，地方放开f盘新建一个文件夹")).toBeNull();
+    expect(detectInterlinkedVaultRequest("给我在 F 盘上新建产品文档和关系图谱")).toBeNull();
+    expect(detectInterlinkedVaultRequest("在 F:\\论文 中创建互相关联的测试文件")).toBeNull();
+    expect(detectInterlinkedVaultRequest("帮我建立三十个互相有关联的测试文件，地方放开f盘新建一个文件夹")).toEqual({
       parentPath: "F:\\",
       folderName: "知识库Agent互联测试库",
       count: 30
