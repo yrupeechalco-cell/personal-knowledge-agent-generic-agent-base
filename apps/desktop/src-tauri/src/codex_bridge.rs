@@ -1,4 +1,4 @@
-use super::{AgentAttachment, ModelRequest, ModelTurnResponse};
+use super::{token_count, AgentAttachment, ModelRequest, ModelTurnResponse, ModelUsage};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -132,33 +132,53 @@ pub(crate) fn codex_completion_blocking(
         }),
         STARTUP_TIMEOUT,
     )?;
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    collect_turn_response(&thread_id, turn, || server.receive(deadline))
+}
+
+fn collect_turn_response(
+    thread_id: &str,
+    turn: PendingResponse,
+    mut receive: impl FnMut() -> Result<Value, String>,
+) -> Result<ModelTurnResponse, String> {
     if turn.response.get("result").is_none() {
         return Err(rpc_error(&turn.response));
     }
 
+    let turn_id = turn.response["result"]["turn"]["id"].as_str();
     let mut content = String::new();
-    for message in turn.pending {
-        collect_agent_delta(&message, &mut content);
-    }
-    let deadline = Instant::now() + TURN_TIMEOUT;
+    let mut usage = None;
+    let mut pending = turn.pending.into_iter();
     loop {
-        let message = server.receive(deadline)?;
-        collect_agent_delta(&message, &mut content);
-        if message.get("method").and_then(Value::as_str) != Some("turn/completed") {
-            continue;
+        let message = match pending.next() {
+            Some(message) => message,
+            None => receive()?,
+        };
+        let params = &message["params"];
+        match message.get("method").and_then(Value::as_str) {
+            Some("item/agentMessage/delta") => {
+                if let Some(delta) = params["delta"].as_str() {
+                    content.push_str(delta);
+                }
+            }
+            Some("thread/tokenUsage/updated")
+                if params["threadId"] == thread_id
+                    && turn_id.is_some_and(|id| params["turnId"] == id) =>
+            {
+                usage = parse_codex_usage(&params["tokenUsage"]).or(usage);
+            }
+            Some("turn/completed") => {
+                let turn = &params["turn"];
+                if turn["status"] != "completed" {
+                    let detail = turn["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Codex turn failed");
+                    return Err(detail.to_string());
+                }
+                break;
+            }
+            _ => {}
         }
-        let status = message
-            .pointer("/params/turn/status")
-            .and_then(Value::as_str)
-            .unwrap_or("failed");
-        if status != "completed" {
-            let detail = message
-                .pointer("/params/turn/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("Codex turn failed");
-            return Err(detail.to_string());
-        }
-        break;
     }
 
     if content.trim().is_empty() {
@@ -168,6 +188,7 @@ pub(crate) fn codex_completion_blocking(
         content,
         reasoning_content: None,
         tool_calls: Vec::new(),
+        usage,
     })
 }
 
@@ -405,12 +426,14 @@ fn is_image_attachment(attachment: &AgentAttachment) -> bool {
             .is_some_and(|media_type| media_type.starts_with("image/"))
 }
 
-fn collect_agent_delta(message: &Value, content: &mut String) {
-    if message.get("method").and_then(Value::as_str) == Some("item/agentMessage/delta") {
-        if let Some(delta) = message.pointer("/params/delta").and_then(Value::as_str) {
-            content.push_str(delta);
-        }
-    }
+fn parse_codex_usage(usage: &Value) -> Option<ModelUsage> {
+    // "total" accumulates prior requests, not the current context.
+    let last = usage.get("last")?;
+    Some(ModelUsage {
+        input_tokens: token_count(&last["inputTokens"])?,
+        output_tokens: token_count(&last["outputTokens"]),
+        context_window: token_count(&usage["modelContextWindow"]).filter(|&size| size > 0),
+    })
 }
 
 fn result_field<'a>(response: &'a Value, path: &[&str]) -> Result<&'a Value, String> {
@@ -502,6 +525,82 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn codex_usage_reads_early_notifications_without_requiring_a_window() {
+        let mut event = usage_event(94);
+        event["params"]["tokenUsage"]["modelContextWindow"] = Value::Null;
+        let response = synthetic_turn(vec![event], vec![]);
+        assert_eq!(
+            response["usage"],
+            json!({ "inputTokens": 94, "outputTokens": 7 })
+        );
+    }
+
+    #[test]
+    fn codex_usage_keeps_the_latest_valid_snapshot_for_this_turn() {
+        let mut other_thread = usage_event(33);
+        other_thread["params"]["threadId"] = json!("other");
+        let mut other_turn = usage_event(44);
+        other_turn["params"]["turnId"] = json!("other");
+        let response = synthetic_turn(
+            vec![usage_event(10)],
+            vec![usage_event(21), other_thread, other_turn, usage_event(-1)],
+        );
+        assert_eq!(
+            response["usage"],
+            json!({ "inputTokens": 21, "outputTokens": 7, "contextWindow": 8192 })
+        );
+    }
+
+    #[test]
+    fn codex_usage_omits_invalid_optional_counts() {
+        let mut event = usage_event(38);
+        event["params"]["tokenUsage"]["last"]["outputTokens"] = json!(1.5);
+        event["params"]["tokenUsage"]["modelContextWindow"] = json!(0);
+        let response = synthetic_turn(vec![], vec![event]);
+        assert_eq!(response["usage"], json!({ "inputTokens": 38 }));
+    }
+
+    #[test]
+    fn codex_usage_is_optional_and_does_not_use_thread_totals() {
+        assert!(synthetic_turn(vec![], vec![]).get("usage").is_none());
+        let mut event = usage_event(38);
+        event["params"]["tokenUsage"]["last"] = Value::Null;
+        assert!(synthetic_turn(vec![], vec![event]).get("usage").is_none());
+    }
+
+    fn usage_event(input: i64) -> Value {
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thread-1", "turnId": "turn-1",
+                "tokenUsage": {
+                    "last": { "inputTokens": input, "outputTokens": 7, "cachedInputTokens": 3 },
+                    "total": { "inputTokens": 512, "outputTokens": 40 },
+                    "modelContextWindow": 8192
+                }
+            }
+        })
+    }
+
+    fn synthetic_turn(mut pending: Vec<Value>, mut events: Vec<Value>) -> Value {
+        pending.push(json!({ "method": "item/agentMessage/delta", "params": { "delta": "an" } }));
+        let turn = PendingResponse {
+            response: json!({ "result": { "turn": { "id": "turn-1" } } }),
+            pending,
+        };
+        events.push(json!({ "method": "item/agentMessage/delta", "params": { "delta": "swer" } }));
+        events.push(json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } }
+        }));
+        let mut events = events.into_iter();
+        let response =
+            collect_turn_response("thread-1", turn, || Ok(events.next().unwrap())).unwrap();
+        assert_eq!(response.content, "answer");
+        serde_json::to_value(response).unwrap()
     }
 
     #[test]

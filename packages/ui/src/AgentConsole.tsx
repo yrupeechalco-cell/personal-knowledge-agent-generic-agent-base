@@ -79,8 +79,8 @@ export interface AgentSessionTab {
 
 export interface AgentContextUsage {
   usedTokens: number;
-  maxTokens: number;
-  percent: number;
+  maxTokens?: number;
+  percent?: number;
   label: string;
 }
 
@@ -299,9 +299,13 @@ export function AgentConsole({
             {t("推理强度")}:
             <strong>{t(formatEffort(reasoningEffort))}</strong>
           </span>
-          <span className="agent-context-meter" title={contextUsage ? runtime(contextUsage.label) : t("上下文用量暂不可用")}>
-            <i style={{ "--context-percent": `${contextUsage?.percent ?? 0}%` } as CSSProperties} />
-            <strong>{contextUsage?.percent ?? 0}%</strong>
+          <span className="agent-context-meter" title={contextUsage?.label ?? t("上下文用量暂不可用")}>
+            {contextUsage?.percent !== undefined && (
+              <i style={{ "--context-percent": `${contextUsage.percent}%` } as CSSProperties} />
+            )}
+            <strong>{contextUsage?.percent !== undefined
+              ? `${contextUsage.percent}%`
+              : contextUsage ? `${contextUsage.usedTokens.toLocaleString()} tokens` : "--"}</strong>
           </span>
           <button
             aria-label={t("添加 Agent 附件")}

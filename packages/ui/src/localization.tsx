@@ -6,6 +6,14 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "原文已变化，请重新提取标签。": "The document changed. Extract tags again.",
+  "原文已变化，请重新生成提案。": "The original text changed. Generate a new proposal.",
+  "请等待当前会话完成。": "Wait for this conversation to finish.",
+  "修改笔记": "Edit note",
+  "请核对全文替换提案。": "Review the proposed replacement.",
+  "提案已应用。": "Proposal applied.",
+  "标签拆解失败": "Unable to extract tags",
+  "附件读取失败": "Could not read attachment",
   "收起侧栏": "Close sidebar",
   "关系列表": "Relationship list",
   "三维图谱": "3D map",

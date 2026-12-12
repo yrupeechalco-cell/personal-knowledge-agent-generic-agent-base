@@ -93,4 +93,9 @@ export interface ModelTurnResponse {
   content: string;
   reasoningContent?: string;
   toolCalls: ModelToolCall[];
+  usage?: {
+    inputTokens: number;
+    outputTokens?: number;
+    contextWindow?: number;
+  };
 }

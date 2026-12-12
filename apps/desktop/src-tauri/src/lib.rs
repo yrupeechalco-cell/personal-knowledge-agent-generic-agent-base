@@ -220,6 +220,7 @@ struct ModelToolDefinition {
 #[derive(Deserialize)]
 struct DeepSeekResponse {
     choices: Option<Vec<DeepSeekChoice>>,
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +253,23 @@ struct ModelTurnResponse {
     content: String,
     reasoning_content: Option<String>,
     tool_calls: Vec<ModelToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<ModelUsage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
+}
+
+fn token_count(value: &serde_json::Value) -> Option<u64> {
+    // Keep only non-negative integers that JavaScript can represent exactly.
+    value.as_u64().filter(|&count| count < (1 << 53))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -854,7 +872,11 @@ fn deepseek_tool_completion_blocking(
     if !status.is_success() {
         return Err(format!("DeepSeek request failed: {status} {text}"));
     }
-    let data: DeepSeekResponse = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    parse_deepseek_tool_response(&text)
+}
+
+fn parse_deepseek_tool_response(text: &str) -> Result<ModelTurnResponse, String> {
+    let data: DeepSeekResponse = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let message = data
         .choices
         .and_then(|mut choices| choices.pop())
@@ -874,6 +896,13 @@ fn deepseek_tool_completion_blocking(
                 arguments: call.function.arguments,
             })
             .collect(),
+        usage: data.usage.and_then(|usage| {
+            Some(ModelUsage {
+                input_tokens: token_count(&usage["prompt_tokens"])?,
+                output_tokens: token_count(&usage["completion_tokens"]),
+                context_window: None,
+            })
+        }),
     })
 }
 
@@ -3294,6 +3323,55 @@ mod tests {
         );
         assert!(watched_relative_path(&root, Path::new("C:/vault/账号/密码.md")).is_none());
         assert!(watched_relative_path(&root, Path::new("C:/vault/assets/image.png")).is_none());
+    }
+
+    #[test]
+    fn deepseek_usage_preserves_reported_counts_and_tool_calls() {
+        let payload = json!({
+            "choices": [{ "message": {
+                "content": null,
+                "reasoning_content": "plan",
+                "tool_calls": [{ "id": "call-1", "function": { "name": "demo", "arguments": "{}" } }]
+            } }],
+            "usage": {
+                "prompt_tokens": 123, "completion_tokens": 17, "total_tokens": 140,
+                "prompt_cache_hit_tokens": 100, "completion_tokens_details": { "reasoning_tokens": 5 }
+            }
+        });
+        let turn = parse_deepseek_tool_response(&payload.to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_value(turn).unwrap(),
+            json!({
+                "content": "", "reasoningContent": "plan",
+                "toolCalls": [{ "id": "call-1", "name": "demo", "arguments": "{}" }],
+                "usage": { "inputTokens": 123, "outputTokens": 17 }
+            })
+        );
+    }
+
+    #[test]
+    fn deepseek_usage_omits_unavailable_or_invalid_counts_without_losing_text() {
+        let mut payload = json!({ "choices": [{ "message": { "content": "answer" } }] });
+        let parse = |payload: &serde_json::Value| {
+            let turn = parse_deepseek_tool_response(&payload.to_string()).unwrap();
+            assert_eq!(turn.content, "answer");
+            serde_json::to_value(turn).unwrap()
+        };
+        assert!(parse(&payload).get("usage").is_none());
+        for invalid in [
+            json!(null),
+            json!(-1),
+            json!(2.5),
+            json!("42"),
+            json!(1u64 << 53),
+        ] {
+            payload["usage"] = json!({ "prompt_tokens": invalid, "completion_tokens": 8 });
+            assert!(parse(&payload).get("usage").is_none());
+        }
+        payload["usage"] = json!({ "prompt_tokens": 42, "completion_tokens": -1 });
+        assert_eq!(parse(&payload)["usage"], json!({ "inputTokens": 42 }));
+        payload["usage"] = json!({ "prompt_tokens": 42, "completion_tokens": 0 });
+        assert_eq!(parse(&payload)["usage"]["outputTokens"], 0);
     }
 
     #[test]
