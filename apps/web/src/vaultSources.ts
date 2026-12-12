@@ -5,10 +5,11 @@ import {
   type NoteFile,
   type SafetyManifest
 } from "@knowledge-agent/core";
-import { normalizeCanvasDocument, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
+import { readStoredCanvas, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
 import { createEmptyVault, type KnowledgeWorkspaceAdapter, type LoadedVault } from "@knowledge-agent/workspace";
 import type { BrowserFileSystemDirectoryHandle, DirectoryPickerWindow } from "./browserTypes";
 import { githubRepositorySlug, loadPublicGitHubVault } from "./githubVaultSource";
+import { createLocalFileInput, pickLocalSnapshot } from "./localFilePicker";
 
 const CANVAS_DIRECTORY = ".knowledge-agent";
 const CANVAS_FILE = "canvas.json";
@@ -28,7 +29,7 @@ export function createWebVaultAdapter(win: Window = window, fetchImpl?: typeof f
   }
 
   return {
-    canOpenVault: isDirectoryPickerSupported(win),
+    canOpenVault: isDirectoryPickerSupported(win) || Boolean(createLocalFileInput(win)),
     async loadInitialVault() {
       const repository = new URLSearchParams(win.location.search).get("repo");
       return repository ? session.loadGitHubVault(repository, fetchImpl) : session.loadEmptyVault();
@@ -61,6 +62,13 @@ function createVaultSession() {
     const id = ++request;
     const pickerWindow = win as DirectoryPickerWindow;
     if (typeof pickerWindow.showDirectoryPicker !== "function") {
+      const input = createLocalFileInput(win);
+      if (input) {
+        const snapshot = await pickLocalSnapshot(win, input);
+        const vault = { ...snapshot, sourceKind: "browser-directory", snapshotOnly: true } as const;
+        commit(id, null, updateUrl);
+        return vault;
+      }
       const reason = "当前浏览器不支持文件夹选择器。请使用最新版 Chrome 或 Edge。";
       if (activeDirectory) throw new Error(reason);
       return createEmptyVault(reason);
@@ -107,7 +115,8 @@ async function readCanvas(root: BrowserFileSystemDirectoryHandle | null): Promis
     const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY);
     const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE);
     const file = await fileHandle.getFile();
-    return normalizeCanvasDocument(JSON.parse(await file.text()), root.name);
+    if (file.size > 5 * 1024 * 1024) throw new Error("画布文件超过 5 MiB 限制。");
+    return readStoredCanvas(JSON.parse(await file.text()), root.name);
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw error;
@@ -119,11 +128,17 @@ async function writeCanvas(root: BrowserFileSystemDirectoryHandle | null, docume
     throw new Error("请先打开一个可写的本地知识库文件夹。");
   }
   const content = JSON.stringify(document, null, 2);
+  if (new Blob([content]).size > 5 * 1024 * 1024) throw new Error("画布文件超过 5 MiB 限制。");
   const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY, { create: true });
   const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE, { create: true });
   const writable = await fileHandle.createWritable();
-  await writable.write(content);
-  await writable.close();
+  try {
+    await writable.write(content);
+    await writable.close();
+  } catch (error) {
+    await writable.abort?.().catch(() => {});
+    throw error;
+  }
 }
 
 export function filterSafeMarkdownFiles(files: NoteFile[]): NoteFile[] {

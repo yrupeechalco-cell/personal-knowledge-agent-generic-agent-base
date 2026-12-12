@@ -7,6 +7,7 @@ export interface BrowserFileSystemFileHandle {
 
 export interface BrowserFileSystemWritableFileStream {
   write(data: string): Promise<void>;
+  abort?(): Promise<void>;
   close(): Promise<void>;
 }
 

@@ -88,7 +88,7 @@ export interface CanvasNoteReference {
   tags?: string[];
 }
 
-export type CanvasSaveState = "idle" | "saving" | "saved" | "error" | "read-only";
+export type CanvasSaveState = "idle" | "temporary" | "loading" | "load-error" | "saving" | "saved" | "error" | "read-only";
 
 interface KnowledgeCanvasProps {
   document: KnowledgeCanvasDocument;
@@ -173,6 +173,26 @@ export function normalizeCanvasDocument(value: unknown, fallbackName = "知识�
   };
 }
 
+// Normalization may drop unknown cards or dangling relationships. Never silently
+// accept that as a writable replacement for an existing document.
+export function readStoredCanvas(raw: unknown, fallbackName?: string): KnowledgeCanvasDocument {
+  function invalid(): never {
+    throw new Error("画布格式不兼容，已阻止写入。");
+  }
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.cards)) return invalid();
+  const document = normalizeCanvasDocument(raw, fallbackName);
+  for (const field of ["cards", "connections", "groups"] as const) {
+    const values = raw[field] ?? [];
+    if (!Array.isArray(values) || values.length !== document[field].length) return invalid();
+    const seen = new Set<string>();
+    for (const value of values) {
+      if (!isRecord(value) || typeof value.id !== "string" || !value.id.trim() || seen.has(value.id)) return invalid();
+      seen.add(value.id);
+    }
+  }
+  return document;
+}
+
 export function KnowledgeCanvas({
   document,
   notes,
@@ -196,6 +216,10 @@ export function KnowledgeCanvas({
   const [notePickerOpen, setNotePickerOpen] = useState(false);
   const [noteQuery, setNoteQuery] = useState("");
   const [historyRevision, setHistoryRevision] = useState(0);
+  const status = t({
+    idle: "画布", temporary: "临时画布", loading: "正在载入画布", "load-error": "载入失败 · 只读",
+    saving: "正在保存", error: "保存失败", "read-only": "只读画布", saved: "已保存"
+  }[saveState]);
 
   useEffect(() => {
     documentRef.current = document;
@@ -641,7 +665,7 @@ export function KnowledgeCanvas({
 
   return (
     <section className="knowledge-canvas" aria-label={t("知识画布")}>
-      <div className="canvas-toolbar">
+      <div className="canvas-toolbar" data-readonly={readOnly && document.cards.length === 0}>
         <div className="canvas-toolbar-group">
           <button type="button" onClick={addTextCard} disabled={readOnly} title={t("添加文本卡片")}>
             <Type size={15} />
@@ -699,17 +723,9 @@ export function KnowledgeCanvas({
             <Trash2 size={15} />
           </button>
         </div>
-        <div className={`canvas-save-state is-${saveState}`}>
+        <div role="status" className={`canvas-save-state is-${saveState}`}>
           <span aria-hidden="true" />
-          {saveState === "saving"
-            ? t("正在保存")
-            : saveState === "error"
-              ? t("保存失败")
-              : saveState === "read-only"
-                ? t("只读画布")
-                : saveState === "saved"
-                  ? t("已保存")
-                  : t("画布")}
+          {status}
         </div>
       </div>
 
@@ -760,8 +776,12 @@ export function KnowledgeCanvas({
         {document.cards.length === 0 ? (
           <div className="canvas-empty-state">
             <BoxSelect size={28} />
-            <strong>{t("从卡片开始组织知识")}</strong>
-            <span>{t("添加文本、表格或真实笔记，再用有意义的连线表达关系。")}</span>
+            <strong>{readOnly
+              ? saveState === "loading" ? t("正在载入画布")
+                : saveState === "load-error" ? t("未能读取原画布")
+                  : t("当前来源没有可显示的画布")
+              : t("从卡片开始组织知识")}</strong>
+            {!readOnly && <span>{t("添加文本、表格或真实笔记，再用有意义的连线表达关系。")}</span>}
           </div>
         ) : null}
         <div

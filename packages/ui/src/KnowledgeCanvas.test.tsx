@@ -8,10 +8,22 @@ import {
   KnowledgeCanvas,
   createEmptyCanvasDocument,
   normalizeCanvasDocument,
+  readStoredCanvas,
   type KnowledgeCanvasDocument
 } from "./KnowledgeCanvas";
 
 describe("knowledge canvas document", () => {
+  it("does not turn a damaged or unsupported canvas into a writable blank", () => {
+    const saved = createEmptyCanvasDocument();
+    expect(readStoredCanvas(saved)).toEqual(saved);
+    for (const value of [
+      {}, { ...saved, version: 2 }, { ...saved, cards: [null] },
+      { ...saved, cards: [{ id: "a", type: "future" }] },
+      { ...saved, cards: [{ id: "a", type: "text" }, { id: "a", type: "text" }] },
+      { ...saved, connections: [{ id: "link", sourceId: "a", targetId: "b" }] }
+    ]) expect(() => readStoredCanvas(value)).toThrow("画布");
+  });
+
   it("starts blank instead of injecting example cards", () => {
     const document = createEmptyCanvasDocument("Research");
 

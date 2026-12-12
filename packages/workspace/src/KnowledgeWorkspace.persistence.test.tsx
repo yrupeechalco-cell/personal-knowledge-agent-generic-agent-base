@@ -178,6 +178,39 @@ describe("desktop persistence boundaries", () => {
     await waitFor(() => expect(loadCanvasDocument).toHaveBeenCalledTimes(2));
   });
 
+  it("keeps a browser file snapshot detached from the previous canvas, including during zoom and close", async () => {
+    const loadCanvasDocument = vi.fn(async () => null);
+    const saveCanvasDocument = vi.fn();
+    const { close, switchVault } = await openEditor({
+      loadCanvasDocument, saveCanvasDocument,
+      openVault: async () => ({ ...vault("snapshot"), sourceKind: "browser-directory", snapshotOnly: true })
+    });
+    switchVault();
+    await waitFor(() => expect(document.querySelector(".status-line")?.textContent).toContain("快照"));
+    fireEvent.keyDown(window, { key: "c", shiftKey: true, ctrlKey: true });
+    expect((await screen.findByTitle("添加文本卡片") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTitle("适应全部内容"));
+    expect(await close()).toBe(true);
+    expect(loadCanvasDocument).toHaveBeenCalledOnce();
+    expect(saveCanvasDocument).not.toHaveBeenCalled();
+  });
+
+  it("blocks canvas changes until the current document has loaded and after a load error", async () => {
+    let fail!: (error: Error) => void;
+    const pending = new Promise<null>((_, reject) => { fail = reject; });
+    const saveCanvasDocument = vi.fn();
+    const { close } = await openEditor({ loadCanvasDocument: () => pending, saveCanvasDocument });
+    fireEvent.keyDown(window, { key: "c", shiftKey: true, ctrlKey: true });
+    const add = await screen.findByTitle("添加文本卡片") as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    await act(async () => { fail(new Error("invalid JSON")); });
+    await screen.findByText(/invalid JSON/);
+    expect(add.disabled).toBe(true);
+    fireEvent.click(screen.getByTitle("适应全部内容"));
+    expect(await close()).toBe(true);
+    expect(saveCanvasDocument).not.toHaveBeenCalled();
+  });
+
   it("opens narrow workspaces with the sidebar tucked away and restores the user's desktop layout", async () => {
     const width = window.innerWidth;
     const resize = (value: number) => {

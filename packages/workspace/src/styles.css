@@ -1951,14 +1951,18 @@ body.resizing-columns {
   border-radius: 6px;
   box-shadow: 0 12px 30px rgb(0 0 0 / 22%);
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   left: 14px;
+  max-width: calc(100% - 28px);
   min-height: 38px;
   padding: 4px;
   position: absolute;
   top: 12px;
   z-index: 20;
 }
+
+.canvas-toolbar[data-readonly="true"] .canvas-toolbar-group { display: none; }
 
 .canvas-toolbar-group {
   align-items: center;
@@ -2009,9 +2013,9 @@ body.resizing-columns {
 
 .canvas-save-state {
   align-items: center;
-  color: #77777d;
+  color: #aaaab2;
   display: flex;
-  font-size: 10px;
+  font-size: 11px;
   gap: 6px;
   padding: 0 7px 0 2px;
   white-space: nowrap;
@@ -2433,7 +2437,7 @@ body.resizing-columns {
 
 .canvas-empty-state {
   align-items: center;
-  color: #68686e;
+  color: #97979e;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2444,6 +2448,7 @@ body.resizing-columns {
   text-align: center;
   top: 50%;
   transform: translate(-50%, -50%);
+  width: calc(100% - 36px);
 }
 
 .canvas-empty-state strong {
@@ -7161,8 +7166,7 @@ body.resizing-columns {
     min-height: 80px;
   }
 
-  .canvas-toolbar button span,
-  .canvas-save-state {
+  .canvas-toolbar button span {
     display: none;
   }
 
@@ -8034,6 +8038,12 @@ body[data-theme="light"].resizing-columns .column-resizer::after {
 .obsidian-shell.theme-light .canvas-toolbar-group {
   border-right-color: #e0e0e5;
 }
+
+.obsidian-shell.theme-light .canvas-empty-state,
+.obsidian-shell.theme-light .canvas-save-state { color: #645f70; }
+.obsidian-shell.theme-light .canvas-empty-state strong { color: #3e3947; }
+.obsidian-shell.theme-light .canvas-save-state.is-saved { color: #266347; }
+.obsidian-shell.theme-light .canvas-save-state:is(.is-error, .is-load-error) { color: #a53630; }
 
 .obsidian-shell.theme-light .canvas-toolbar button,
 .obsidian-shell.theme-light .canvas-note-picker button,

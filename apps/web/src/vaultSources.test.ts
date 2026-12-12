@@ -61,6 +61,28 @@ function browser(root: BrowserFileSystemDirectoryHandle, search = "") {
   return { win, showDirectoryPicker, replaceState, location };
 }
 
+function selectedFile(path: string, content = "") {
+  const name = path.split(/[\\/]/).at(-1)!;
+  return Object.assign(new File([content], name, { lastModified: 0 }), {
+    webkitRelativePath: path === name ? "" : path,
+    text: vi.fn(async () => content)
+  });
+}
+
+function inputBrowser(root = directory("Previous").root, folders = true, search = "") {
+  const local = browser(root, search);
+  const input = Object.assign(new EventTarget(), {
+    type: "text", multiple: false, accept: "", files: [] as File[], click: vi.fn(),
+    ...(folders ? { webkitdirectory: false } : {})
+  });
+  input.click.mockImplementation(() => input.dispatchEvent(new Event("change")));
+  const createElement = vi.fn(() => input);
+  const win: Window = Object.assign(new EventTarget(), local.win, {
+    document: { createElement }, File, showDirectoryPicker: undefined, setTimeout, clearTimeout
+  });
+  return { ...local, win, input, createElement };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -201,6 +223,190 @@ describe("web vault sources", () => {
   });
 });
 
+describe("local file snapshots", () => {
+  it("does not probe a file input or retry when the native picker is available", async () => {
+    const { win, createElement, showDirectoryPicker } = inputBrowser();
+    Object.assign(win, { showDirectoryPicker });
+    const adapter = createWebVaultAdapter(win);
+    showDirectoryPicker.mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"));
+    await expect(adapter.openVault()).rejects.toMatchObject({ name: "NotAllowedError" });
+    expect(await adapter.openVault()).not.toHaveProperty("snapshotOnly");
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it("only offers the fallback with a usable file input", () => {
+    const { win, createElement } = inputBrowser();
+    expect(createWebVaultAdapter(win).canOpenVault).toBe(true);
+    createElement.mockReturnValueOnce({} as ReturnType<typeof createElement>);
+    expect(createWebVaultAdapter(win).canOpenVault).toBe(false);
+    Object.assign(win, { File: undefined });
+    expect(createWebVaultAdapter(win).canOpenVault).toBe(false);
+    expect(createWebVaultAdapter({} as Window).canOpenVault).toBe(false);
+  });
+
+  it("opens only on demand, strips one safe root and checks paths before reading any contents", async () => {
+    const { win, input } = inputBrowser();
+    const fetchMock = vi.fn<typeof fetch>();
+    const adapter = createWebVaultAdapter(win, fetchMock);
+    const skipped = [
+      "Lab/.knowledge-agent/Internal.md", "Lab/Secrets/Plan.md", "Lab/账号.md",
+      "Lab/../Outside.md", "Lab/.env.md", "Lab/Media.png"
+    ].map((path) => selectedFile(path));
+    input.files = [selectedFile("Lab/Notes/B/Same.MD", "b"), ...skipped, selectedFile("Lab/Notes/A/Same.md", "a")];
+    await expect(adapter.loadInitialVault()).resolves.toMatchObject({ sourceKind: "empty" });
+    expect(input.click).not.toHaveBeenCalled();
+
+    const vault = await adapter.openVault();
+    expect(input).toMatchObject({ type: "file", multiple: true, webkitdirectory: true });
+    expect(input.click).toHaveBeenCalledOnce();
+    expect(vault).toMatchObject({
+      sourceKind: "browser-directory", snapshotOnly: true, sourceName: "Lab",
+      files: [
+        { path: "Notes/A/Same.md", content: "a", modifiedAt: new Date(0).toISOString() },
+        { path: "Notes/B/Same.MD", content: "b" }
+      ]
+    });
+    expect(vault.safetyManifest.allowed.map(({ path }) => path).sort()).toEqual(["Notes/A/Same.md", "Notes/B/Same.MD"]);
+    expect(vault.safetyManifest.excluded.map(({ path }) => path)).toEqual(
+      expect.arrayContaining([".knowledge-agent/Internal.md", "Secrets/Plan.md", "账号.md", "../Outside.md", ".env.md"])
+    );
+    for (const item of skipped) expect(item.text).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts multiple Markdown files without directory support and never merges separate roots", async () => {
+    const { win, input } = inputBrowser(undefined, false);
+    input.files = [selectedFile("Z.md"), selectedFile("A.MD")];
+    const vault = await loadBrowserDirectoryVault(win);
+    expect(input).toMatchObject({ type: "file", multiple: true, accept: ".md" });
+    expect(input).not.toHaveProperty("webkitdirectory");
+    expect(vault).toMatchObject({ sourceKind: "browser-directory", snapshotOnly: true });
+    expect(vault.files.map(({ path }) => path)).toEqual(["A.MD", "Z.md"]);
+
+    input.files = [selectedFile("One/Note.md"), selectedFile("Two/Note.md")];
+    const multi = await loadBrowserDirectoryVault(win);
+    expect(multi.files.map(({ path }) => path)).toEqual(["One/Note.md", "Two/Note.md"]);
+  });
+
+  it("rejects a sensitive root and ambiguous paths without reading them", async () => {
+    const { win, input } = inputBrowser();
+    const blocked = selectedFile("Secrets/Notes/Good.md");
+    input.files = [blocked];
+    await expect(loadBrowserDirectoryVault(win)).rejects.toThrow("安全规则");
+    expect(blocked.text).not.toHaveBeenCalled();
+
+    const duplicates = [selectedFile("Idea.md"), selectedFile("idea.MD")];
+    input.files = duplicates;
+    await expect(loadBrowserDirectoryVault(win)).rejects.toThrow("重复");
+    for (const duplicate of duplicates) expect(duplicate.text).not.toHaveBeenCalled();
+  });
+
+  it("never reads absolute or mismatched paths or switches to a selection without safe notes", async () => {
+    const { win, input, replaceState } = inputBrowser();
+    const adapter = createWebVaultAdapter(win);
+    for (const note of [
+      selectedFile("C:\\Lab\\Note.md"),
+      Object.assign(selectedFile("Secret.md"), { webkitRelativePath: "Lab/Visible.md" })
+    ]) {
+      input.files = [note];
+      await expect(adapter.openVault()).rejects.toThrow("路径");
+      expect(note.text).not.toHaveBeenCalled();
+    }
+    input.files = [selectedFile("Lab/Preview.png"), selectedFile("Lab/Secrets/Plan.md")];
+    await expect(adapter.openVault()).rejects.toThrow("Markdown");
+    expect(replaceState).not.toHaveBeenCalled();
+  });
+
+  it("handles pickers that only return focus on cancel and clears the timer on change", async () => {
+    vi.useFakeTimers();
+    try {
+      const { win, input } = inputBrowser();
+      input.click.mockImplementationOnce(() => win.dispatchEvent(new Event("focus")));
+      const cancelled = expect(loadBrowserDirectoryVault(win)).rejects.toMatchObject({ name: "AbortError" });
+      await vi.runAllTimersAsync();
+      await cancelled;
+      input.click.mockImplementationOnce(() => {
+        win.dispatchEvent(new Event("focus"));
+        input.files = [selectedFile("Lab/Note.md")];
+        input.dispatchEvent(new Event("change"));
+      });
+      await expect(loadBrowserDirectoryVault(win)).resolves.toMatchObject({ sourceName: "Lab" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the prior canvas and URL until the entire snapshot has committed", async () => {
+    const previous = directory("Lab");
+    const { win, input, showDirectoryPicker, replaceState, location } = inputBrowser(previous.root, true, "?view=graph#topic");
+    Object.assign(win, { showDirectoryPicker });
+    const adapter = createWebVaultAdapter(win);
+    await adapter.openVault();
+    const document = createEmptyCanvasDocument("Lab");
+    await adapter.saveCanvasDocument(document);
+    Object.assign(win, { showDirectoryPicker: undefined });
+    location.searchParams.set("repo", "owner/repo");
+
+    input.click.mockImplementationOnce(() => input.dispatchEvent(new Event("cancel")));
+    await expect(adapter.openVault()).rejects.toMatchObject({ name: "AbortError" });
+    await expect(adapter.openVault()).rejects.toMatchObject({ name: "AbortError" });
+    input.click.mockImplementationOnce(() => { throw new Error("Picker failed"); });
+    await expect(adapter.openVault()).rejects.toThrow("Picker failed");
+    const broken = selectedFile("Lab/Broken.md");
+    broken.text.mockRejectedValueOnce(new Error("Read failed"));
+    input.files = [selectedFile("Lab/Good.md"), broken];
+    await expect(adapter.openVault()).rejects.toThrow("Read failed");
+    replaceState.mockImplementationOnce(() => { throw new Error("History failed"); });
+    await expect(adapter.openVault()).rejects.toThrow("History failed");
+    expect(location.searchParams.get("repo")).toBe("owner/repo");
+    await adapter.saveCanvasDocument(document);
+    await expect(adapter.loadCanvasDocument()).resolves.toMatchObject({ id: document.id });
+
+    await expect(adapter.openVault()).resolves.toMatchObject({ snapshotOnly: true, sourceName: "Lab" });
+    expect(location.search).toBe("?view=graph");
+    expect(location.hash).toBe("#topic");
+    await expect(adapter.loadCanvasDocument()).resolves.toBeNull();
+    await expect(adapter.saveCanvasDocument(document)).rejects.toThrow("本地");
+    expect(previous.canvas.createWritable).toHaveBeenCalledTimes(2);
+  });
+
+  it("never reattaches a late writable directory after switching to a snapshot", async () => {
+    const old = directory("Old");
+    const { win, input, showDirectoryPicker, replaceState } = inputBrowser(old.root);
+    const pending = deferred<BrowserFileSystemDirectoryHandle>();
+    showDirectoryPicker.mockReturnValueOnce(pending.promise);
+    Object.assign(win, { showDirectoryPicker });
+    const adapter = createWebVaultAdapter(win);
+    const opening = adapter.openVault();
+    Object.assign(win, { showDirectoryPicker: undefined });
+    input.files = [selectedFile("Lab/Note.md")];
+    await adapter.openVault();
+    pending.resolve(old.root);
+    await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+    expect(replaceState).toHaveBeenCalledOnce();
+    await expect(adapter.saveCanvasDocument(createEmptyCanvasDocument())).rejects.toThrow("本地");
+    expect(old.root.getDirectoryHandle).not.toHaveBeenCalled();
+  });
+
+  it("does not let a late snapshot detach a newer writable directory", async () => {
+    const latest = directory("Latest");
+    const { win, input, showDirectoryPicker } = inputBrowser(latest.root);
+    const pending = deferred<string>();
+    const note = selectedFile("Lab/Note.md");
+    note.text.mockReturnValueOnce(pending.promise);
+    input.files = [note];
+    const adapter = createWebVaultAdapter(win);
+    const opening = adapter.openVault();
+    Object.assign(win, { showDirectoryPicker });
+    await adapter.openVault();
+    pending.resolve("late");
+    await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+    await adapter.saveCanvasDocument(createEmptyCanvasDocument("Latest"));
+    expect(latest.canvas.createWritable).toHaveBeenCalledOnce();
+  });
+});
+
 describe("web vault adapter", () => {
   function publicManifest() {
     return Response.json({ version: 1, branch: "main", files: [{ path: "Intro.md", size: 3 }] });
@@ -242,16 +448,26 @@ describe("web vault adapter", () => {
     await adapter.openVault();
     const metadata = deferred<BrowserFileSystemDirectoryHandle>();
     vi.mocked(original.root.getDirectoryHandle).mockReturnValue(metadata.promise);
-    vi.mocked(original.canvas.getFile).mockResolvedValue(await file("canvas.json", "{}").getFile());
+    const saved = createEmptyCanvasDocument("First");
+    vi.mocked(original.canvas.getFile).mockResolvedValue(await file("canvas.json", JSON.stringify(saved)).getFile());
     const reading = adapter.loadCanvasDocument();
     const writing = adapter.saveCanvasDocument(createEmptyCanvasDocument("First"));
     showDirectoryPicker.mockResolvedValueOnce(latest.root);
     await adapter.openVault();
     metadata.resolve(original.metadata);
-    await expect(reading).resolves.toMatchObject({ name: "First" });
+    await expect(reading).resolves.toEqual(saved);
     await writing;
     expect(original.canvas.createWritable).toHaveBeenCalledOnce();
     expect(latest.root.getDirectoryHandle).not.toHaveBeenCalled();
+  });
+
+  it("rejects a malformed stored canvas instead of returning a blank replacement", async () => {
+    const { root, canvas } = directory("Library");
+    const adapter = createWebVaultAdapter(browser(root).win);
+    await adapter.openVault();
+    vi.mocked(canvas.getFile).mockResolvedValue(await file("canvas.json", "{}").getFile());
+    await expect(adapter.loadCanvasDocument()).rejects.toThrow("画布");
+    expect(canvas.createWritable).not.toHaveBeenCalled();
   });
 
   it("keeps the local canvas on failed GitHub loads and detaches it only on success", async () => {

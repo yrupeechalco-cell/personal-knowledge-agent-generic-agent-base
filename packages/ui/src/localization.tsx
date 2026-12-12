@@ -6,6 +6,21 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "临时画布": "Temporary canvas",
+  "当前来源没有可显示的画布": "No canvas available for this source",
+  "未能读取原画布": "Could not load the existing canvas",
+  "画布文件超过 5 MiB 限制。": "Canvas file exceeds the 5 MiB limit.",
+  "画布格式不兼容，已阻止写入。": "Incompatible canvas format. Writing is disabled.",
+  "画布载入失败，已阻止写入：{reason}": "Canvas loading failed. Writing is disabled: {reason}",
+  "本地快照": "Local snapshot",
+  "本地快照 · {count} 篇笔记 · 改动仅保留为临时草稿": "Local snapshot · {count} notes · Temporary drafts only",
+  "正在载入画布": "Loading canvas",
+  "载入失败 · 只读": "Load failed · Read only",
+  "本地 Markdown 文件": "Local Markdown files",
+  "已取消选择本地文件。": "Local file selection cancelled.",
+  "所选文件包含不安全的路径。": "The selection includes an unsafe path.",
+  "所选文件中存在重复的笔记路径。": "The selection contains duplicate note paths.",
+  "没有可安全读取的 Markdown 文件。": "No safe Markdown files in this selection.",
   "待分类": "Needs classification",
   "未加标签的文章": "Untagged articles",
   "参考": "Reference",

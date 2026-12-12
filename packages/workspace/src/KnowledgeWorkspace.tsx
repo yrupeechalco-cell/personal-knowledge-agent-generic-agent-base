@@ -44,7 +44,7 @@ import {
   createEmptyCanvasDocument,
   FileTree,
   KnowledgeCanvas,
-  normalizeCanvasDocument,
+  readStoredCanvas,
   NoteEditor,
   StarGraph,
   useLocalization,
@@ -522,6 +522,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [baseFiles, setBaseFiles, baseRef] = useLiveValue<NoteFile[]>(initialVault.files);
   const [sourceName, setSourceName] = useState(initialVault.sourceName);
   const [sourceKind, setSourceKind] = useState<SourceKind>(initialVault.sourceKind);
+  const [snapshotOnly, setSnapshotOnly, snapshotOnlyRef] = useLiveValue(false);
   const [currentPath, setCurrentPath] = useState("");
   const [centerMode, setCenterMode] = useState<CenterMode>("graph");
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
@@ -612,6 +613,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const [graphShowRelated, setGraphShowRelated] = useState(true);
   const [canvasDocument, setCanvasDocument] = useState<KnowledgeCanvasDocument>(() => createEmptyCanvasDocument());
   const [canvasSaveState, setCanvasSaveState] = useState<CanvasSaveState>("idle");
+  const [canvasLoadState, setCanvasLoadState] = useState<"loading" | "ready" | "failed">("ready");
+  const canvasReadOnly = snapshotOnly || isCanvasReadOnlySource(sourceKind) || canvasLoadState !== "ready";
   const [tagExtractingPath, setTagExtractingPath] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
   const [writingChanges, setWritingChanges] = useState(false);
@@ -1046,13 +1049,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       clearTimeout(canvasSaveTimerRef.current);
       canvasSaveTimerRef.current = null;
     }
-    const writableCanvas = sourceKind === "desktop" || sourceKind === "browser-directory";
+    const writableCanvas = sourceKind === "desktop" || (sourceKind === "browser-directory" && !snapshotOnly);
     if (!writableCanvas || !adapter.loadCanvasDocument) {
       const nextDocument = createEmptyCanvasDocument(sourceName);
       canvasDocumentRef.current = nextDocument;
       canvasDirtyRef.current = false;
       setCanvasDocument(nextDocument);
-      setCanvasSaveState(isCanvasReadOnlySource(sourceKind) ? "read-only" : "idle");
+      setCanvasLoadState("ready");
+      setCanvasSaveState(snapshotOnly || isCanvasReadOnlySource(sourceKind) ? "read-only" : "idle");
       return;
     }
     let cancelled = false;
@@ -1061,14 +1065,16 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const empty = createEmptyCanvasDocument(sourceName);
     canvasDocumentRef.current = empty;
     setCanvasDocument(empty);
-    setCanvasSaveState("idle");
-    Promise.resolve(adapter.loadCanvasDocument())
+    setCanvasLoadState("loading");
+    setCanvasSaveState("loading");
+    Promise.resolve().then(() => adapter.loadCanvasDocument?.())
       .then((loaded) => {
         if (cancelled || generation !== canvasRevisionRef.current) return;
-        const nextDocument = loaded ? normalizeCanvasDocument(loaded, sourceName) : createEmptyCanvasDocument(sourceName);
+        const nextDocument = loaded === null ? createEmptyCanvasDocument(sourceName) : readStoredCanvas(loaded, sourceName);
         canvasDocumentRef.current = nextDocument;
         canvasDirtyRef.current = false;
         setCanvasDocument(nextDocument);
+        setCanvasLoadState("ready");
         setCanvasSaveState(loaded ? "saved" : "idle");
       })
       .catch((error) => {
@@ -1077,13 +1083,14 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         canvasDocumentRef.current = nextDocument;
         canvasDirtyRef.current = false;
         setCanvasDocument(nextDocument);
-        setCanvasSaveState("error");
-        setStatus(error instanceof Error ? `画布载入失败：${error.message}` : "画布载入失败。");
+        setCanvasLoadState("failed");
+        setCanvasSaveState("load-error");
+        setStatus(t("画布载入失败，已阻止写入：{reason}", { reason: runtime(errorMessage(error)) }));
       });
     return () => {
       cancelled = true;
     };
-  }, [adapter, sourceKind, sourceName, loadedSourceId]);
+  }, [adapter, sourceKind, sourceName, loadedSourceId, snapshotOnly]);
 
   useEffect(() => () => {
     if (canvasSaveTimerRef.current) clearTimeout(canvasSaveTimerRef.current);
@@ -1296,7 +1303,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const dirtyPaths = useMemo(() => draftChanges.map((change) => change.path), [draftChanges]);
   const dirtySafety = buildSafetyManifest(dirtyPaths);
   const directoryPickerAvailable = adapter.canOpenVault;
-  const sourceLabel = adapter.getSourceLabel?.(sourceKind) ?? (sourceKind === "empty" ? "未连接" : "本地 vault");
+  const sourceLabel = snapshotOnly ? "本地快照" : adapter.getSourceLabel?.(sourceKind) ?? (sourceKind === "empty" ? "未连接" : "本地 vault");
   const activeAgentSession = agentSessions.find((session) => session.id === activeAgentSessionId) ?? agentSessions[0];
   const activeAgentSessionKey = activeAgentSession?.id ?? "";
   const messages = activeAgentSession?.messages ?? [];
@@ -1659,6 +1666,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
 
   function applyLoadedVault(vault: LoadedVault, nextStatus?: string, options?: { preserveAgentSessions?: boolean }) {
     setLoadedSourceId(++sourceRevision.current);
+    setSnapshotOnly(Boolean(vault.snapshotOnly));
+    setCanvasLoadState("loading");
     setTagExtractingPath(null);
     setAgentAttachmentBusySessionId(null);
     setNoteClipboard(null);
@@ -1703,7 +1712,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setExplorerScope("");
     setGraphFilter("");
     setGraphViewport(null);
-    setStatus(nextStatus ?? vault.unsupportedReason ?? `已载入 ${vault.sourceName}。`);
+    setStatus(vault.snapshotOnly
+      ? t("本地快照 · {count} 篇笔记 · 改动仅保留为临时草稿", { count: nextIndex.notes.length })
+      : nextStatus ?? vault.unsupportedReason ?? `已载入 ${vault.sourceName}。`);
   }
 
   function refreshLoadedVault(vault: LoadedVault, nextStatus: string) {
@@ -3356,6 +3367,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function updateCanvasDocument(nextDocument: KnowledgeCanvasDocument) {
+    if (canvasReadOnly || switchingRef.current) return;
     canvasDocumentRef.current = nextDocument;
     canvasDirtyRef.current = true;
     canvasRevisionRef.current += 1;
@@ -3396,7 +3408,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       canvasSaveTimerRef.current = null;
     }
     while (canvasWriteRef.current) await canvasWriteRef.current;
-    if (!canvasDirtyRef.current || !adapter.saveCanvasDocument ||
+    if (snapshotOnlyRef.current || !canvasDirtyRef.current || !adapter.saveCanvasDocument ||
         (sourceKindRef.current !== "desktop" && sourceKindRef.current !== "browser-directory")) return;
     const savingRevision = canvasRevisionRef.current;
     setCanvasSaveState("saving");
@@ -4256,6 +4268,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         <div className="status-line">{runtime(status)}</div>
         {centerMode === "canvas" ? (
           <KnowledgeCanvas
+            key={loadedSourceId}
             document={canvasDocument}
             notes={index.notes.map((note) => ({
               path: note.path,
@@ -4265,8 +4278,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
             }))}
             onChange={updateCanvasDocument}
             onOpenNote={openNoteTab}
-            readOnly={isCanvasReadOnlySource(sourceKind)}
-            saveState={canvasSaveState}
+            readOnly={canvasReadOnly}
+            saveState={sourceKind === "empty" ? "temporary" : canvasSaveState}
           />
         ) : shouldShowWorkspaceEmptyState(sourceKind, centerMode, Boolean(currentNote)) ? (
           <WorkspaceEmptyState
