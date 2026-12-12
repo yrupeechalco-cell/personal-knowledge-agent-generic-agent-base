@@ -1,4 +1,5 @@
 import { isMarkdownFile, normalizePath, safetyDecisionForPath, type NoteFile, type SafetyDecision, type SafetyManifest } from "@knowledge-agent/core";
+import { isVaultImagePath, type SnapshotImages } from "./vaultImages";
 import { KB_IGNORE, readLocalIgnore, readLocalNote, vaultDecision } from "./vaultText";
 
 export function createLocalFileInput(win: Window): HTMLInputElement | null {
@@ -80,10 +81,19 @@ export async function pickLocalSnapshot(win: Window, input: HTMLInputElement) {
     rules = file;
   }
   const ignore = await readLocalIgnore(rules, win);
+  const images: SnapshotImages = { files: new Map(), rules };
+  const singleRoot = Boolean(root) || entries.every(({ file }) => !file.webkitRelativePath);
   const safetyManifest: SafetyManifest = { allowed: [], excluded: [] };
   const allowed = new Map<string, { file: File; decision: SafetyDecision }>();
   for (const { file, path } of entries) {
-    if (!isMarkdownFile(path)) continue;
+    if (!isMarkdownFile(path)) {
+      const name = relative(path);
+      // Retain only unambiguous, verbatim paths from this selection, never the live input.
+      if (singleRoot && path === (file.webkitRelativePath || file.name) && isVaultImagePath(name)) {
+        images.files.set(name, images.files.has(name) ? null : file);
+      }
+      continue;
+    }
     const decision = vaultDecision(relative(path), ignore);
     if (!decision.allowed) {
       safetyManifest.excluded.push(decision);
@@ -102,5 +112,5 @@ export async function pickLocalSnapshot(win: Window, input: HTMLInputElement) {
     if (note) files.push(note);
   }
   files.sort((left, right) => left.path.localeCompare(right.path));
-  return { files, safetyManifest, sourceName: root || "本地 Markdown 文件" };
+  return { files, safetyManifest, sourceName: root || "本地 Markdown 文件", images };
 }

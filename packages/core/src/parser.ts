@@ -1,17 +1,23 @@
 import { isMarkdownFile, normalizePath, noteTitleFromPath } from "./path";
 import { markdownTokenPattern, scanNoteTags } from "./parserTags";
 import { parseFrontmatter } from "./propertiesFrontmatter";
+import { safetyDecisionForPath } from "./safety";
 import type { NoteFile, ParsedLink, ParsedNote } from "./types";
 
 const WIKILINK_RE = /(?<embed>!)?\[\[(?<wiki>[^\]\r\n]+)\]\]/g;
 const MARKDOWN_LINK_RE = /(?<!!)\[(?<label>[^\[\]\r\n]+)\]\((?<href>(?:[^()\r\n]|\([^()\r\n]*\))+)\)/;
 const LINK_TOKEN = markdownTokenPattern(/\\[\\\[]/, WIKILINK_RE, MARKDOWN_LINK_RE);
+const MARKDOWN_IMAGE_RE = /!\[(?<alt>[^\[\]\r\n]*)\]\((?<image>(?:[^()\r\n]|\([^()\r\n]*\))+)\)/;
+const PREVIEW_TOKEN = markdownTokenPattern(/\\[\\!\[]/, WIKILINK_RE, MARKDOWN_LINK_RE, MARKDOWN_IMAGE_RE);
+const INVALID_IMAGE_PART = /[\p{Cc}\p{Cs}\p{Bidi_Control}<>:"|?*#]|^\s|[.\s]$|%[\da-f]{2}/iu;
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)/i;
 const EXTERNAL = /^(?:[a-z][a-z\d+.-]*:|[/\\]{2})/i;
 const HEADING_RE = /^#{1,6}\s+(.+)$/gm;
 
 export interface NoteLinkSpan extends ParsedLink {
   start: number;
   end: number;
+  imagePath?: string;
   unresolved?: "missing-name" | "ambiguous" | "path";
 }
 
@@ -65,6 +71,65 @@ export function noteLinkSpans(note: ParsedNote): NoteLinkSpan[] {
   if (note.links.every((link): link is NoteLinkSpan => "start" in link && "end" in link)) return note.links;
   const { body } = parseFrontmatter(note.content);
   return scanMarkdownLinks(body, note.content.length - body.length);
+}
+
+// Merge in source order without mutating indexed spans or creating new note relationships.
+export function notePreviewLinkSpans(note: ParsedNote): NoteLinkSpan[] {
+  const links = noteLinkSpans(note);
+  if (!note.content.includes("![")) return links;
+  const { body } = parseFrontmatter(note.content);
+  const offset = note.content.length - body.length;
+  const preview: NoteLinkSpan[] = [];
+  let next = 0;
+  for (const match of body.matchAll(PREVIEW_TOKEN)) {
+    const { embed, wiki, image, alt } = match.groups!;
+    if (!embed && !image) continue;
+    let target: string;
+    try {
+      target = decodeURIComponent(image ?? wiki.split("|", 1)[0]);
+    } catch {
+      continue;
+    }
+    const imagePath = localImagePath(note.path, target, Boolean(image));
+    if (!imagePath) continue;
+
+    const start = offset + match.index;
+    const end = start + match[0].length;
+    while (next < links.length && links[next].end <= start) preview.push(links[next++]);
+    const link = links[next];
+    if (embed) {
+      if (link?.type === "embed" && link.start === start && link.end === end) {
+        preview.push({ ...link, imagePath });
+        next++;
+      }
+    } else if (!link || link.start >= end) {
+      preview.push({
+        start, end, type: "markdown", raw: target, target: normalizePath(target),
+        alias: alt.trim() || undefined, imagePath
+      });
+    }
+  }
+  return preview.concat(links.slice(next));
+}
+
+function localImagePath(source: string, target: string, markdown: boolean): string | undefined {
+  // normalizePath strips leading separators, including Windows rooted and UNC prefixes.
+  const path = target.replace(/\\/g, "/");
+  if (path.startsWith("/") || !/\.(?:png|jpe?g|webp|gif)$/i.test(path)) return;
+  const relative = markdown || /^\.{1,2}\//.test(path);
+  const base = relative ? source.slice(0, source.lastIndexOf("/") + 1) : "";
+  const parts: string[] = [];
+  for (const part of (base + path).split("/")) {
+    if (part === ".") continue;
+    if (part === "..") {
+      if (!parts.pop()) return;
+      continue;
+    }
+    if (!part || part.length > 255 || INVALID_IMAGE_PART.test(part) || WINDOWS_DEVICE.test(part)) return;
+    if (!safetyDecisionForPath(part).allowed) return;
+    parts.push(part);
+  }
+  return parts.join("/");
 }
 
 export function scanMarkdownLinks(body: string, offset = 0): NoteLinkSpan[] {

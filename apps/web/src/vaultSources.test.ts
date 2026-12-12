@@ -45,10 +45,16 @@ function directory(name: string, ...entries: (BrowserFileSystemDirectoryHandle |
     name,
     values: vi.fn(async function* () { yield* entries; }),
     getDirectoryHandle: vi.fn(async (path) => {
+      const child = entries.find((entry) => entry.name === path);
+      if (child?.kind === "directory") return child;
       if (path !== metadata.name) throw new Error("Unexpected directory");
       return metadata;
     }),
-    async getFileHandle() { throw new Error("Unexpected root file"); }
+    getFileHandle: vi.fn(async (path) => {
+      const child = entries.find((entry) => entry.name === path);
+      if (child?.kind !== "file") throw new Error("Unexpected root file");
+      return child;
+    })
   };
   return { root, metadata, canvas };
 }
@@ -293,7 +299,7 @@ describe("web vault sources", () => {
     const root = directory("Lab", file("A.md", new Uint8Array([0xc3, 0x28])),
       file("B.md", "a\0b"), file("C.md", "\uFEFF\uFFFD")).root;
     const vault = await loadBrowserDirectoryVault(browser(root).win);
-    expect(vault.files).toMatchObject([{ path: "C.md", content: "\uFFFD" }]);
+    expect(vault.files).toMatchObject([{ path: "C.md", content: "\uFEFF\uFFFD" }]);
     expect(vault.safetyManifest.allowed.map(({ path }) => path)).toEqual(["C.md"]);
     expect(vault.safetyManifest.excluded).toEqual([
       { path: "A.md", allowed: false, reason: "unreadable" },
@@ -568,10 +574,222 @@ describe("local file snapshots", () => {
   });
 });
 
+describe("local vault images", () => {
+  it("opens only the requested relative image on demand without creating files", async () => {
+    const bytes = new Uint8Array([0, 255, 7]);
+    const image = file("示例 1.JpEg", bytes);
+    const other = file("Other.png");
+    const assets = directory("Assets", image, other).root;
+    const root = directory("Lab", file("Note.md"), assets).root;
+    const adapter = createWebVaultAdapter(browser(root).win);
+    const vault = await adapter.openVault();
+    expect(vault.files.map(({ path }) => path)).toEqual(["Note.md"]);
+    expect(image.getFile).not.toHaveBeenCalled();
+    await expect(adapter.readVaultImage("Assets/示例 1.JpEg")).resolves.toEqual(bytes);
+    expect(root.getDirectoryHandle).toHaveBeenCalledWith("Assets");
+    expect(assets.getFileHandle).toHaveBeenCalledWith(image.name);
+    expect(other.getFile).not.toHaveBeenCalled();
+    expect(image.createWritable).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsafe or non-explicit image paths before any filesystem lookup", async () => {
+    const root = directory("Lab").root;
+    const adapter = createWebVaultAdapter(browser(root).win);
+    await adapter.openVault();
+    for (const path of [
+      "", "/a.png", "a.png/", "./a.png", "../a.png", "d/../a.png", "d/./a.png", "d//a.png",
+      "d\\a.png", "D:/a.png", "d/C:a.png", "//host/a.png", "https://host/a.png", "a.md:x.png",
+      "d/%2e%2e/a.png", "d%2fa.png", "d\0/a.png", "a\n.png", "d./a.png", "d /a.png", " a.png",
+      "CON.png", "d*/a.png", "a?b.png", "a#b.png", ".kb/a.png", ".git/a.png", "Secrets/a.png",
+      "d/账号.png", "a.svg", "a.png.exe", "a.md", "a", ".jpg"
+    ]) {
+      await expect(adapter.readVaultImage(path), path).rejects.toThrow();
+    }
+    expect(root.values).toHaveBeenCalledOnce();
+    expect(root.getDirectoryHandle).not.toHaveBeenCalled();
+    expect(root.getFileHandle).not.toHaveBeenCalled();
+  });
+
+  it("rechecks root rules including new, changed, ambiguous and invalid .kbignore files", async () => {
+    const image = file("a.gif", "a");
+    const assets = directory("Assets", image).root;
+    const root = directory("Lab", assets).root;
+    const adapter = createWebVaultAdapter(browser(root).win);
+    await adapter.openVault();
+    const rule = file(".KBIGNORE", "assets/");
+    const entries = [assets, rule];
+    vi.mocked(root.values).mockImplementation(async function* () { yield* entries; });
+    const read = () => adapter.readVaultImage("Assets/a.gif");
+    await expect(read()).rejects.toThrow(".kbignore");
+    vi.mocked(rule.getFile).mockResolvedValueOnce(new File(["!bad"], rule.name));
+    await expect(read()).rejects.toThrow(".kbignore");
+    entries.push(file(".kbignore"));
+    await expect(read()).rejects.toThrow(".kbignore");
+    expect(root.getDirectoryHandle).not.toHaveBeenCalled();
+    expect(image.getFile).not.toHaveBeenCalled();
+    entries.pop();
+    vi.mocked(rule.getFile).mockResolvedValueOnce(new File([""], rule.name));
+    await expect(read()).resolves.toEqual(new Uint8Array([97]));
+  });
+
+  it("keeps image files private to the selected snapshot and rechecks its rules on every request", async () => {
+    const { win, input } = inputBrowser();
+    const adapter = createWebVaultAdapter(win);
+    const rules = selectedFile("Lab/.kbignore", "b.jpg");
+    const image = selectedFile("Lab/d/b.JPG", "b");
+    const blocked = selectedFile("Lab/Secrets/c.png");
+    const ambiguous = [selectedFile("Lab/d/a.webp"), selectedFile("Lab/d/a.webp")];
+    const malformed = selectedFile("Lab/d//bad.png");
+    input.files = [selectedFile("Lab/n.md"), image, blocked, ...ambiguous, malformed, rules];
+    const vault = await adapter.openVault();
+    expect(vault).toMatchObject({ snapshotOnly: true, files: [{ path: "n.md" }] });
+    expect(vault).not.toHaveProperty("images");
+    expect(image.arrayBuffer).not.toHaveBeenCalled();
+    input.files = [selectedFile("Lab/d/b.JPG", "x")];
+    for (const path of ["d/b.JPG", "b.JPG", "Lab/d/b.JPG", "Secrets/c.png", "d/a.webp", "d/bad.png"]) {
+      await expect(adapter.readVaultImage(path)).rejects.toThrow();
+    }
+    for (const item of [image, blocked, ...ambiguous, malformed]) expect(item.arrayBuffer).not.toHaveBeenCalled();
+    rules.arrayBuffer.mockResolvedValueOnce(new TextEncoder().encode("c.jpg").buffer);
+    await expect(adapter.readVaultImage("d/b.JPG")).resolves.toEqual(new Uint8Array([98]));
+    await expect(adapter.readVaultImage("d/b.JPG")).rejects.toThrow(".kbignore");
+    expect(image.arrayBuffer).toHaveBeenCalledOnce();
+    await expect(adapter.saveCanvasDocument(createEmptyCanvasDocument())).rejects.toThrow("本地");
+  });
+
+  it("enforces the inclusive 8 MiB limit before reading and checks the actual byte count", async () => {
+    const { win, input } = inputBrowser();
+    const adapter = createWebVaultAdapter(win);
+    const limit = 8 * 1024 * 1024;
+    const large = selectedFile("Lab/large.png");
+    Object.defineProperty(large, "size", { value: limit + 1 });
+    const exact = selectedFile("Lab/exact.WeBp", new Uint8Array(limit));
+    const partial = selectedFile("Lab/partial.jpg", "abc");
+    partial.arrayBuffer.mockResolvedValueOnce(new ArrayBuffer(1));
+    input.files = [selectedFile("Lab/n.md"), large, exact, partial];
+    await adapter.openVault();
+    await expect(adapter.readVaultImage("large.png")).rejects.toThrow("8 MiB");
+    expect(large.arrayBuffer).not.toHaveBeenCalled();
+    await expect(adapter.readVaultImage("partial.jpg")).rejects.toThrow();
+    await expect(adapter.readVaultImage("exact.WeBp")).resolves.toHaveLength(limit);
+  });
+
+  it("aborts pending reads on same-name switches and never falls back to another selection", async () => {
+    const old = file("a.png", "a");
+    const { win, input, showDirectoryPicker } = inputBrowser(directory("Lab", old).root);
+    Object.assign(win, { showDirectoryPicker });
+    const adapter = createWebVaultAdapter(win);
+    await adapter.openVault();
+    const started = deferred<void>();
+    const pending = deferred<File>();
+    vi.mocked(old.getFile).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const reading = adapter.readVaultImage("a.png");
+    await started.promise;
+    Object.assign(win, { showDirectoryPicker: undefined });
+    const next = selectedFile("Lab/a.png", "b");
+    input.files = [selectedFile("Lab/n.md"), next];
+    await adapter.openVault();
+    const stale = selectedFile("Lab/a.png", "a");
+    pending.resolve(stale);
+    await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+    expect(stale.arrayBuffer).not.toHaveBeenCalled();
+    expect(next.arrayBuffer).not.toHaveBeenCalled();
+    await expect(adapter.readVaultImage("a.png")).resolves.toEqual(new Uint8Array([98]));
+    input.files = [selectedFile("Lab/n.md")];
+    await adapter.openVault();
+    await expect(adapter.readVaultImage("a.png")).rejects.toThrow();
+    expect(next.arrayBuffer).toHaveBeenCalledOnce();
+  });
+
+  it("discards bytes that arrive after a folder switch and isolates other adapters", async () => {
+    const old = file("a.png", "a");
+    const next = file("a.png", "b");
+    const { win, showDirectoryPicker } = browser(directory("Lab", old).root);
+    const first = createWebVaultAdapter(win);
+    const second = createWebVaultAdapter(win);
+    await first.openVault();
+    await second.openVault();
+    const started = deferred<void>();
+    const pending = deferred<ArrayBuffer>();
+    const image = selectedFile("a.png", "a");
+    image.arrayBuffer.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    vi.mocked(old.getFile).mockResolvedValueOnce(image);
+    const reading = first.readVaultImage("a.png");
+    await started.promise;
+    showDirectoryPicker.mockResolvedValueOnce(directory("Lab", next).root);
+    await first.openVault();
+    pending.resolve(new Uint8Array([97]).buffer);
+    await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+    expect(next.getFile).not.toHaveBeenCalled();
+    await expect(first.readVaultImage("a.png")).resolves.toEqual(new Uint8Array([98]));
+    await expect(second.readVaultImage("a.png")).resolves.toEqual(new Uint8Array([97]));
+  });
+
+  it("stops before reading a late rule file from the previous folder", async () => {
+    const rule = file(".kbignore");
+    const old = file("a.png", "a");
+    const next = file("a.png", "b");
+    const { win, showDirectoryPicker } = browser(directory("Lab", rule, old).root);
+    const adapter = createWebVaultAdapter(win);
+    await adapter.openVault();
+    const started = deferred<void>();
+    const pending = deferred<File>();
+    vi.mocked(rule.getFile).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const reading = adapter.readVaultImage("a.png");
+    await started.promise;
+    showDirectoryPicker.mockResolvedValueOnce(directory("Lab", next).root);
+    await adapter.openVault();
+    const late = selectedFile(".kbignore");
+    pending.resolve(late);
+    await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+    expect(late.arrayBuffer).not.toHaveBeenCalled();
+    expect(old.getFile).not.toHaveBeenCalled();
+    expect(next.getFile).not.toHaveBeenCalled();
+  });
+
+  it("does not treat several snapshot roots as one image library", async () => {
+    const { win, input } = inputBrowser();
+    const image = selectedFile("Two/a.png", "a");
+    input.files = [selectedFile("One/n.md"), image, selectedFile("Two/.kbignore", "*.png")];
+    const adapter = createWebVaultAdapter(win);
+    await adapter.openVault();
+    await expect(adapter.readVaultImage("Two/a.png")).rejects.toThrow();
+    expect(image.arrayBuffer).not.toHaveBeenCalled();
+  });
+});
+
 describe("web vault adapter", () => {
   function publicManifest() {
     return Response.json({ version: 1, branch: "main", files: [{ path: "Intro.md", size: 3 }] });
   }
+
+  it("detaches snapshot images for empty and public sources including the demo", async () => {
+    const { win, input } = inputBrowser();
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(publicManifest())
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response("abc"));
+    const adapter = createWebVaultAdapter(win, fetchMock);
+    const image = selectedFile("Lab/a.png", "a");
+    input.files = [selectedFile("Lab/n.md"), image];
+    await adapter.openVault();
+    await adapter.loadInitialVault();
+    await expect(adapter.readVaultImage("a.png")).rejects.toThrow();
+    await adapter.openVault();
+    await adapter.openPublicGitHubRepo("owner/demo");
+    await expect(adapter.readVaultImage("a.png")).rejects.toThrow();
+    expect(image.arrayBuffer).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 
   it("isolates same-name directories per adapter and directs new saves to the selected handle", async () => {
     const first = directory("Research");

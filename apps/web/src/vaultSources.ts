@@ -10,10 +10,14 @@ import { createEmptyVault, type KnowledgeWorkspaceAdapter, type LoadedVault } fr
 import type { BrowserFileSystemDirectoryHandle, BrowserFileSystemFileHandle, DirectoryPickerWindow } from "./browserTypes";
 import { githubRepositorySlug, loadPublicGitHubVault } from "./githubVaultSource";
 import { createLocalFileInput, pickLocalSnapshot } from "./localFilePicker";
+import { getDirectoryImage, isVaultImagePath, readImageBytes, type SnapshotImages } from "./vaultImages";
 import { KB_IGNORE, readLocalIgnore, readLocalNote, vaultDecision } from "./vaultText";
 
 const CANVAS_DIRECTORY = ".knowledge-agent";
 const CANVAS_FILE = "canvas.json";
+
+type LocalVault = { directory: BrowserFileSystemDirectoryHandle } | { directory: null; images: SnapshotImages };
+type Entry = BrowserFileSystemDirectoryHandle | BrowserFileSystemFileHandle;
 
 export function isDirectoryPickerSupported(win: Window = window): boolean {
   return typeof (win as DirectoryPickerWindow).showDirectoryPicker === "function";
@@ -38,13 +42,14 @@ export function createWebVaultAdapter(win: Window = window, fetchImpl?: typeof f
     openVault: () => session.loadBrowserDirectoryVault(win, () => setRepository(null)),
     openPublicGitHubRepo: (repository: string) =>
       session.loadGitHubVault(repository, fetchImpl, () => setRepository(repository)),
+    readVaultImage: (path: string) => session.readVaultImage(path, win),
     loadCanvasDocument: session.loadBrowserCanvasDocument,
     saveCanvasDocument: session.saveBrowserCanvasDocument
   } satisfies KnowledgeWorkspaceAdapter;
 }
 
 function createVaultSession() {
-  let activeDirectory: BrowserFileSystemDirectoryHandle | null = null;
+  let activeLocal: LocalVault | null = null;
   let canvas = { contents: null as string | null };
   let request = 0;
 
@@ -57,15 +62,15 @@ function createVaultSession() {
 
   function clearBrowserDirectoryVault() {
     startSelection();
-    activeDirectory = null;
+    activeLocal = null;
     canvas = { contents: null };
   }
 
-  function commit(id: number, directory: BrowserFileSystemDirectoryHandle | null, updateUrl?: () => void) {
+  function commit(id: number, local: LocalVault | null, updateUrl?: () => void) {
     if (id !== request) throw new DOMException("已切换到其他知识库。", "AbortError");
-    // A failed history update must leave the previous canvas target intact.
+    // A failed history update must leave the previous local selection intact.
     updateUrl?.();
-    activeDirectory = directory;
+    activeLocal = local;
     canvas = { contents: null };
   }
 
@@ -75,20 +80,20 @@ function createVaultSession() {
     if (typeof pickerWindow.showDirectoryPicker !== "function") {
       const input = createLocalFileInput(win);
       if (input) {
-        const snapshot = await pickLocalSnapshot(win, input);
+        const { images, ...snapshot } = await pickLocalSnapshot(win, input);
         const vault = { ...snapshot, sourceKind: "browser-directory", snapshotOnly: true } as const;
-        commit(id, null, updateUrl);
+        commit(id, { directory: null, images }, updateUrl);
         return vault;
       }
       const reason = "当前浏览器不支持文件夹选择器。请使用最新版 Chrome 或 Edge。";
-      if (activeDirectory) throw new Error(reason);
+      if (activeLocal) throw new Error(reason);
       return createEmptyVault(reason);
     }
 
     const root = await pickerWindow.showDirectoryPicker({ mode: "readwrite" });
     const { files, safetyManifest } = await scanDirectory(root);
     const vault: LoadedVault = { files, sourceName: root.name, sourceKind: "browser-directory", safetyManifest };
-    commit(id, root, updateUrl);
+    commit(id, { directory: root }, updateUrl);
     return vault;
   }
 
@@ -113,8 +118,30 @@ function createVaultSession() {
     },
     loadBrowserDirectoryVault,
     loadGitHubVault,
+    async readVaultImage(path: string, win: Window) {
+      const local = activeLocal;
+      if (!local) throw new Error("请先打开本地知识库。");
+      if (!isVaultImagePath(path)) throw new Error("图片路径不安全或格式不支持。");
+      const checkCurrent = () => {
+        if (activeLocal !== local) throw new DOMException("已切换到其他知识库。", "AbortError");
+      };
+
+      const ignore = local.directory
+        ? await readDirectoryIgnore(local.directory, { win, checkCurrent })
+        : await readLocalIgnore(local.images.rules, win, checkCurrent);
+      checkCurrent();
+      if (ignore(path)) throw new Error("图片已被 .kbignore 排除。");
+      const image = local.directory
+        ? await getDirectoryImage(local.directory, path, checkCurrent)
+        : local.images.files.get(path);
+      checkCurrent();
+      if (!image || image.name !== path.split("/").at(-1)) throw new Error("未找到匹配的本地图片。");
+      const bytes = await readImageBytes(image, win);
+      checkCurrent();
+      return bytes;
+    },
     async loadBrowserCanvasDocument() {
-      const root = activeDirectory;
+      const root = activeLocal?.directory;
       const current = canvas;
       if (!root) return null;
       const contents = await readCanvas(root);
@@ -124,7 +151,7 @@ function createVaultSession() {
     },
     async saveBrowserCanvasDocument(document: KnowledgeCanvasDocument) {
       const current = canvas;
-      current.contents = await writeCanvas(activeDirectory, document, current.contents);
+      current.contents = await writeCanvas(activeLocal?.directory ?? null, document, current.contents);
     }
   };
 }
@@ -187,18 +214,28 @@ export async function readMarkdownFilesFromDirectory(root: BrowserFileSystemDire
   return (await scanDirectory(root)).files;
 }
 
-async function scanDirectory(root: BrowserFileSystemDirectoryHandle) {
+async function readDirectoryIgnore(
+  root: BrowserFileSystemDirectoryHandle,
+  { entries, win, checkCurrent }: { entries?: Entry[]; win?: Window; checkCurrent?: () => void }
+) {
   if (!safetyDecisionForPath(root.name).allowed) throw new Error("所选文件夹已被安全规则排除。");
+  let rule: BrowserFileSystemFileHandle | undefined;
+  for await (const entry of root.values()) {
+    checkCurrent?.();
+    entries?.push(entry);
+    if (entry.name.toLowerCase() !== KB_IGNORE) continue;
+    if (rule || entry.kind !== "file") throw new Error("无效的根目录 .kbignore 文件。");
+    rule = entry;
+  }
+  checkCurrent?.();
+  return readLocalIgnore(rule?.getFile(), win, checkCurrent);
+}
+
+async function scanDirectory(root: BrowserFileSystemDirectoryHandle) {
   const files: NoteFile[] = [];
   const safetyManifest: SafetyManifest = { allowed: [], excluded: [] };
-
-  type Entry = BrowserFileSystemDirectoryHandle | BrowserFileSystemFileHandle;
   const entries: Entry[] = [];
-  for await (const entry of root.values()) entries.push(entry);
-  const rules = entries.filter((entry) => entry.name.toLowerCase() === KB_IGNORE);
-  const [rule] = rules;
-  if (rules.length > 1 || rule?.kind === "directory") throw new Error("无效的根目录 .kbignore 文件。");
-  const ignore = await readLocalIgnore(rule?.getFile());
+  const ignore = await readDirectoryIgnore(root, { entries });
 
   async function walkDirectory(items: Entry[] | AsyncIterable<Entry>, prefix: string) {
     for await (const entry of items) {

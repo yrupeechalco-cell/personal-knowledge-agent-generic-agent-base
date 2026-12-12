@@ -16,7 +16,7 @@ export function vaultDecision(path: string, ignore: (path: string) => boolean): 
     : decision;
 }
 
-function readBytes(file: File, win?: Window): Promise<ArrayBuffer> {
+export function readBytes(file: File, win?: Window): Promise<ArrayBuffer> {
   if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
   return new Promise((resolve, reject) => {
     const reader = new ((win ?? window) as typeof window).FileReader();
@@ -28,12 +28,13 @@ function readBytes(file: File, win?: Window): Promise<ArrayBuffer> {
   });
 }
 
-export async function readLocalIgnore(source?: File | Promise<File>, win?: Window) {
+export async function readLocalIgnore(source?: File | Promise<File>, win?: Window, checkCurrent?: () => void) {
   if (!source) return parseKbIgnore("");
   let bytes: ArrayBuffer;
   let file: File;
   try {
     file = await source;
+    checkCurrent?.();
     if (file.size > MAX_KB_IGNORE_BYTES) throw new Error(".kbignore 超过 64 KiB 限制。");
     bytes = await readBytes(file, win);
   } catch (error) {
@@ -51,8 +52,9 @@ export function decodeIgnore(bytes: ArrayBuffer | Uint8Array) {
   return parseKbIgnore(text);
 }
 
-export function decodeNote(bytes: ArrayBuffer | Uint8Array): string | null {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+export function decodeNote(bytes: ArrayBuffer | Uint8Array, keepBom = false): string | null {
+  // Local drafts may be written back or downloaded. Preserve their original file signature.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: keepBom });
   try {
     const text = decoder.decode(bytes);
     return text.includes("\0") ? null : text;
@@ -63,7 +65,7 @@ export function decodeNote(bytes: ArrayBuffer | Uint8Array): string | null {
 
 export async function readLocalNote(file: File, decision: SafetyDecision, manifest: SafetyManifest, win?: Window): Promise<NoteFile | null> {
   // Keep permission and I/O failures distinct from malformed note contents.
-  const content = decodeNote(await readBytes(file, win));
+  const content = decodeNote(await readBytes(file, win), true);
   const { path } = decision;
   if (content === null) {
     manifest.excluded.push({ path, allowed: false, reason: "unreadable" });
