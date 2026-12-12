@@ -491,7 +491,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   const shortcutMap = useMemo(() => resolveShortcutMap(shortcutOverrides), [shortcutOverrides]);
   const [draftFiles, setFiles, filesRef] = useLiveValue<NoteFile[]>(initialVault.files);
   const [baseFiles, setBaseFiles, baseRef] = useLiveValue<NoteFile[]>(initialVault.files);
-  const [conflicts, setConflicts, conflictsRef] = useLiveValue<ReadonlySet<string>>(new Set());
+  // The immutable write guard stays in baseFiles. Only the comparison uses the latest disk text.
+  const [conflicts, setConflicts, conflictsRef] = useLiveValue<ReadonlyMap<string, string | undefined>>(new Map());
   const [sourceName, setSourceName] = useState(initialVault.sourceName);
   const [sourceKind, setSourceKind] = useState<SourceKind>(initialVault.sourceKind);
   const [snapshotOnly, setSnapshotOnly, snapshotOnlyRef] = useLiveValue(false);
@@ -1303,7 +1304,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     () => buildExplorerModel(centerMode === "explorer" ? index.notes : [], explorerQuery, explorerScope),
     [centerMode, explorerQuery, explorerScope, index.notes]
   );
-  const draftChanges = useMemo(() => buildDraftChanges(baseFiles, draftFiles), [baseFiles, draftFiles]);
+  const draftChanges = useMemo(() => buildDraftChanges(baseFiles, draftFiles, conflicts), [baseFiles, draftFiles, conflicts]);
   const autoSaveChanges = useMemo(() => selectAutoSaveChanges(draftChanges), [draftChanges]);
   const dirtyPaths = useMemo(() => draftChanges.map((change) => change.path), [draftChanges]);
   const dirtySafety = buildSafetyManifest(dirtyPaths);
@@ -1551,7 +1552,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   function acceptDiskResult(result: WriteChangesResult, changes: DraftChange[], before?: NoteFile[], moves: PathMove[] = []) {
     const disk = result.files ?? applyWrittenChanges(baseRef.current, changes);
     if (before) {
-      const merged = reconcileDiskSnapshot(disk, before, filesRef.current, moves);
+      const merged = reconcileDiskSnapshot(disk, before, filesRef.current, moves, conflictsRef.current);
       setBaseFiles(merged.base);
       setFiles(merged.files);
       const blocked = new Set(merged.conflicts);
@@ -1561,7 +1562,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         restricted.forEach((path) => blocked.add(path));
         removeDeletedNotesFromUi(restricted);
       }
-      setConflicts(blocked);
+      const versions = new Map<string, string | undefined>([...blocked].map((path) => [path, undefined]));
+      if (versions.size) {
+        for (const file of disk) if (versions.has(file.path)) versions.set(file.path, file.content);
+      }
+      setConflicts(versions);
     } else {
       setBaseFiles(disk);
     }
@@ -1711,13 +1716,13 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
         if (switchingRef.current) return;
         if (scanErrorRef.current) setStatus(t("已重新读取知识库。"));
         const dirty = buildDraftChanges(baseRef.current, filesRef.current);
-        if (dirty.length) {
+        if (dirty.length || conflictsRef.current.size) {
           acceptDiskResult({ ...vault, message: "" }, [], baseRef.current);
           return;
         }
         if (!buildDraftChanges(baseRef.current, vault.files).length) {
           updateSafety(vault.safetyManifest);
-          setConflicts(new Set());
+          setConflicts(new Map());
           return;
         }
         refreshLoadedVault(
@@ -1762,7 +1767,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     indexCache.current = { source: sourceRevision.current, files: vault.files, index: nextIndex };
     setFiles(vault.files);
     setBaseFiles(vault.files);
-    setConflicts(new Set());
+    setConflicts(new Map());
     setSourceName(vault.sourceName);
     setSourceKind(vault.sourceKind);
     setSourceSafety(vault.safetyManifest);
@@ -1816,7 +1821,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     const existingPaths = new Set(nextIndex.notes.map((note) => note.path));
     setFiles(vault.files);
     setBaseFiles(vault.files);
-    setConflicts(new Set());
+    setConflicts(new Map());
     setSourceName(vault.sourceName);
     setSourceKind(vault.sourceKind);
     updateSafety(vault.safetyManifest);
@@ -3558,7 +3563,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
   }
 
   function hasPendingDrafts() {
-    return canvasDirtyRef.current || buildDraftChanges(baseRef.current, filesRef.current).length > 0;
+    return canvasDirtyRef.current || conflictsRef.current.size > 0 || buildDraftChanges(baseRef.current, filesRef.current).length > 0;
   }
 
   async function flushWorkspace() {
@@ -3597,7 +3602,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     await flushWorkspace();
     if (!hasPendingDrafts()) return;
     if (sourceKindRef.current === "desktop" && adapter.writeChanges &&
-        selectAutoSaveChanges(buildDraftChanges(baseRef.current, filesRef.current)).length) {
+        (conflictsRef.current.size || selectAutoSaveChanges(buildDraftChanges(baseRef.current, filesRef.current)).length)) {
       throw new Error(t("仍有未写回的改动。"));
     }
     if (!window.confirm(t("还有未写回的改动。离开将丢失这些改动，确定继续？"))) {
@@ -3864,6 +3869,11 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           throw new Error(t("草稿已变化，请重新选择。"));
         }
         const original = disk.files.filter(matches);
+        if (original[0]?.content !== conflicts.get(change.path)) {
+          acceptDiskResult({ ...disk, message: "" }, [], baseRef.current);
+          setStatus(t("磁盘内容再次变化，已刷新对比。"));
+          return;
+        }
         const replace = (rows: NoteFile[]) => [...rows.filter((file) => !matches(file)), ...original];
         setBaseFiles(replace);
         setFiles(replace);
@@ -3886,7 +3896,8 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
       await serializeNotes(async () => {
         const matches = (file: NoteFile) => file.path === change.path;
         const local = filesRef.current.find(matches);
-        if (!local || local.content !== change.after || baseRef.current.find(matches)?.content === local.content) {
+        if (!local || local.content !== change.after ||
+            (!conflictsRef.current.has(change.path) && baseRef.current.find(matches)?.content === local.content)) {
           throw new Error(t("草稿已变化，请重新选择。"));
         }
         const disk = await adapter.readActiveVault!();
@@ -5284,7 +5295,7 @@ function DraftChangesPanelWithTrash({
   onAuthorizeTrash(entry: TrashEntry): void;
   onRestoreTrash(entry: TrashEntry): void;
   onKeepCopy?(change: DraftChange): void;
-  conflicts?: ReadonlySet<string>;
+  conflicts: ReadonlyMap<string, string | undefined>;
   isExcluded?(path: string): boolean;
   onUseDisk?(change: DraftChange): void;
   onWrite(): void;
@@ -5296,7 +5307,7 @@ function DraftChangesPanelWithTrash({
 }) {
   const { locale, runtime, t } = useLocalization();
   const blocked = safety.excluded.length > 0;
-  const hasConflict = changes.some((change) => conflicts?.has(change.path));
+  const hasConflict = changes.some((change) => conflicts.has(change.path));
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -5368,16 +5379,18 @@ function DraftChangesPanelWithTrash({
                   <Download size={14} />
                 </button>
               </div>
-              {conflicts?.has(change.path) && (
+              {conflicts.has(change.path) && (
                 <div className="draft-warning">
-                  <span>{isExcluded?.(change.path) ? t("该路径已排除，草稿仅可下载。") : t("磁盘版本已变化，已暂停写回。下方对比的是编辑前的版本与本地草稿。")}</span>
+                  <span>{isExcluded?.(change.path) ? t("该路径已排除，草稿仅可下载。")
+                    : conflicts.get(change.path) === undefined ? t("磁盘上已找不到这篇笔记，已暂停写回。")
+                    : t("磁盘版本已变化，写回暂停。下方对比磁盘版本（−）与本地草稿（+）。")}</span>
                   {onUseDisk && (
                     <button className="icon-button" disabled={writing} type="button" onClick={() => onUseDisk(change)}
                       aria-label={t(isExcluded?.(change.path) ? "丢弃草稿" : "使用磁盘版本")} title={t(isExcluded?.(change.path) ? "丢弃草稿" : "使用磁盘版本")}><RotateCcw size={15} /></button>
                   )}
                 </div>
               )}
-              <ChangePreview before={change.before} after={change.after} />
+              <ChangePreview before={conflicts.has(change.path) ? conflicts.get(change.path) : change.before} after={change.after} />
             </article>
           ))
         )}
@@ -5886,13 +5899,15 @@ function excludedPaths(manifest: SafetyManifest) {
   };
 }
 
-function withoutConflict(conflicts: ReadonlySet<string>, path: string) {
-  const next = new Set(conflicts);
+function withoutConflict(conflicts: ReadonlyMap<string, string | undefined>, path: string) {
+  const next = new Map(conflicts);
   next.delete(path);
   return next;
 }
 
-export function buildDraftChanges(baseFiles: NoteFile[], files: NoteFile[]): DraftChange[] {
+export function buildDraftChanges(
+  baseFiles: NoteFile[], files: NoteFile[], paused?: ReadonlyMap<string, string | undefined>
+): DraftChange[] {
   const baseByPath = new Map(baseFiles.map((file) => [normalizePath(file.path), file]));
   const nextByPath = new Map(files.map((file) => [normalizePath(file.path), file]));
   const changes: DraftChange[] = [];
@@ -5904,7 +5919,7 @@ export function buildDraftChanges(baseFiles: NoteFile[], files: NoteFile[]): Dra
       changes.push({ path: file.path, kind: "created", after: file.content });
       continue;
     }
-    if (base.content !== file.content) {
+    if (base.content !== file.content || paused?.has(file.path)) {
       changes.push({ path: file.path, kind: "modified", before: base.content, after: file.content });
     }
   }

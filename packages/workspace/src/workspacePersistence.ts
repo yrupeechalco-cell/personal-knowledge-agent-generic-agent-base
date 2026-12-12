@@ -48,9 +48,12 @@ function draftDestinations(moves: PathMove[], original: Map<string, NoteFile>, l
 
 // Replay only edits made since the operation started. The returned base is the
 // write precondition for each draft, not necessarily a copy of the latest disk.
-export function reconcileDiskSnapshot(disk: NoteFile[], before: NoteFile[], current: NoteFile[], moves: PathMove[] = []) {
+export function reconcileDiskSnapshot(
+  disk: NoteFile[], before: NoteFile[], current: NoteFile[], moves: PathMove[] = [],
+  paused?: ReadonlyMap<string, string | undefined>
+) {
   const conflicts: string[] = [];
-  if (current === before) return { files: disk, base: disk, conflicts };
+  if (current === before && !paused?.size) return { files: disk, base: disk, conflicts };
 
   const original = byPath(before);
   const local = byPath(current);
@@ -60,7 +63,9 @@ export function reconcileDiskSnapshot(disk: NoteFile[], before: NoteFile[], curr
   for (const id of new Set([...original.keys(), ...local.keys()])) {
     const old = original.get(id);
     const draft = local.get(id);
-    if (draft?.content === old?.content) continue;
+    // Undo may have brought a paused draft back to its opening text. It still
+    // differs from disk; a second watcher event must not discard that copy.
+    if (draft?.content === old?.content && !paused?.has(id)) continue;
 
     const path = renamed.get(id) ?? id;
     const external = base.get(path);

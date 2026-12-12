@@ -121,6 +121,72 @@ describe("desktop persistence boundaries", () => {
     confirm.mockRestore();
   });
 
+  it("shows the latest disk diff and keeps recovery reachable after undoing to the opening version", async () => {
+    const disk = vault("first vault", "other writer");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, close, editor, write } = await openEditor({
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("local version");
+    act(() => notify(disk, ["A.md"]));
+    edit("first");
+    expect(await close()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    const preview = () => document.querySelector(".draft-card .change-preview")?.textContent;
+    expect(preview()).toContain("- other writer");
+    expect(preview()).toContain("+ first");
+    disk.files[0].content = "even newer";
+    act(() => notify(disk, ["A.md"]));
+    expect(preview()).toContain("- even newer");
+    expect(editor.value).toBe("first");
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "保留两份" }));
+    await screen.findByRole("tab", { name: /副本/ });
+    expect(write).toHaveBeenCalledExactlyOnceWith([{ kind: "created", path: "A - 副本.md", after: "first" }]);
+    expect(await close()).toBe(true);
+    fireEvent.click(screen.getAllByTitle("A.md")[0]);
+    expect((screen.getByLabelText("Markdown 编辑器") as HTMLTextAreaElement).value).toBe("even newer");
+  });
+
+  it("refreshes a stale review instead of dropping a draft against unseen disk content", async () => {
+    const latest = vault("first vault", "second external edit");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, editor, write } = await openEditor({
+      readActiveVault: async () => latest,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("draft");
+    act(() => notify(vault("first vault", "first external edit"), ["A.md"]));
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "使用磁盘版本" })));
+      expect(editor.value).toBe("draft");
+      expect(document.querySelector(".change-remove")?.textContent).toContain("second external edit");
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "使用磁盘版本" })));
+      expect(editor.value).toBe("second external edit");
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("identifies an externally deleted note, never silently recreating it", async () => {
+    const disk = { ...vault("first vault"), files: [] };
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, close, write } = await openEditor({
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("a local paragraph");
+    act(() => notify(disk, ["A.md"]));
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    expect(screen.getByText(/磁盘上已找不到这篇笔记/)).toBeTruthy();
+    expect(await close()).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("recovers from invalid rules without saving while the watcher is paused", async () => {
     let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
     let fail!: (error: unknown) => void;
