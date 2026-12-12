@@ -1,6 +1,7 @@
 import {
   getNote,
   noteLinkSpans,
+  notePreviewLinkSpans,
   type EditableArticleProfile,
   type NoteGraph,
   type ParsedNote,
@@ -41,6 +42,8 @@ export interface NotePosition {
 
 export interface NoteEditorProps {
   positions?: Map<string, NotePosition>;
+  readVaultImage?: InlinePreviewOptions["readVaultImage"];
+  imageScope?: number;
   note?: ParsedNote;
   index?: VaultIndex;
   miniGraph?: NoteGraph;
@@ -111,6 +114,8 @@ const SLASH_COMMANDS: SlashCommandDefinition[] = [
 
 export function NoteEditor({
   positions,
+  readVaultImage,
+  imageScope,
   note,
   index,
   miniGraph,
@@ -397,9 +402,9 @@ export function NoteEditor({
           ) : null}
         </div>
       ) : (
-        <article className="markdown-preview" ref={attachArticle}>
+        <article className="markdown-preview" ref={attachArticle} key={imageScope}>
           {renderPreview({
-            note, index, onSelectGraphNode, resolveNote, t,
+            note, index, onSelectGraphNode, resolveNote, t, readVaultImage,
             onToggleTask: readOnly ? undefined : (offset, checked) => {
               const { content } = note;
               if (/^\[[ xX]\]$/.test(content.slice(offset - 1, offset + 2))) {
@@ -516,7 +521,8 @@ function visibleNoteText(content: string): string {
 function renderPreview(options: InlinePreviewOptions & { note: ParsedNote }) {
   const { note } = options;
   const indexed = options.index && getNote(options.index, note.path);
-  const links = noteLinkSpans(indexed?.content === note.content ? indexed : note);
+  const source = indexed?.content === note.content ? indexed : note;
+  const links = options.readVaultImage ? notePreviewLinkSpans(source) : noteLinkSpans(source);
   const { blocks, definitions, footnotes } = parseMarkdownPreview(note.content, links);
   const nodes = renderBlocks(blocks, { ...options, footnotes });
   if (footnotes.size === 0) return nodes;

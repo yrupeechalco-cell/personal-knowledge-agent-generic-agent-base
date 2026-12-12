@@ -1,5 +1,6 @@
 import { getNote, type NoteLinkSpan, type ParsedNote, type VaultIndex } from "@knowledge-agent/core";
 import { createElement, Fragment, type ReactNode } from "react";
+import { VaultImage } from "./VaultImage";
 import { INLINE_TOKEN, type PreviewBlock, type PreviewLine } from "./markdownPreview";
 
 export interface InlinePreviewOptions {
@@ -7,6 +8,7 @@ export interface InlinePreviewOptions {
   index?: VaultIndex;
   onSelectGraphNode?(path: string, heading?: string): void;
   resolveNote?(target: string): ParsedNote | undefined;
+  readVaultImage?(path: string): Promise<Uint8Array>;
   renderCitation?(link: NoteLinkSpan, following: string): ReactNode;
   t?: (source: string, values?: Record<string, string | number>) => string;
   footnotes?: Map<string, string>;
@@ -123,6 +125,12 @@ export function renderInlineMarkdownNodes(
       const end = link.end - start;
       nodes.push(<Fragment key={link.start}>{options.renderCitation(link, text.slice(end, end + 40))}</Fragment>);
       cursor = end;
+      continue;
+    }
+    if (link.imagePath && options.readVaultImage) {
+      nodes.push(<VaultImage key={link.start + ":" + link.imagePath} path={link.imagePath}
+        alias={link.alias} read={options.readVaultImage} />);
+      cursor = link.end - start;
       continue;
     }
     const { target, heading, alias } = link;

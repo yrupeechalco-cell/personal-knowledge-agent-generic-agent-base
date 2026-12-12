@@ -154,6 +154,20 @@ describe("vault link targets", () => {
     ]);
   });
 
+  it("keeps file attachments out of knowledge edges without losing embedded Markdown or real references", () => {
+    const files = [
+      { path: "Study.md", content: "![[cover.png|320]] ![[notes.pdf#page=3]] ![[scan.JPEG]] ![[Lesson]] [[cover.png]]" },
+      { path: "Lesson.md", content: "Chapter" },
+      { path: "cover.png.md", content: "Markdown namesake" }
+    ];
+    const index = buildVaultIndex(files);
+    expect(index.noteByPath.get("study.md")?.links).toHaveLength(5);
+    expect(index.outlinks.get("Study.md")?.map(({ target }) => target)).toEqual(["Lesson.md", "cover.png.md"]);
+    expect(index.unresolvedLinks).toEqual([]);
+    expect(index.backlinks.get("cover.png.md")).toHaveLength(1);
+    expect(buildNoteGraph(index, "Study.md").nodes).toHaveLength(3);
+  });
+
   it("allows creating only missing Wiki concepts from an unresolved graph node", () => {
     const index = buildVaultIndex([
       { path: "Lab/Index.md", content: "[[New idea]] [[Shared]] [[Folder/Unknown]] ![[image.png]] [note](Topic.md)" },

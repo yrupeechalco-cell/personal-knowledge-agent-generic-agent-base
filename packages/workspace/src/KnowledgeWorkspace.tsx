@@ -4682,6 +4682,9 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
           <NoteEditor
             key={loadedSourceId}
             positions={notePositions}
+            imageScope={policyRevision.current}
+            readVaultImage={!scanError && (sourceKind === "desktop" || sourceKind === "browser-directory")
+              ? adapter.readVaultImage : undefined}
             index={index}
             miniGraph={currentNoteGraph}
             mode={isReadOnlyContent ? "preview" : editorMode}

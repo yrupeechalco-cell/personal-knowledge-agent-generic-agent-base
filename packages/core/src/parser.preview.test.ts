@@ -24,7 +24,7 @@ describe("notePreviewLinkSpans", () => {
     expect(note.links).toStrictEqual(original);
     expect(noteLinkSpans(note)).toStrictEqual(original);
     const graph = buildNoteGraph(index, note.path);
-    expect(graph.edges.map(edge => edge.target)).toEqual(["Lab/Topic.md", "文件夹/图片.png", "Lab/Topic.md"]);
+    expect(graph.edges.map(edge => edge.target)).toEqual(["Lab/Topic.md", "Lab/Topic.md"]);
     expect(graph.nodes.some(node => node.canCreate)).toBe(false);
   });
 

@@ -3,6 +3,10 @@ import { parseNote, type NoteLinkSpan } from "./parser";
 import { safetyDecisionForPath } from "./safety";
 import type { GraphEdge, GraphNode, NoteFile, NoteGraph, ParsedLink, ParsedLinkEdge, ParsedNote, VaultIndex } from "./types";
 
+// Keep the source spans for previews and move reviews. A file embed is not a
+// missing concept, even if an unrelated note has the same filename as its title.
+const ASSET = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg|pdf|mp[34]|webm|wav|ogg|m4[av]|mov|flac|docx?|pptx?|xlsx?)$/i;
+
 interface LinkLookup {
   noteByPath: VaultIndex["noteByPath"];
   byStem: Map<string, string | undefined>;
@@ -61,7 +65,13 @@ export function buildVaultIndex(files: NoteFile[], options: IndexOptions = {}): 
 
   for (const [i, note] of notes.entries()) {
     const cached = sameTargets && previous.notes[i] === note ? previous.outlinks.get(note.path) : undefined;
-    const edges = cached ?? note.links.map((link) => linkToEdge(note.path, link, lookup));
+    const edges = cached ?? [];
+    if (!cached) {
+      for (const link of note.links) {
+        if (link.type === "embed" && ASSET.test(link.target)) continue;
+        edges.push(linkToEdge(note.path, link, lookup));
+      }
+    }
     outlinks.set(note.path, edges);
     for (const edge of edges) {
       if (!edge.resolved) {

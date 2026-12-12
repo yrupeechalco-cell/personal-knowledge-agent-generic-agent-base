@@ -6,6 +6,12 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "图片格式无效或尺寸过大。": "Unsupported, damaged or oversized image.",
+  "请先重新选择本地 Markdown 知识库": "Select your local Markdown folder again to allow picture access.",
+  "无法读取本地图片，请检查路径、排除规则及 8 MiB 大小限制。": "Cannot read this picture. Check its path, exclusions and the 8 MiB limit.",
+  "读取图片": "Loading image",
+  "收起图片": "Hide image",
+  "查看图片": "View image",
   "已打开的工作区标签": "Open workspace tabs",
   "未保存的改动": "Unsaved changes",
   "关闭 {title}": "Close {title}",
