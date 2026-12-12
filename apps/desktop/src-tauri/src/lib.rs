@@ -18,6 +18,13 @@ mod codex_bridge;
 mod note_write;
 #[cfg(test)]
 mod note_write_tests;
+mod trash;
+#[cfg(test)]
+mod trash_reliability_tests;
+
+use trash::{load_trash_index, purge_expired_trash, restore_trash_entry_by_id};
+#[cfg(test)]
+use trash::{move_note_to_trash_at, purge_expired_trash_at, trash_index_path};
 
 const TRASH_DIR: &str = ".knowledge-agent-trash";
 const TRASH_FILES_DIR: &str = "files";
@@ -534,8 +541,7 @@ fn preview_trash_entry(root: String, id: String) -> Result<TrashEntryPreview, St
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| "trash entry not found or already purged".to_string())?;
-    let full_path = safe_internal_join(&root_path, &entry.trash_path)?;
-    let metadata = fs::metadata(&full_path).map_err(|error| error.to_string())?;
+    let (full_path, metadata) = trash::payload(&root_path, &entry)?;
     let (content, truncated) = read_utf8_preview(&full_path, MAX_READ_ONLY_PREVIEW_BYTES as usize)?;
     Ok(TrashEntryPreview {
         id: entry.id,
@@ -591,11 +597,11 @@ fn move_notes_atomic(root: String, moves: Vec<PathMove>) -> Result<(), String> {
 fn delete_note(root: String, path: String, expected_content: Option<String>) -> Result<(), String> {
     let root_path = PathBuf::from(root);
     let _write = note_write::lock()?;
-    let full_path = note_write::checked_path(&root_path, &path)?;
+    let full_path = trash::checked_note_path(&root_path, &path)?;
     purge_expired_trash(&root_path)?;
     note_write::check_content(&full_path, &path, expected_content.as_deref())?;
     if expected_content.is_some() || full_path.try_exists().map_err(|e| e.to_string())? {
-        move_note_to_trash(&root_path, &path, &full_path)
+        trash::move_note_to_trash(&root_path, &path, &full_path, expected_content.as_deref())
             .map_err(|error| format!("无法将笔记「{path}」移入回收站：{error}"))?;
     }
     Ok(())
@@ -2059,180 +2065,6 @@ fn rollback_move_transaction(
     if let Some(transaction_root) = staged.first().and_then(|entry| entry.3.parent()) {
         let _ = fs::remove_dir_all(transaction_root);
     }
-}
-
-fn move_note_to_trash(
-    root: &Path,
-    original_path: &str,
-    full_path: &Path,
-) -> Result<TrashEntry, String> {
-    move_note_to_trash_at(root, original_path, full_path, now_ms()?)
-}
-
-fn move_note_to_trash_at(
-    root: &Path,
-    original_path: &str,
-    full_path: &Path,
-    deleted_at_ms: u64,
-) -> Result<TrashEntry, String> {
-    let normalized = original_path.replace('\\', "/");
-    let id = format!("{deleted_at_ms}-{}", sanitize_trash_id(&normalized));
-    let trash_relative = format!("{TRASH_DIR}/{TRASH_FILES_DIR}/{id}/{normalized}");
-    let trash_full_path = root.join(&trash_relative);
-    if let Some(parent) = trash_full_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::rename(full_path, &trash_full_path).map_err(|error| error.to_string())?;
-
-    let entry = TrashEntry {
-        id,
-        original_path: normalized,
-        trash_path: trash_relative,
-        deleted_at_ms,
-        purge_after_ms: deleted_at_ms.saturating_add(TRASH_RETENTION_MS),
-    };
-    let mut index = load_trash_index(root)?;
-    index.entries.retain(|existing| existing.id != entry.id);
-    index.entries.push(entry.clone());
-    index
-        .entries
-        .sort_by(|left, right| right.deleted_at_ms.cmp(&left.deleted_at_ms));
-    save_trash_index(root, &index)?;
-    Ok(entry)
-}
-
-fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<(), String> {
-    let mut index = load_trash_index(root)?;
-    let Some(position) = index.entries.iter().position(|entry| entry.id == id) else {
-        return Err("trash entry not found or already purged".to_string());
-    };
-    let entry = index.entries.remove(position);
-    ensure_allowed_path(&entry.original_path)?;
-    let trash_full_path = safe_internal_join(root, &entry.trash_path)?;
-    if !trash_full_path.exists() {
-        save_trash_index(root, &index)?;
-        return Err("trash file is missing".to_string());
-    }
-    let restore_path = unique_restore_path(root, &entry.original_path)?;
-    if let Some(parent) = restore_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::rename(&trash_full_path, restore_path).map_err(|error| error.to_string())?;
-    cleanup_empty_parents(root, trash_full_path.parent());
-    save_trash_index(root, &index)?;
-    Ok(())
-}
-
-fn purge_expired_trash(root: &Path) -> Result<(), String> {
-    purge_expired_trash_at(root, now_ms()?)
-}
-
-fn purge_expired_trash_at(root: &Path, now_ms: u64) -> Result<(), String> {
-    if !trash_index_path(root).exists() {
-        return Ok(());
-    }
-    let index = load_trash_index(root)?;
-    let mut kept = Vec::new();
-    for entry in index.entries {
-        if now_ms >= entry.purge_after_ms {
-            let trash_full_path = safe_internal_join(root, &entry.trash_path)?;
-            if trash_full_path.exists() {
-                fs::remove_file(&trash_full_path).map_err(|error| error.to_string())?;
-                cleanup_empty_parents(root, trash_full_path.parent());
-            }
-        } else {
-            kept.push(entry);
-        }
-    }
-    kept.sort_by(|left, right| right.deleted_at_ms.cmp(&left.deleted_at_ms));
-    save_trash_index(root, &TrashIndex { entries: kept })
-}
-
-fn load_trash_index(root: &Path) -> Result<TrashIndex, String> {
-    let path = trash_index_path(root);
-    if !path.exists() {
-        return Ok(TrashIndex::default());
-    }
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&text).map_err(|error| error.to_string())
-}
-
-fn save_trash_index(root: &Path, index: &TrashIndex) -> Result<(), String> {
-    let trash_dir = root.join(TRASH_DIR);
-    fs::create_dir_all(&trash_dir).map_err(|error| error.to_string())?;
-    let text = serde_json::to_string_pretty(index).map_err(|error| error.to_string())?;
-    fs::write(trash_index_path(root), text).map_err(|error| error.to_string())
-}
-
-fn trash_index_path(root: &Path) -> PathBuf {
-    root.join(TRASH_DIR).join(TRASH_INDEX_FILE)
-}
-
-fn unique_restore_path(root: &Path, original_path: &str) -> Result<PathBuf, String> {
-    let original = safe_join(root, original_path)?;
-    if !original.exists() {
-        return Ok(original);
-    }
-    let path = Path::new(original_path);
-    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("restored");
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("md");
-    for index in 1..=999 {
-        let candidate = parent.join(format!("{stem} restored {index}.{extension}"));
-        let candidate_text = candidate.to_string_lossy().replace('\\', "/");
-        let full = safe_join(root, &candidate_text)?;
-        if !full.exists() {
-            return Ok(full);
-        }
-    }
-    Err("could not find a non-conflicting restore path".to_string())
-}
-
-fn safe_internal_join(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    ensure_safe_relative(relative)?;
-    let full_path = root.join(relative);
-    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
-    let nearest_parent = nearest_existing_parent(&full_path);
-    let canonical_parent = nearest_parent
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err("internal path escapes vault root".to_string());
-    }
-    Ok(full_path)
-}
-
-fn cleanup_empty_parents(root: &Path, start: Option<&Path>) {
-    let trash_root = root.join(TRASH_DIR).join(TRASH_FILES_DIR);
-    let mut current = match start {
-        Some(path) => path.to_path_buf(),
-        None => return,
-    };
-    while current.starts_with(&trash_root) && current != trash_root {
-        if fs::remove_dir(&current).is_err() {
-            break;
-        }
-        if !current.pop() {
-            break;
-        }
-    }
-}
-
-fn sanitize_trash_id(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(80)
-        .collect::<String>()
 }
 
 fn now_ms() -> Result<u64, String> {
