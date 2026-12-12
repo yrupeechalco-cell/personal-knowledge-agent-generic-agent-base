@@ -46,6 +46,13 @@ describe("slash commands", () => {
     expect(findSlashCommand("# Note\ntext /h2", 15)).toBeUndefined();
   });
 
+  it("leaves slash examples in fenced code alone, including before the closing fence", () => {
+    const code = "~~~~md\r\n~~~\r\n/h2";
+    const after = code + "\r\n~~~~\r\n/h2";
+    expect(findSlashCommand(after, code.length)).toBeUndefined();
+    expect(findSlashCommand(after, after.length)?.query).toBe("h2");
+  });
+
   it("replaces the slash query and places the caret after the inserted syntax", () => {
     const match = findSlashCommand("before\n/h2", 10);
     expect(match).toBeDefined();
@@ -69,5 +76,18 @@ describe("collectFootnotes", () => {
       ["a", "First line continued"],
       ["b", "Second"]
     ]);
+  });
+
+  it("skips closed frontmatter and literal examples, even after a definition", () => {
+    const content = [
+      "\uFEFF---", "[^meta]: hidden", "---",
+      "[^a]: First", "  continued", "  ````md", "[^a]: example", "```", "~~~", "[^b]: example",
+      "`````", "[^c]: Last", "~~~", "[^d]: unfinished"
+    ].join("\r\n");
+    expect([...collectFootnotes(content)]).toEqual([["a", "First continued"], ["c", "Last"]]);
+  });
+
+  it("does not discard the body of an unfinished frontmatter block", () => {
+    expect([...collectFootnotes("---\n# Draft\nText[^1]\n[^1]: Body")]).toEqual([["1", "Body"]]);
   });
 });

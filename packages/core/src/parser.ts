@@ -22,12 +22,7 @@ export function parseNote(file: NoteFile): ParsedNote {
   const title = titleFromBodyOrPath(outsideBlocks, normalizedPath);
   const headings = [...outsideBlocks.matchAll(HEADING_RE)].map((match) => match[1].trim());
   const links = scanLinks(body, file.content.length - body.length);
-  const excerpt = body
-    .replace(HEADING_RE, "")
-    .replace(WIKILINK_RE, "$2")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 180);
+  const excerpt = firstProseLine(outsideBlocks);
 
   return {
     ...file,
@@ -39,6 +34,25 @@ export function parseNote(file: NoteFile): ParsedNote {
     headings,
     excerpt
   };
+}
+
+function firstProseLine(body: string): string {
+  for (const [raw] of body.matchAll(/[^\n\r]+/g)) {
+    const line = raw.trim();
+    if (/^(?:#{1,6}\s|!\[|\[\^.+\]:|\||(?:[-*_]\s*){3,}$)/.test(line)) continue;
+    const text = line
+      .replace(/^(?:>\s*)*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)?/, "")
+      .replace(WIKILINK_RE, (_, embed, wiki: string) => {
+        const [target, alias] = wiki.split("|");
+        return embed ? "" : alias || target.split("#")[0];
+      })
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*~\x60]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text) return text.slice(0, 180);
+  }
+  return "";
 }
 
 function titleFromBodyOrPath(body: string, path: string): string {

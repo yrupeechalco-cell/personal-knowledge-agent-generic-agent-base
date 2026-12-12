@@ -6,6 +6,11 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "已自动保存 {count} 个本地改动。": "Saved {count} local changes.",
+  "收起资料和标签": "Collapse details and tags",
+  "展开资料和标签": "Expand details and tags",
+  "收起关系小图": "Collapse local graph",
+  "展开关系小图": "Expand local graph",
   "检查移动与引用": "Review move and links",
   "确认移动": "Move notes",
   "移动并更新引用": "Move and update links",
@@ -946,6 +951,7 @@ export function translateRuntimeText(source: string, locale: AppLocale): string 
     [/^当前核心：(.+)$/, "Current core: $1"],
     [/^(.+) · 关系置信度 (\d+)%$/, "$1 · relationship confidence $2%"],
     [/^(\d+) 篇$/, "$1 docs"],
+    [/^(\d+)\/(\d+) 个关键词$/, "$1/$2 keywords"],
     [/^已框选 (\d+) 篇文档$/, "$1 documents selected"],
     [/^(\d+) 个已框选路径$/, "$1 selected paths"],
     [/^剩余 (\d+) 天 (\d+) 小时$/, "$1 days $2 hours remaining"],

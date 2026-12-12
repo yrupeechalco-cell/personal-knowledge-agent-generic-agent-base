@@ -10,16 +10,26 @@ import {
 } from "@knowledge-agent/core";
 import {
   createElement,
+  Fragment,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type ReactNode
 } from "react";
+import { Network, PanelTopClose, PanelTopOpen } from "lucide-react";
 import { MiniStarGraph } from "./MiniStarGraph";
 import { NoteTagCloud } from "./NoteTagCloud";
 import { ArticleProfileCard } from "./ArticleProfileCard";
 import { useLocalization } from "./localization";
+import {
+  INLINE_TOKEN,
+  insideCodeFence,
+  markdownBodyStart,
+  parseMarkdownPreview,
+  type PreviewBlock,
+  type PreviewLine
+} from "./markdownPreview";
 
 export interface NoteEditorProps {
   note?: ParsedNote;
@@ -80,6 +90,7 @@ interface InlinePreviewOptions extends Pick<NoteEditorProps, "index" | "onSelect
   note: ParsedNote;
   t?: (source: string, values?: Record<string, string | number>) => string;
   footnotes?: Map<string, string>;
+  onToggleTask?(offset: number, checked: boolean): void;
 }
 
 const SLASH_COMMANDS: SlashCommandDefinition[] = [
@@ -113,6 +124,8 @@ export function NoteEditor({
 }: NoteEditorProps) {
   const { t } = useLocalization();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [graphOpen, setGraphOpen] = useState(true);
   const [caret, setCaret] = useState(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [dismissedSlash, setDismissedSlash] = useState("");
@@ -180,7 +193,7 @@ export function NoteEditor({
   }
 
   return (
-    <main className="note-editor">
+    <main className="note-editor" data-reading={mode === "preview" || readOnly} key={note.path}>
       <header className="note-header">
         <div className="note-heading-block">
           <h1>{note.title}</h1>
@@ -191,29 +204,55 @@ export function NoteEditor({
             <span>{t("约 {count} 分钟阅读", { count: metrics.readingMinutes })}</span>
           </div>
         </div>
-        <div className="segmented">
-          <button disabled={readOnly} className={mode === "edit" ? "active" : ""} onClick={() => onModeChange("edit")} type="button">
-            {t("编辑")}
+        <div className="note-view-actions">
+          <button
+            aria-expanded={detailsOpen}
+            aria-label={detailsOpen ? t("收起资料和标签") : t("展开资料和标签")}
+            className="note-view-toggle"
+            onClick={() => setDetailsOpen((open) => !open)}
+            title={detailsOpen ? t("收起资料和标签") : t("展开资料和标签")}
+            type="button"
+          >
+            {detailsOpen ? <PanelTopClose size={16} /> : <PanelTopOpen size={16} />}
           </button>
-          <button className={mode === "preview" ? "active" : ""} onClick={() => onModeChange("preview")} type="button">
-            {t("阅读")}
-          </button>
+          {miniGraph && onSelectGraphNode && (
+            <button
+              aria-expanded={graphOpen}
+              aria-label={graphOpen ? t("收起关系小图") : t("展开关系小图")}
+              className="note-view-toggle"
+              onClick={() => setGraphOpen((open) => !open)}
+              title={graphOpen ? t("收起关系小图") : t("展开关系小图")}
+              type="button"
+            >
+              <Network size={16} />
+            </button>
+          )}
+          <div className="segmented">
+            <button disabled={readOnly} className={mode === "edit" ? "active" : ""} onClick={() => onModeChange("edit")} type="button">
+              {t("编辑")}
+            </button>
+            <button className={mode === "preview" ? "active" : ""} onClick={() => onModeChange("preview")} type="button">
+              {t("阅读")}
+            </button>
+          </div>
         </div>
       </header>
 
-      <ArticleProfileCard
-        note={note}
-        onSave={onProfileSave}
-        readOnly={readOnly}
-      />
+      <div className="note-details" hidden={!detailsOpen}>
+        <ArticleProfileCard
+          note={note}
+          onSave={onProfileSave}
+          readOnly={readOnly}
+        />
 
-      <NoteTagCloud
-        extracting={tagExtracting}
-        note={note}
-        onExtract={onExtractTags}
-        onTagsChange={onTagsChange}
-        readOnly={readOnly}
-      />
+        <NoteTagCloud
+          extracting={tagExtracting}
+          note={note}
+          onExtract={onExtractTags}
+          onTagsChange={onTagsChange}
+          readOnly={readOnly}
+        />
+      </div>
 
       {mode === "edit" && !readOnly ? (
         <div className="markdown-editor-shell">
@@ -259,10 +298,18 @@ export function NoteEditor({
         </div>
       ) : (
         <article className="markdown-preview">
-          {renderPreview({ note, index, onSelectGraphNode, resolveNote, t })}
+          {renderPreview({
+            note, index, onSelectGraphNode, resolveNote, t,
+            onToggleTask: readOnly ? undefined : (offset, checked) => {
+              const { content } = note;
+              if (/^\[[ xX]\]$/.test(content.slice(offset - 1, offset + 2))) {
+                onChange(content.slice(0, offset) + (checked ? "x" : " ") + content.slice(offset + 1));
+              }
+            }
+          })}
         </article>
       )}
-      {miniGraph && onSelectGraphNode ? (
+      {graphOpen && miniGraph && onSelectGraphNode ? (
         <MiniStarGraph currentPath={note.path} graph={miniGraph} onSelect={onSelectGraphNode} />
       ) : null}
     </main>
@@ -290,7 +337,7 @@ export function findSlashCommand(content: string, caret: number): SlashCommandMa
   const start = content.lastIndexOf("\n", safeCaret - 1) + 1;
   const beforeCaret = content.slice(start, safeCaret);
   const match = /^(\s*)\/([^\s/]*)$/u.exec(beforeCaret);
-  if (!match) return undefined;
+  if (!match || insideCodeFence(content, start)) return undefined;
   return {
     start,
     end: safeCaret,
@@ -349,7 +396,7 @@ function slashInsertion(commandId: SlashCommandId, now: Date): {
 }
 
 function visibleNoteText(content: string): string {
-  const withoutFrontmatter = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u, "");
+  const withoutFrontmatter = content.slice(markdownBodyStart(content));
   return withoutFrontmatter
     .replace(/!?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/gu, (_raw, target: string, alias?: string) => alias?.trim() || target)
     .replace(/!\[([^\]]*)\]\([^)]+\)/gu, "$1")
@@ -366,56 +413,21 @@ function renderPreview(options: InlinePreviewOptions) {
   const { note } = options;
   const indexed = options.index && getNote(options.index, note.path);
   const links = noteLinkSpans(indexed?.content === note.content ? indexed : note);
-  const lines = note.content.split("\n");
-  const { footnotes, parts } = parseFootnotes(lines);
-  const footnoteNodes = new Map<string, ReactNode[]>();
-  const previewOptions = { ...options, footnotes };
-  let inFrontmatter = lines[0]?.trim() === "---";
-  let offset = 0;
-  let nextLink = 0;
-  const blocks = lines.map((raw, index) => {
-    const line = raw.replace(/\r$/, "");
-    const start = offset;
-    offset += raw.length + 1;
-    const firstLink = nextLink;
-    while (nextLink < links.length && links[nextLink].start < offset) nextLink++;
-    const inline = (text: string, context: InlinePreviewOptions = previewOptions) =>
-      renderInlineMarkdownNodes(text, context, start + line.indexOf(text), links.slice(firstLink, nextLink));
-    if (index > 0 && inFrontmatter && line.trim() === "---") {
-      inFrontmatter = false;
-      return null;
-    }
-    if (inFrontmatter) return null;
-    const part = parts.get(index);
-    if (part) {
-      const nodes = footnoteNodes.get(part.id) ?? [];
-      if (nodes.length) nodes.push(" ");
-      nodes.push(...inline(part.text, options));
-      footnoteNodes.set(part.id, nodes);
-      return null;
-    }
-    const heading = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (heading) {
-      return createElement(
-        `h${heading[1].length}`,
-        { key: index, "data-outline-line": index + 1 },
-        inline(heading[2])
-      );
-    }
-    if (line.startsWith("- ")) {
-      return <li key={index}>{inline(line.slice(2))}</li>;
-    }
-    if (line.trim() === "") return <br key={index} />;
-    return <p key={index}>{inline(line)}</p>;
-  });
-  if (footnotes.size === 0) return blocks;
-  blocks.push(
+  const { blocks, definitions, footnotes } = parseMarkdownPreview(note.content, links);
+  const nodes = renderBlocks(blocks, { ...options, footnotes });
+  if (footnotes.size === 0) return nodes;
+  nodes.push(
     <section className="markdown-footnotes" key="footnotes">
       <h2>{options.t?.("脚注") ?? "脚注"}</h2>
       <ol>
-        {[...footnoteNodes].map(([id, nodes]) => (
+        {[...definitions].map(([id, parts]) => (
           <li id={`footnote-${safeFootnoteId(id)}`} key={id}>
-            {nodes}
+            {parts.map((part, index) => (
+              <Fragment key={part.start}>
+                {index > 0 ? " " : null}
+                {renderInlineMarkdownNodes(part, options)}
+              </Fragment>
+            ))}
             <button
               aria-label={options.t?.("返回脚注引用") ?? "返回脚注引用"}
               onClick={() => document.querySelector<HTMLElement>(`[data-footnote-ref="${safeFootnoteId(id)}"]`)?.scrollIntoView({ block: "center" })}
@@ -428,7 +440,84 @@ function renderPreview(options: InlinePreviewOptions) {
       </ol>
     </section>
   );
-  return blocks;
+  return nodes;
+}
+
+function renderBlocks(blocks: PreviewBlock[], options: InlinePreviewOptions): ReactNode[] {
+  const inline = (line: PreviewLine) => renderInlineMarkdownNodes(line, options);
+  return blocks.map((block, key) => {
+    switch (block.kind) {
+      case "paragraph":
+        return (
+          <p key={key}>
+            {block.lines.map((line, i) => (
+              <Fragment key={line.start}>{i > 0 ? <br /> : null}{inline(line)}</Fragment>
+            ))}
+          </p>
+        );
+      case "heading":
+        return createElement(
+          `h${block.level}`,
+          { key, "data-outline-line": block.title.number },
+          inline(block.title)
+        );
+      case "code":
+        return (
+          <pre className="markdown-code-block" data-language={block.language} key={key}>
+            <code>{block.text}</code>
+          </pre>
+        );
+      case "quote":
+        return <blockquote key={key}>{renderBlocks(block.blocks, options)}</blockquote>;
+      case "list": {
+        const List = block.start === undefined ? "ul" : "ol";
+        return (
+          <List key={key} start={block.start}>
+            {block.items.map(({ content, checked, taskOffset, children }) => (
+              <li className={checked === undefined ? undefined : "markdown-task"} data-checked={checked} key={content.start}>
+                {checked !== undefined ? (
+                  <input
+                    aria-label={content.text || options.t?.("待办事项")}
+                    checked={checked}
+                    disabled={!options.onToggleTask}
+                    onChange={(event) => {
+                      if (taskOffset !== undefined) options.onToggleTask?.(taskOffset, event.currentTarget.checked);
+                    }}
+                    type="checkbox"
+                  />
+                ) : null}
+                {inline(content)}
+                {renderBlocks(children, options)}
+              </li>
+            ))}
+          </List>
+        );
+      }
+      case "table":
+        return (
+          <div className="markdown-table-wrapper" key={key}>
+            <table>
+              <thead>
+                <tr>
+                  {block.header.map((cell, col) => (
+                    <th data-align={block.align[col]} key={cell.start} scope="col">{inline(cell)}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row) => (
+                  <tr key={row[0].start}>
+                    {row.map((cell, col) => (
+                      <td data-align={block.align[col]} key={cell.start}>{inline(cell)}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+    }
+  });
 }
 
 function previewLink(link: NoteLinkSpan, options: InlinePreviewOptions): { resolved?: ParsedNote; destination?: string } {
@@ -445,16 +534,15 @@ function previewLink(link: NoteLinkSpan, options: InlinePreviewOptions): { resol
 }
 
 function renderInlineMarkdownNodes(
-  text: string,
-  options: InlinePreviewOptions,
-  start: number,
-  links: NoteLinkSpan[]
+  { text, start, links }: PreviewLine,
+  options: InlinePreviewOptions
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   let cursor = 0;
   for (const link of links) {
+    if (link.start < start || link.end > start + text.length) continue;
     const position = link.start - start;
-    if (position > cursor) nodes.push(...renderFootnoteReferences(text.slice(cursor, position), options, `${start}:${cursor}`));
+    if (position > cursor) nodes.push(...renderInlineText(text.slice(cursor, position), options, `${start}:${cursor}`));
     const { target, heading, alias } = link;
     const embedded = link.type === "embed";
     const { resolved, destination } = previewLink(link, options);
@@ -495,50 +583,25 @@ function renderInlineMarkdownNodes(
     );
     cursor = link.end - start;
   }
-  if (cursor < text.length) nodes.push(...renderFootnoteReferences(text.slice(cursor), options, `${start}:${cursor}`));
+  if (cursor < text.length) nodes.push(...renderInlineText(text.slice(cursor), options, `${start}:${cursor}`));
   return nodes;
 }
 
 export function collectFootnotes(content: string): Map<string, string> {
-  return parseFootnotes(content.split("\n")).footnotes;
+  return parseMarkdownPreview(content).footnotes;
 }
 
-function parseFootnotes(lines: string[]) {
-  const footnotes = new Map<string, string>();
-  const parts = new Map<number, { id: string; text: string }>();
-  let activeId = "";
-  for (const [index, raw] of lines.entries()) {
-    const line = raw.replace(/\r$/, "");
-    const definition = /^\[\^([^\]]+)\]:\s*(.*)$/.exec(line);
-    if (definition) {
-      activeId = definition[1].trim();
-      if (activeId) {
-        footnotes.set(activeId, definition[2].trim());
-        parts.set(index, { id: activeId, text: definition[2].trim() });
-      }
-      continue;
-    }
-    if (activeId && /^(?: {2,}|\t)\S/.test(line)) {
-      footnotes.set(activeId, `${footnotes.get(activeId) ?? ""} ${line.trim()}`.trim());
-      parts.set(index, { id: activeId, text: line.trim() });
-    } else if (line.trim()) {
-      activeId = "";
-    }
-  }
-  return { footnotes, parts };
-}
-
-function renderFootnoteReferences(text: string, options: InlinePreviewOptions, keyPrefix: string): ReactNode[] {
-  if (!options.footnotes?.size) return [text];
+function renderInlineText(text: string, options: InlinePreviewOptions, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /\[\^([^\]]+)\]/g;
   let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text))) {
+  for (const match of text.matchAll(INLINE_TOKEN)) {
     if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
-    const id = match[1].trim();
-    if (!options.footnotes.has(id)) {
-      nodes.push(match[0]);
+    const code = match.groups?.code;
+    const id = match.groups?.id?.trim();
+    if (code !== undefined) {
+      nodes.push(<code key={`${keyPrefix}:${match.index}`}>{code}</code>);
+    } else if (!id || !options.footnotes?.has(id)) {
+      nodes.push(match[0] === "\\|" ? "|" : match[0]);
     } else {
       const safeId = safeFootnoteId(id);
       nodes.push(
@@ -553,7 +616,7 @@ function renderFootnoteReferences(text: string, options: InlinePreviewOptions, k
         </sup>
       );
     }
-    cursor = pattern.lastIndex;
+    cursor = match.index + match[0].length;
   }
   if (cursor < text.length) nodes.push(text.slice(cursor));
   return nodes;

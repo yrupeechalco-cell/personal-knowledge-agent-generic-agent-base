@@ -4,6 +4,16 @@ import { parseNote } from "./parser";
 const parse = (content: string) => parseNote({ path: "Lab/Index.md", content });
 
 describe("note link parsing", () => {
+  it("derives a readable excerpt without leaking code, comments or tables into the article summary", () => {
+    const note = parse([
+      "# 索引", "<!-- hidden -->", "~~~js", "throw new Error()", "~~~",
+      "| A | B |", "| -- | -- |", "| 1 | 2 |", "",
+      "> 阅读 [[Foo#A|第一节]] 和 [第二节](B.md)。", "", "第二段"
+    ].join("\r\n"));
+    expect(note.excerpt).toBe("阅读 第一节 和 第二节。");
+    expect(parse("# Title\n~~~\nsecret\n~~~").excerpt).toBe("");
+  });
+
   it("keeps source order, separates fragments before decoding and retains link labels", () => {
     const note = parse("[文字](#章节) [[#本节|这里]] [read](A%23B.MD#Part%201) ![[../A#图]]");
     expect(note.links).toMatchObject([

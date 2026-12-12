@@ -1569,7 +1569,7 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setAutoSaving(true);
     try {
       const result = await writeToVault(pending);
-      setStatus(includingDeletes ? result.message : `已自动保存 ${pending.length} 个本地改动。`);
+      setStatus(includingDeletes ? result.message : t("已自动保存 {count} 个本地改动。", { count: pending.length }));
     } finally {
       setAutoSaving(false);
     }
@@ -1915,7 +1915,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     setEditorMode("edit");
     setNoteFilter("");
     markDirty(path);
-    setStatus("已创建笔记。连接本地 vault 时会自动保存到磁盘。");
   }
 
   function createNoteInContext(target: TreeContextMenu | null) {
@@ -1932,7 +1931,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     openNoteTab(path);
     setEditorMode("edit");
     markDirty(path);
-    setStatus(`已在 ${folder} 新建文档：${path}。连接本地 vault 时会自动保存。`);
   }
 
   function renameContextTarget(target: TreeContextMenu) {
@@ -2096,7 +2094,6 @@ export function KnowledgeWorkspace({ adapter }: { adapter: KnowledgeWorkspaceAda
     if (!currentPath) return;
     setFiles((current) => current.map((file) => (file.path === currentPath ? { ...file, content } : file)));
     markDirty(currentPath);
-    setStatus("当前笔记已更新。连接本地 vault 时正在自动保存到磁盘。");
   }
 
   async function saveAgentApiKey() {

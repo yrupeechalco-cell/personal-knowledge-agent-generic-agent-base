@@ -4697,6 +4697,34 @@ body.resizing-columns {
   white-space: nowrap;
 }
 
+.note-view-actions {
+  align-items: center;
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+.note-view-toggle {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: var(--light-text-muted, #adadb4);
+  cursor: pointer;
+  display: flex;
+  height: 32px;
+  justify-content: center;
+  width: 30px;
+}
+.note-view-toggle:hover, .note-view-toggle[aria-expanded="false"] {
+  color: var(--light-accent, #c6a1ff);
+  background: var(--light-accent-soft, #37323f);
+}
+.note-details { flex: none; min-width: 0; }
+.note-editor[data-reading="true"] .markdown-preview {
+  flex: 1 0 auto;
+  overflow: visible;
+  max-width: 100%;
+}
 .note-header .segmented {
   background: var(--light-panel, #242424);
   border: 1px solid var(--light-border, #383838);
@@ -4723,6 +4751,8 @@ body.resizing-columns {
 @container note (max-width: 540px) {
   .note-header {
     padding-top: 18px;
+    flex-wrap: wrap;
+    row-gap: 6px;
   }
 
   .note-header h1 {
@@ -5300,9 +5330,75 @@ body.resizing-columns {
   margin: 12px 0;
 }
 
-.markdown-preview > p:first-of-type {
-  border-left: 3px solid #8b5cf6;
-  padding-left: 14px;
+.markdown-preview {
+  --reading-line: #3c3c42;
+  --reading-surface: #27272c;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+}
+.theme-light .markdown-preview {
+  --reading-line: #dedee6;
+  --reading-surface: #f6f6f9;
+}
+.markdown-preview > :is(div, ul, ol, blockquote, pre, section) { max-width: 780px; }
+.markdown-preview :is(ul,ol) { padding-inline-start: 1.65em; margin: 8px 0; }
+.markdown-preview li { margin: 3px 0; }
+.markdown-preview .markdown-task { list-style: none; }
+.markdown-preview .markdown-task input {
+  margin: 0 8px 0 -22px;
+  accent-color: #926cd8;
+  vertical-align: middle;
+}
+.markdown-preview .markdown-task input:enabled { cursor: pointer; }
+.markdown-preview .markdown-task[data-checked="true"] { color: #aaa6b0; }
+.theme-light .markdown-preview .wikilink-with-preview > button { color: #6942a5; }
+.markdown-preview blockquote {
+  border-left: 3px solid #9972db;
+  margin: 16px 0;
+  padding-left: 15px;
+}
+.markdown-table-wrapper {
+  border: 1px solid var(--reading-line);
+  border-radius: 5px;
+  overflow-x: auto;
+  margin: 16px 0;
+}
+.markdown-preview table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14px;
+  text-align: left;
+}
+.markdown-preview th, .markdown-preview td {
+  padding: 8px 13px;
+  min-width: 6em;
+  overflow-wrap: break-word;
+  border-right: 1px solid var(--reading-line);
+}
+.markdown-preview tr > :last-child { border-right: none; }
+.markdown-preview th { background: var(--reading-surface); }
+.markdown-preview td { border-top: 1px solid var(--reading-line); }
+.markdown-preview [data-align="center"] { text-align: center; }
+.markdown-preview [data-align="right"] { text-align: right; }
+.markdown-preview code, .markdown-preview pre {
+  background: var(--reading-surface);
+  font: 13px/1.65 Consolas, monospace;
+}
+.markdown-preview :not(pre) > code { padding: 1px 5px; border-radius: 3px; }
+.markdown-preview .markdown-code-block {
+  border: 1px solid var(--reading-line);
+  border-radius: 5px;
+  margin: 16px 0;
+  overflow-x: auto;
+  padding: 12px 15px;
+  tab-size: 2;
+}
+.markdown-code-block[data-language]::before {
+  display: block;
+  content: attr(data-language);
+  color: var(--light-text-muted, #ac9cc6);
+  margin-bottom: 6px;
+  font-size: 11px;
 }
 
 .wikilink-with-preview {
