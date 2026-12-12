@@ -1,73 +1,129 @@
 import {
-  buildSafetyManifest,
   isMarkdownFile,
   normalizePath,
   safetyDecisionForPath,
-  type NoteFile
+  type NoteFile,
+  type SafetyManifest
 } from "@knowledge-agent/core";
 import { normalizeCanvasDocument, type KnowledgeCanvasDocument } from "@knowledge-agent/ui";
-import { createEmptyVault, type LoadedVault } from "@knowledge-agent/workspace";
-import type { BrowserFileSystemDirectoryHandle, BrowserFileSystemFileHandle, DirectoryPickerWindow } from "./browserTypes";
+import { createEmptyVault, type KnowledgeWorkspaceAdapter, type LoadedVault } from "@knowledge-agent/workspace";
+import type { BrowserFileSystemDirectoryHandle, DirectoryPickerWindow } from "./browserTypes";
+import { githubRepositorySlug, loadPublicGitHubVault } from "./githubVaultSource";
 
 const CANVAS_DIRECTORY = ".knowledge-agent";
 const CANVAS_FILE = "canvas.json";
-let activeBrowserDirectory: BrowserFileSystemDirectoryHandle | null = null;
 
 export function isDirectoryPickerSupported(win: Window = window): boolean {
   return typeof (win as DirectoryPickerWindow).showDirectoryPicker === "function";
 }
 
-export function loadEmptyVault(): LoadedVault {
-  activeBrowserDirectory = null;
-  return createEmptyVault();
-}
+export function createWebVaultAdapter(win: Window = window, fetchImpl?: typeof fetch) {
+  const session = createVaultSession();
 
-export async function loadBrowserDirectoryVault(win: Window = window): Promise<LoadedVault> {
-  const picker = (win as DirectoryPickerWindow).showDirectoryPicker;
-  if (!picker) {
-    return createEmptyVault("当前浏览器不支持文件夹选择器。请使用最新版 Chrome 或 Edge。");
+  function setRepository(repository: string | null) {
+    const url = new URL(win.location.href);
+    if (repository) url.searchParams.set("repo", githubRepositorySlug(repository));
+    else url.searchParams.delete("repo");
+    win.history.replaceState(null, "", url);
   }
 
-  const root = await picker({ mode: "readwrite" });
-  activeBrowserDirectory = root;
-  const allFiles = await readMarkdownFilesFromDirectory(root);
   return {
-    files: filterSafeMarkdownFiles(allFiles),
-    sourceName: root.name,
-    sourceKind: "browser-directory",
-    safetyManifest: buildSafetyManifest(allFiles.map((file) => file.path))
+    canOpenVault: isDirectoryPickerSupported(win),
+    async loadInitialVault() {
+      const repository = new URLSearchParams(win.location.search).get("repo");
+      return repository ? session.loadGitHubVault(repository, fetchImpl) : session.loadEmptyVault();
+    },
+    openVault: () => session.loadBrowserDirectoryVault(win, () => setRepository(null)),
+    openPublicGitHubRepo: (repository: string) =>
+      session.loadGitHubVault(repository, fetchImpl, () => setRepository(repository)),
+    loadCanvasDocument: session.loadBrowserCanvasDocument,
+    saveCanvasDocument: session.saveBrowserCanvasDocument
+  } satisfies KnowledgeWorkspaceAdapter;
+}
+
+function createVaultSession() {
+  let activeDirectory: BrowserFileSystemDirectoryHandle | null = null;
+  let request = 0;
+
+  function clearBrowserDirectoryVault() {
+    request++;
+    activeDirectory = null;
+  }
+
+  function commit(id: number, directory: BrowserFileSystemDirectoryHandle | null, updateUrl?: () => void) {
+    if (id !== request) throw new DOMException("已切换到其他知识库。", "AbortError");
+    // A failed history update must leave the previous canvas target intact.
+    updateUrl?.();
+    activeDirectory = directory;
+  }
+
+  async function loadBrowserDirectoryVault(win: Window = window, updateUrl?: () => void): Promise<LoadedVault> {
+    const id = ++request;
+    const pickerWindow = win as DirectoryPickerWindow;
+    if (typeof pickerWindow.showDirectoryPicker !== "function") {
+      const reason = "当前浏览器不支持文件夹选择器。请使用最新版 Chrome 或 Edge。";
+      if (activeDirectory) throw new Error(reason);
+      return createEmptyVault(reason);
+    }
+
+    const root = await pickerWindow.showDirectoryPicker({ mode: "readwrite" });
+    const { files, safetyManifest } = await scanDirectory(root);
+    const vault: LoadedVault = { files, sourceName: root.name, sourceKind: "browser-directory", safetyManifest };
+    commit(id, root, updateUrl);
+    return vault;
+  }
+
+  async function loadGitHubVault(repository: string, fetchImpl?: typeof fetch, updateUrl?: () => void) {
+    const id = ++request;
+    const vault = await loadPublicGitHubVault(repository, fetchImpl);
+    commit(id, null, updateUrl);
+    return vault;
+  }
+
+  return {
+    clearBrowserDirectoryVault,
+    loadEmptyVault() {
+      clearBrowserDirectoryVault();
+      return createEmptyVault();
+    },
+    loadBrowserDirectoryVault,
+    loadGitHubVault,
+    loadBrowserCanvasDocument: () => readCanvas(activeDirectory),
+    saveBrowserCanvasDocument: (document: KnowledgeCanvasDocument) => writeCanvas(activeDirectory, document)
   };
 }
 
-export function clearBrowserDirectoryVault() {
-  activeBrowserDirectory = null;
-}
+export const {
+  clearBrowserDirectoryVault,
+  loadEmptyVault,
+  loadBrowserDirectoryVault,
+  loadBrowserCanvasDocument,
+  saveBrowserCanvasDocument
+} = createVaultSession();
 
-export async function loadBrowserCanvasDocument(): Promise<KnowledgeCanvasDocument | null> {
-  if (!activeBrowserDirectory) return null;
+async function readCanvas(root: BrowserFileSystemDirectoryHandle | null): Promise<KnowledgeCanvasDocument | null> {
+  if (!root) return null;
   try {
-    const metadataDirectory = await activeBrowserDirectory.getDirectoryHandle(CANVAS_DIRECTORY);
+    const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY);
     const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE);
     const file = await fileHandle.getFile();
-    return normalizeCanvasDocument(JSON.parse(await file.text()), activeBrowserDirectory.name);
+    return normalizeCanvasDocument(JSON.parse(await file.text()), root.name);
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw error;
   }
 }
 
-export async function saveBrowserCanvasDocument(document: KnowledgeCanvasDocument): Promise<void> {
-  if (!activeBrowserDirectory) {
+async function writeCanvas(root: BrowserFileSystemDirectoryHandle | null, document: KnowledgeCanvasDocument): Promise<void> {
+  if (!root) {
     throw new Error("请先打开一个可写的本地知识库文件夹。");
   }
-  const metadataDirectory = await activeBrowserDirectory.getDirectoryHandle(CANVAS_DIRECTORY, { create: true });
+  const content = JSON.stringify(document, null, 2);
+  const metadataDirectory = await root.getDirectoryHandle(CANVAS_DIRECTORY, { create: true });
   const fileHandle = await metadataDirectory.getFileHandle(CANVAS_FILE, { create: true });
   const writable = await fileHandle.createWritable();
-  try {
-    await writable.write(JSON.stringify(document, null, 2));
-  } finally {
-    await writable.close();
-  }
+  await writable.write(content);
+  await writable.close();
 }
 
 export function filterSafeMarkdownFiles(files: NoteFile[]): NoteFile[] {
@@ -79,37 +135,39 @@ export function filterSafeMarkdownFiles(files: NoteFile[]): NoteFile[] {
 }
 
 export async function readMarkdownFilesFromDirectory(root: BrowserFileSystemDirectoryHandle): Promise<NoteFile[]> {
+  return (await scanDirectory(root)).files;
+}
+
+async function scanDirectory(root: BrowserFileSystemDirectoryHandle) {
+  if (!safetyDecisionForPath(root.name).allowed) throw new Error("所选文件夹已被安全规则排除。");
   const files: NoteFile[] = [];
-  await walkDirectory(root, "", files);
-  return files;
-}
+  const safetyManifest: SafetyManifest = { allowed: [], excluded: [] };
 
-async function walkDirectory(
-  directory: BrowserFileSystemDirectoryHandle,
-  prefix: string,
-  files: NoteFile[]
-): Promise<void> {
-  for await (const entry of directory.values()) {
-    const path = normalizePath(prefix ? `${prefix}/${entry.name}` : entry.name);
-    if (!safetyDecisionForPath(path).allowed && entry.kind === "directory") {
-      continue;
+  async function walkDirectory(directory: BrowserFileSystemDirectoryHandle, prefix: string) {
+    for await (const entry of directory.values()) {
+      if (entry.kind === "file" && !isMarkdownFile(entry.name)) continue;
+      const decision = safetyDecisionForPath(prefix ? `${prefix}/${entry.name}` : entry.name);
+      if (!decision.allowed) {
+        safetyManifest.excluded.push(decision);
+        continue;
+      }
+      if (entry.kind === "directory") {
+        await walkDirectory(entry, decision.path);
+        continue;
+      }
+      const file = await entry.getFile();
+      files.push({
+        path: decision.path,
+        content: await file.text(),
+        modifiedAt: new Date(file.lastModified).toISOString()
+      });
+      safetyManifest.allowed.push(decision);
     }
-    if (entry.kind === "directory") {
-      await walkDirectory(entry, path, files);
-      continue;
-    }
-    await addFile(entry, path, files);
   }
-}
 
-async function addFile(entry: BrowserFileSystemFileHandle, path: string, files: NoteFile[]): Promise<void> {
-  if (!isMarkdownFile(path) || !safetyDecisionForPath(path).allowed) return;
-  const file = await entry.getFile();
-  files.push({
-    path,
-    content: await file.text(),
-    modifiedAt: new Date(file.lastModified).toISOString()
-  });
+  await walkDirectory(root, "");
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  return { files, safetyManifest };
 }
 
 function isMissingFileError(error: unknown): boolean {

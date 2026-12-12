@@ -4,41 +4,11 @@ import {
   type KnowledgeWorkspaceAdapter
 } from "@knowledge-agent/workspace";
 import { LanguageProvider } from "@knowledge-agent/ui";
-import {
-  githubRepositorySlug,
-  loadPublicGitHubVault,
-  OFFICIAL_DEMO_REPOSITORY
-} from "./githubVaultSource";
-import {
-  clearBrowserDirectoryVault,
-  isDirectoryPickerSupported,
-  loadBrowserCanvasDocument,
-  loadBrowserDirectoryVault,
-  loadEmptyVault,
-  saveBrowserCanvasDocument
-} from "./vaultSources";
+import { OFFICIAL_DEMO_REPOSITORY } from "./githubVaultSource";
+import { createWebVaultAdapter } from "./vaultSources";
 
 const webWorkspaceAdapter: KnowledgeWorkspaceAdapter = {
-  canOpenVault: isDirectoryPickerSupported(),
-  async loadInitialVault() {
-    const repository = new URLSearchParams(window.location.search).get("repo");
-    if (!repository) return loadEmptyVault();
-    clearBrowserDirectoryVault();
-    return loadPublicGitHubVault(repository);
-  },
-  async openVault() {
-    const vault = await loadBrowserDirectoryVault();
-    clearRepositoryQuery();
-    return vault;
-  },
-  async openPublicGitHubRepo(repository) {
-    clearBrowserDirectoryVault();
-    const vault = await loadPublicGitHubVault(repository);
-    setRepositoryQuery(githubRepositorySlug(repository));
-    return vault;
-  },
-  loadCanvasDocument: loadBrowserCanvasDocument,
-  saveCanvasDocument: saveBrowserCanvasDocument,
+  ...createWebVaultAdapter(),
   selectAgentAttachments: selectBrowserAgentAttachments,
   publicGitHubExampleRepository: OFFICIAL_DEMO_REPOSITORY,
   getSourceLabel(sourceKind) {
@@ -163,18 +133,6 @@ function isBrowserTextAttachment(extension: string): boolean {
     "tex",
     "rtf"
   ]).has(extension);
-}
-
-function setRepositoryQuery(repository: string) {
-  const url = new URL(window.location.href);
-  url.searchParams.set("repo", repository);
-  window.history.replaceState(null, "", url);
-}
-
-function clearRepositoryQuery() {
-  const url = new URL(window.location.href);
-  url.searchParams.delete("repo");
-  window.history.replaceState(null, "", url);
 }
 
 export function KnowledgeAgentWebApp() {
