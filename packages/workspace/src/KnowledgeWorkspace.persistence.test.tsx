@@ -61,6 +61,85 @@ async function openEditor(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
 }
 
 describe("desktop persistence boundaries", () => {
+  it("does not replace a section when a split destination is already occupied", async () => {
+    window.localStorage.setItem("knowledge-agent.shortcuts.v1", JSON.stringify({ "split-note": ["Ctrl+Alt+1"] }));
+    const source = "# A\r\n\r\n## B\r\nfirst\r\n\r\n## End\r\nlast";
+    const { write, editor, close } = await openEditor({ loadInitialVault: () => vault("first vault", source) });
+    write.mockRejectedValueOnce(new Error("B.md exists"));
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true, altKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /B/ }));
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(write).toHaveBeenCalledWith([expect.objectContaining({ path: "B.md", kind: "created" })]);
+    expect(editor.value).toContain("## B\nfirst");
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledOnce();
+    expect(screen.queryByTitle("B.md")).toBeNull();
+  });
+
+  it("saves the extracted section first, keeps CRLF and leaves a working root link", async () => {
+    window.localStorage.setItem("knowledge-agent.shortcuts.v1", JSON.stringify({ "split-note": ["Ctrl+Alt+1"] }));
+    const source = "# A\r\n\r\n## B\r\nfirst\r\n\r\n## End\r\nlast";
+    const { write, close } = await openEditor({ loadInitialVault: () => vault("first vault", source) });
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true, altKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /B/ }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(write).toHaveBeenNthCalledWith(1, [expect.objectContaining({
+      path: "B.md", kind: "created", after: expect.stringContaining("## B\r\nfirst\r\n")
+    })]);
+    expect(write).toHaveBeenNthCalledWith(2, [{
+      path: "A.md", kind: "modified", before: source, after: "# A\r\n\r\n## [[/B|B]]\r\n\r\n## End\r\nlast"
+    }]);
+    expect(await close()).toBe(true);
+  });
+
+  it("never retries a source rewrite on its own if the second split write fails", async () => {
+    window.localStorage.setItem("knowledge-agent.shortcuts.v1", JSON.stringify({ "split-note": ["Ctrl+Alt+1"] }));
+    const source = "# A\n\n## B\nfirst";
+    const { write, editor, close } = await openEditor({ loadInitialVault: () => vault("first vault", source) });
+    write.mockResolvedValueOnce({ message: "ok" }).mockRejectedValueOnce("locked source");
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true, altKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /B/ }));
+    await screen.findByText(/locked source/);
+    expect(await screen.findByTitle("B.md")).toBeTruthy();
+    expect(editor.value).toBe(source);
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves typing while a new section file is being created", async () => {
+    window.localStorage.setItem("knowledge-agent.shortcuts.v1", JSON.stringify({ "split-note": ["Ctrl+Alt+1"] }));
+    const source = "# A\n\n## B\nfirst";
+    const { write, edit, editor, close } = await openEditor({ loadInitialVault: () => vault("first vault", source) });
+    let commit!: (result: WriteChangesResult) => void;
+    write.mockImplementationOnce(() => new Promise((resolve) => { commit = resolve; }));
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true, altKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /B/ }));
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    edit(source + " second");
+    await act(async () => commit({ message: "created" }));
+    expect(editor.value).toBe(source + " second");
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenLastCalledWith([{ path: "A.md", kind: "modified", before: source, after: source + " second" }]);
+    expect(await screen.findByTitle("B.md")).toBeTruthy();
+  });
+
+  it("refuses to rename a partial folder if a sibling file was unreadable", async () => {
+    const moveNotes = vi.fn(async () => ({ message: "ok" }));
+    const source = vault("first vault");
+    source.files.push({ path: "Locked/C.md", content: "ok" });
+    source.safetyManifest.excluded.push({ path: "Locked/D.md", reason: "unreadable", allowed: false });
+    await openEditor({ loadInitialVault: () => source, moveNotes });
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue("Renamed");
+    try {
+      fireEvent.contextMenu(screen.getByTitle("Locked"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
+      await screen.findByText(/文件夹中有未读取的文档/);
+      expect(moveNotes).not.toHaveBeenCalled();
+    } finally {
+      prompt.mockRestore();
+    }
+  });
+
   it("can preview a standalone draft without the desktop watcher", () => {
     render(<DraftChangesPanel canWrite={false} changes={[{ kind: "created", path: "A.md", after: "draft" }]}
       onClose={vi.fn()} onWrite={vi.fn()} safety={buildSafetyManifest(["A.md"])} writing={false} />);

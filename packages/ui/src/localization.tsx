@@ -6,6 +6,10 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "文件夹中有未读取的文档或排除项，无法处理整个文件夹。请单独选择文档。": "This folder contains unreadable or excluded items. Select individual notes instead.",
+  "已提取至 {path}。原文在提取期间发生变化，已保留原章节。": "Extracted to {path}. The original changed during extraction, so its section is intact.",
+  "拆分未完成：{reason}": "Split incomplete: {reason}",
+  "已将“{title}”拆分为 {path}，原位置保留双链。": "Extracted “{title}” into {path} and left a link in the source.",
   "保存侧栏宽度、显示状态和当前主视图。": "Save sidebar widths, visibility and the current main view.",
   "打开、创建知识库或读取硬盘目录结构。": "Open or create a vault, or browse the folder structure on disk.",
   "开启": "On",

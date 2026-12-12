@@ -2115,7 +2115,15 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     if (input) requestMove([{ from: path, to: /^(?:[/\\]|[a-z]:)/i.test(input) ? input : ensureMarkdownPath(input) }]);
   }
 
+  function incompleteFolder(path: string) {
+    if (!safetyRef.current.excluded.some((item) => isPathInsideFolder(item.path, path))) return false;
+    setTreeContextMenu(null);
+    setStatus(t("文件夹中有未读取的文档或排除项，无法处理整个文件夹。请单独选择文档。"));
+    return true;
+  }
+
   function renameFolderInSession(path: string) {
+    if (incompleteFolder(path)) return;
     const input = window.prompt(t("重命名文件夹路径"), path)?.trim();
     if (!input) return;
     const nextFolder = input.replace(/\\/g, "/").replace(/\/+$/g, "");
@@ -2129,6 +2137,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   }
 
   function copyContextTarget(target: TreeContextMenu, mode: ClipboardMode) {
+    if (target.type === "folder" && incompleteFolder(target.folder.path)) return;
     const paths = target.type === "note" ? [target.note.path] : files.filter((file) => isPathInsideFolder(file.path, target.folder.path)).map((file) => file.path);
     if (paths.length === 0) {
       setStatus("没有可复制的文档。");
@@ -2157,6 +2166,12 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
 
     const { folder, mode } = noteClipboard;
     setTreeContextMenu(null);
+    if (folder && incompleteFolder(folder)) return;
+    if (folder && (clipboardFiles.length !== noteClipboard.paths.length ||
+        files.filter((file) => isPathInsideFolder(file.path, folder)).length !== clipboardFiles.length)) {
+      setStatus(t("文档已变化，请重新操作。"));
+      return;
+    }
     if (folder && isPathInsideFolder(targetFolder, folder)) {
       setStatus(t("不能将文件夹移到自身或其子目录。"));
       return;
@@ -2190,6 +2205,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
       return;
     }
     const folderPath = target.folder.path;
+    if (incompleteFolder(folderPath)) return;
     const folderNotes = files.filter((file) => normalizePath(file.path).startsWith(normalizePath(folderPath) + "/"));
     if (folderNotes.length === 0) {
       setStatus("这个文件夹里没有可删除的文档。");
@@ -2903,7 +2919,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
 
   function selectWorkspaceLauncherItem(item: WorkspaceLauncherItem, options: WorkspaceLauncherSelectionOptions) {
     if (launcherMode === "headings" && item.path) {
-      splitCurrentNoteAtHeading(Number(item.path));
+      void splitCurrentNoteAtHeading(Number(item.path));
       closeWorkspaceLauncher();
       return;
     }
@@ -3146,8 +3162,8 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     createNamedNote(path, createArticleNoteContent(stamp, "", { documentType: "速记" }));
   }
 
-  function splitCurrentNoteAtHeading(line: number) {
-    if (!currentNote || isReadOnlyContent) return;
+  async function splitCurrentNoteAtHeading(line: number) {
+    if (!currentNote || isReadOnlyContent || switchingRef.current || movingRef.current) return;
     const extraction = extractHeadingSection(currentNote.content, line);
     if (!extraction) {
       setStatus("没有找到要拆分的标题，笔记内容可能已经变化。");
@@ -3157,29 +3173,59 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     const sourceFolder = folderPathOf(currentNote.path);
     const newPath = uniqueNotePath(files, `${sourceFolder ? `${sourceFolder}/` : ""}${safeTitle}.md`);
     const safety = buildSafetyManifest([newPath]);
-    if (!isVaultRelativeNotePath(newPath) || safety.excluded.length > 0) {
+    if (!isVaultRelativeNotePath(newPath) || safety.excluded.length > 0 || excluded(newPath)) {
       setStatus(`已阻止不安全的拆分路径：${newPath}`);
       return;
     }
-    const replacement = `${"#".repeat(extraction.level)} [[${noteStemPath(newPath)}|${extraction.title}]]`;
+    const alias = extraction.title.replace(/[\[\]|]/g, " ").trim() || safeTitle;
+    const replacement = `${"#".repeat(extraction.level)} [[/${noteStemPath(newPath)}|${alias}]]`;
     const nextSourceContent = replaceHeadingSection(currentNote.content, extraction, replacement);
     const nextFile: NoteFile = {
       path: newPath,
-      content: ensureArticleProfile(`${extraction.content.trimEnd()}\n`, { documentType: "摘录" }),
+      content: ensureArticleProfile(extraction.content.trimEnd() + (currentNote.content.includes("\r\n") ? "\r\n" : "\n"), { documentType: "摘录" }),
       modifiedAt: new Date().toISOString()
     };
-    setFiles((current) => [
-      ...current.map((file) => (
-        file.path === currentNote.path
-          ? { ...file, content: nextSourceContent, modifiedAt: new Date().toISOString() }
-          : file
-      )),
-      nextFile
-    ]);
-    markDirty(currentNote.path);
-    openNoteTab(newPath);
-    setEditorMode("edit");
-    setStatus(`已将“${extraction.title}”拆分为 ${newPath}，原位置保留双链。`);
+    const desktop = sourceKind === "desktop" && adapter.writeChanges;
+    const replaceSource = (files: NoteFile[]) => files.map((file) => (
+      file.path === currentNote.path ? { ...file, content: nextSourceContent, modifiedAt: new Date().toISOString() } : file
+    ));
+    if (desktop) {
+      setMoving(true);
+      try {
+        const split = await serializeNotes(async () => {
+          await persistDrafts();
+          assertNoConflicts();
+          const unchanged = () => filesRef.current.find((file) => file.path === currentNote.path)?.content === currentNote.content;
+          if (!unchanged() || filesRef.current.some((file) => file.path.toLowerCase() === newPath.toLowerCase())) {
+            throw new Error(t("文档已变化，请重新操作。"));
+          }
+          // Do not even stage a destructive replacement until create-only succeeds.
+          await writeToVault([{ kind: "created", path: newPath, after: nextFile.content }], baseRef.current);
+          if (!unchanged() || conflictsRef.current.size) return false;
+          await writeToVault([{
+            kind: "modified", path: currentNote.path, before: currentNote.content, after: nextSourceContent
+          }], baseRef.current);
+          return !conflictsRef.current.has(currentNote.path);
+        });
+        if (!split) {
+          setStatus(t("已提取至 {path}。原文在提取期间发生变化，已保留原章节。", { path: newPath }));
+          return;
+        }
+      } catch (error) {
+        setStatus(t("拆分未完成：{reason}", { reason: errorMessage(error) }));
+        return;
+      } finally {
+        setMoving(false);
+      }
+    } else {
+      setFiles((current) => [...replaceSource(current), nextFile]);
+      markDirty(currentNote.path);
+    }
+    if (currentPathRef.current === currentNote.path) {
+      openNoteTab(newPath);
+      setEditorMode("edit");
+    }
+    setStatus(t("已将“{title}”拆分为 {path}，原位置保留双链。", { title: extraction.title, path: newPath }));
   }
 
   function mergeNoteIntoCurrent(sourcePath: string) {
@@ -5921,7 +5967,7 @@ export function extractHeadingSection(content: string, line: number): HeadingSec
   const lineStarts = [0];
   const newlinePattern = /\r?\n/g;
   while (newlinePattern.exec(content)) lineStarts.push(newlinePattern.lastIndex);
-  const start = lineStarts[line - 1];
+  const start = line === 1 && content.startsWith("\uFEFF") ? 1 : lineStarts[line - 1];
   const end = nextHeading ? lineStarts[nextHeading.line - 1] : content.length;
   if (start === undefined || end === undefined) return undefined;
   return {
@@ -5940,7 +5986,8 @@ export function replaceHeadingSection(
 ): string {
   const prefix = content.slice(0, extraction.start);
   const suffix = content.slice(extraction.end).replace(/^(?:\r?\n)+/, "");
-  return `${prefix}${replacement}${suffix ? `\n\n${suffix}` : "\n"}`;
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  return prefix + replacement + (suffix ? eol + eol + suffix : content.endsWith("\n") ? eol : "");
 }
 
 export function mergeNoteContents(targetContent: string, source: ParsedNote): string {
@@ -5965,7 +6012,7 @@ export function formatUniqueNoteStamp(date: Date): string {
 }
 
 function safeNoteFileName(value: string): string {
-  const sanitized = value
+  const sanitized = value.replace(/[\[\]#^]/g, "-")
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
     .replace(/\s+/g, " ")
     .replace(/[. ]+$/g, "")
