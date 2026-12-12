@@ -6,6 +6,23 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "数字": "Number",
+  "布尔值": "Boolean",
+  "列表": "List",
+  "混合": "Mixed",
+  "全部类型": "All types",
+  "全部分类": "All categories",
+  "全部标签": "All tags",
+  "暂无笔记": "No notes yet",
+  "恢复默认列": "Restore default columns",
+  "整理状态": "Organization status",
+  "未整理": "Incomplete",
+  "缺少摘要": "Missing summary",
+  "缺少来源": "Missing source",
+  "缺少标签": "Missing tags",
+  "缺少文档类型": "Missing document type",
+  "缺少分类": "Missing category",
+  "清除筛选": "Clear filters",
   "笔记统计": "Note statistics",
   "{count} 字": "{count} words",
   "{count} 字符": "{count} characters",
