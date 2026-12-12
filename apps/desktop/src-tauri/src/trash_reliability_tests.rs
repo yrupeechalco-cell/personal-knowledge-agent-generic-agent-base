@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DELETED: u64 = 1_700_000_000_000;
@@ -318,7 +320,7 @@ fn second_purge_move_failure_rolls_back_the_first() {
 }
 
 #[cfg(windows)]
-fn junction(link: &Path, target: &Path) {
+pub(super) fn junction(link: &Path, target: &Path) {
     let status = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg("New-Item -ItemType Junction -Path $env:KA_LINK -Target $env:KA_DEST -ErrorAction Stop | Out-Null")
@@ -330,7 +332,7 @@ fn junction(link: &Path, target: &Path) {
 }
 
 #[cfg(unix)]
-fn junction(link: &Path, target: &Path) {
+pub(super) fn junction(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
 

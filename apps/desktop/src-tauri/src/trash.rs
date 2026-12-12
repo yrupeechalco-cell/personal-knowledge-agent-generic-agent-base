@@ -2,7 +2,7 @@
 use super::vault_files::{checked_file, directories, file_exists, metadata, move_new};
 use super::{
     ensure_allowed_path, ensure_safe_relative, has_markdown_extension, note_write, now_ms,
-    replace_file_atomic, safe_join, TrashEntry, TrashIndex, TRASH_DIR, TRASH_FILES_DIR,
+    replace_file_atomic, Rules, TrashEntry, TrashIndex, TRASH_DIR, TRASH_FILES_DIR,
     TRASH_INDEX_FILE, TRASH_RETENTION_MS,
 };
 use std::{
@@ -23,12 +23,7 @@ fn pending_index_path(root: &Path) -> PathBuf {
 fn validate_name(name: &str) -> Result<(), String> {
     ensure_safe_relative(name)?;
     ensure_allowed_path(name)?;
-    if name.contains(['\\', ':', '\0'])
-        || name
-            .split('/')
-            .any(|s| s.is_empty() || s.ends_with(['.', ' ']))
-        || !has_markdown_extension(Path::new(name))
-    {
+    if name.contains('\\') || !has_markdown_extension(Path::new(name)) {
         return Err(format!("无效的笔记路径：{name}"));
     }
     Ok(())
@@ -37,9 +32,17 @@ fn validate_name(name: &str) -> Result<(), String> {
 pub(super) fn checked_note_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     let normalized = name.replace('\\', "/");
     validate_name(&normalized)?;
-    // Check the actual spelling for redirects and non-files before canonicalizing the parent.
-    file_exists(root, &root.join(&normalized))?;
-    safe_join(root, &normalized)
+    let path = root.join(normalized);
+    checked_file(root, &path)?;
+    Ok(path)
+}
+
+fn index_ignored(rules: &Rules) -> bool {
+    rules.ignores(&format!("{TRASH_DIR}/{TRASH_INDEX_FILE}"))
+}
+
+fn ignored(entry: &TrashEntry, rules: &Rules) -> bool {
+    rules.ignores(&entry.original_path) || rules.ignores(&entry.trash_path)
 }
 
 fn sanitize_trash_id(value: &str) -> String {
@@ -129,7 +132,7 @@ impl Snapshot {
     }
 
     fn commit(
-        self,
+        &self,
         root: &Path,
         moves: &[(PathBuf, PathBuf)],
         expected: Option<(&str, &str)>,
@@ -188,13 +191,19 @@ impl Snapshot {
     }
 }
 
+#[cfg(test)]
 pub(super) fn load_trash_index(root: &Path) -> Result<TrashIndex, String> {
     Ok(Snapshot::load(root)?.index)
 }
 
-fn reserve_slot(root: &Path, index: &TrashIndex, base: &str) -> Result<String, String> {
+fn reserve_slot(
+    root: &Path,
+    index: &TrashIndex,
+    base: &str,
+    name: &str,
+    rules: &Rules,
+) -> Result<String, String> {
     let files = root.join(TRASH_DIR).join(TRASH_FILES_DIR);
-    directories(root, &files, true)?;
     let occupied: HashSet<_> = index
         .entries
         .iter()
@@ -206,6 +215,8 @@ fn reserve_slot(root: &Path, index: &TrashIndex, base: &str) -> Result<String, S
         } else {
             format!("{base}-{n}")
         };
+        rules.check_ignore(&format!("{TRASH_DIR}/{TRASH_FILES_DIR}/{id}/{name}"))?;
+        directories(root, &files, true)?;
         let slot = files.join(&id);
         if occupied.contains(&id.to_ascii_lowercase()) || metadata(&slot)?.is_some() {
             continue;
@@ -224,8 +235,9 @@ pub(super) fn move_note_to_trash(
     name: &str,
     full: &Path,
     expected: Option<&str>,
+    rules: &Rules,
 ) -> Result<TrashEntry, String> {
-    move_at(root, name, full, now_ms()?, expected)
+    move_at(root, name, full, now_ms()?, expected, rules)
 }
 
 #[cfg(test)]
@@ -235,7 +247,7 @@ pub(super) fn move_note_to_trash_at(
     full: &Path,
     deleted_at_ms: u64,
 ) -> Result<TrashEntry, String> {
-    move_at(root, name, full, deleted_at_ms, None)
+    move_at(root, name, full, deleted_at_ms, None, &Rules::load(root)?)
 }
 
 fn move_at(
@@ -244,7 +256,10 @@ fn move_at(
     full: &Path,
     deleted_at_ms: u64,
     expected: Option<&str>,
+    rules: &Rules,
 ) -> Result<TrashEntry, String> {
+    rules.check_ignore(name)?;
+    rules.check_ignore(&format!("{TRASH_DIR}/{TRASH_INDEX_FILE}"))?;
     let mut snapshot = Snapshot::load(root)?;
     let original_path = name.replace('\\', "/");
     if checked_note_path(root, &original_path)? != full || !file_exists(root, full)? {
@@ -252,7 +267,7 @@ fn move_at(
     }
     let purge_after_ms = deadline(deleted_at_ms)?;
     let base = format!("{deleted_at_ms}-{}", sanitize_trash_id(&original_path));
-    let id = reserve_slot(root, &snapshot.index, &base)?;
+    let id = reserve_slot(root, &snapshot.index, &base, &original_path, rules)?;
     let trash_path = format!("{TRASH_DIR}/{TRASH_FILES_DIR}/{id}/{original_path}");
     let destination = root.join(&trash_path);
     directories(
@@ -280,7 +295,11 @@ fn move_at(
     Ok(entry)
 }
 
-fn unique_restore_path(root: &Path, name: &str) -> Result<(String, PathBuf), String> {
+fn unique_restore_path(
+    root: &Path,
+    name: &str,
+    rules: &Rules,
+) -> Result<(String, PathBuf), String> {
     let (stem, extension) = name.rsplit_once('.').ok_or("invalid restore path")?;
     for n in 0..=999 {
         let candidate = if n == 0 {
@@ -288,6 +307,7 @@ fn unique_restore_path(root: &Path, name: &str) -> Result<(String, PathBuf), Str
         } else {
             format!("{stem} restored {n}.{extension}")
         };
+        rules.check_ignore(&candidate)?;
         let full = checked_note_path(root, &candidate)?;
         if !file_exists(root, &full)? {
             return Ok((candidate, full));
@@ -296,7 +316,13 @@ fn unique_restore_path(root: &Path, name: &str) -> Result<(String, PathBuf), Str
     Err("could not find a non-conflicting restore path".into())
 }
 
+#[cfg(test)]
 pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<String, String> {
+    restore(root, id, &Rules::load(root)?)
+}
+
+pub(super) fn restore(root: &Path, id: &str, rules: &Rules) -> Result<String, String> {
+    rules.check_ignore(&format!("{TRASH_DIR}/{TRASH_INDEX_FILE}"))?;
     let mut snapshot = Snapshot::load(root)?;
     let entries = &mut snapshot.index.entries;
     let position = entries
@@ -304,8 +330,10 @@ pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<String,
         .position(|entry| entry.id == id)
         .ok_or("trash entry not found or already purged")?;
     let entry = entries.remove(position);
+    rules.check_ignore(&entry.original_path)?;
+    rules.check_ignore(&entry.trash_path)?;
     let (from, _) = payload(root, &entry)?;
-    let (restored_path, to) = unique_restore_path(root, &entry.original_path)?;
+    let (restored_path, to) = unique_restore_path(root, &entry.original_path, rules)?;
     directories(root, to.parent().ok_or("invalid restore path")?, true)?;
     let moves = [(from, to)];
     snapshot.commit(root, &moves, None)?;
@@ -313,15 +341,27 @@ pub(super) fn restore_trash_entry_by_id(root: &Path, id: &str) -> Result<String,
     Ok(restored_path)
 }
 
-pub(super) fn purge_expired_trash(root: &Path) -> Result<(), String> {
-    purge_expired_trash_at(root, now_ms()?)
+pub(super) fn visible_entries(root: &Path) -> Result<Vec<TrashEntry>, String> {
+    let rules = Rules::load(root)?;
+    let mut index = purge_expired(root, now_ms()?, &rules)?;
+    index.entries.retain(|entry| !ignored(entry, &rules));
+    Ok(index.entries)
 }
 
+#[cfg(test)]
 pub(super) fn purge_expired_trash_at(root: &Path, now: u64) -> Result<(), String> {
+    purge_expired(root, now, &Rules::load(root)?).map(|_| ())
+}
+
+pub(super) fn purge_expired(root: &Path, now: u64, rules: &Rules) -> Result<TrashIndex, String> {
+    if index_ignored(rules) {
+        return Ok(TrashIndex::default());
+    }
     let mut snapshot = Snapshot::load(root)?;
     let mut moves = Vec::new();
+    let expired = |entry: &TrashEntry| now >= entry.purge_after_ms && !ignored(entry, rules);
     for entry in &snapshot.index.entries {
-        if now >= entry.purge_after_ms {
+        if expired(entry) {
             let (from, meta) = payload(root, entry)?;
             if meta.permissions().readonly() {
                 return Err(format!("回收站文件只读，已暂停清理：{}", from.display()));
@@ -331,14 +371,11 @@ pub(super) fn purge_expired_trash_at(root: &Path, now: u64) -> Result<(), String
         }
     }
     if moves.is_empty() {
-        return Ok(());
+        return Ok(snapshot.index);
     }
 
     // A failed index update must still be reversible, including a multi-file purge.
-    snapshot
-        .index
-        .entries
-        .retain(|entry| now < entry.purge_after_ms);
+    snapshot.index.entries.retain(|entry| !expired(entry));
     snapshot.commit(root, &moves, None)?;
     for (_, pending) in moves {
         if file_exists(root, &pending)? {
@@ -347,7 +384,7 @@ pub(super) fn purge_expired_trash_at(root: &Path, now: u64) -> Result<(), String
             cleanup_empty_parents(root, &pending);
         }
     }
-    Ok(())
+    Ok(snapshot.index)
 }
 
 fn cleanup_empty_parents(root: &Path, file: &Path) {

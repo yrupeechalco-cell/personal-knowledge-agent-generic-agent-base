@@ -7,7 +7,6 @@ use std::{
     env, fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -30,10 +29,20 @@ mod trash;
 #[cfg(test)]
 mod trash_reliability_tests;
 mod vault_files;
-
-use trash::{load_trash_index, purge_expired_trash, restore_trash_entry_by_id};
+mod vault_git;
+mod vault_ignore;
 #[cfg(test)]
-use trash::{move_note_to_trash_at, purge_expired_trash_at, trash_index_path};
+mod vault_ignore_tests;
+mod vault_snapshot;
+
+use vault_ignore::Rules;
+use vault_snapshot::VaultSnapshot;
+
+#[cfg(test)]
+use trash::{
+    load_trash_index, move_note_to_trash_at, purge_expired_trash_at, restore_trash_entry_by_id,
+    trash_index_path,
+};
 
 const TRASH_DIR: &str = ".knowledge-agent-trash";
 const TRASH_FILES_DIR: &str = "files";
@@ -376,13 +385,22 @@ fn start_vault_watcher(
     state: State<'_, VaultWatcherState>,
     root: String,
 ) -> Result<(), String> {
-    let root_path = PathBuf::from(&root);
-    ensure_existing_dir(&root_path)?;
-    let canonical_root = root_path
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    let emit_root = root_path.to_string_lossy().to_string();
-    let app_handle = app.clone();
+    let watcher = watch_vault(&root, move |payload| {
+        let _ = app.emit("vault-changed", payload);
+    })?;
+    let mut current = state.watcher.lock().map_err(|error| error.to_string())?;
+    *current = Some(watcher);
+    Ok(())
+}
+
+fn watch_vault(
+    root: &str,
+    mut emit: impl FnMut(VaultChangedPayload) + Send + 'static,
+) -> Result<RecommendedWatcher, String> {
+    let root_path = std::path::absolute(root).map_err(|e| e.to_string())?;
+    Rules::load(&root_path)?;
+    let watch_root = root_path.clone();
+    let emit_root = root.to_owned();
 
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
@@ -393,34 +411,25 @@ fn start_vault_watcher(
                 return;
             }
 
-            let paths = event
-                .paths
-                .iter()
-                .filter_map(|path| watched_relative_path(&canonical_root, path))
-                .collect::<Vec<_>>();
+            let paths = watched_paths(&watch_root, &event.paths);
 
             if paths.is_empty() {
                 return;
             }
 
-            let _ = app_handle.emit(
-                "vault-changed",
-                VaultChangedPayload {
-                    root: emit_root.clone(),
-                    paths,
-                },
-            );
+            emit(VaultChangedPayload {
+                root: emit_root.clone(),
+                paths,
+            });
         },
-        Config::default(),
+        Config::default().with_follow_symlinks(false),
     )
     .map_err(|error| error.to_string())?;
 
     watcher
         .watch(&root_path, RecursiveMode::Recursive)
         .map_err(|error| error.to_string())?;
-    let mut current = state.watcher.lock().map_err(|error| error.to_string())?;
-    *current = Some(watcher);
-    Ok(())
+    Ok(watcher)
 }
 
 #[tauri::command]
@@ -450,7 +459,6 @@ fn create_interlinked_demo_vault(
     count: u32,
 ) -> Result<String, String> {
     let parent_path = PathBuf::from(parent);
-    ensure_existing_dir(&parent_path)?;
     let note_count = usize::try_from(count).map_err(|_| "invalid note count".to_string())?;
     if !(1..=200).contains(&note_count) {
         return Err("note count must be between 1 and 200".to_string());
@@ -474,16 +482,18 @@ fn create_word_document_on_desktop(app: tauri::AppHandle, name: String) -> Resul
 
 #[tauri::command]
 fn load_vault_notes(root: String) -> Result<Vec<NoteFile>, String> {
+    Ok(load_vault_snapshot(root)?.files)
+}
+
+#[tauri::command]
+fn load_vault_snapshot(root: String) -> Result<VaultSnapshot, String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
+    let rules = Rules::load(&root_path)?;
     {
         let _write = note_write::lock()?;
-        purge_expired_trash(&root_path)?;
+        trash::purge_expired(&root_path, now_ms()?, &rules)?;
     }
-    let mut files = Vec::new();
-    collect_markdown_files(&root_path, &root_path, &mut files)?;
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(files)
+    VaultSnapshot::scan(&root_path, &rules)
 }
 
 #[tauri::command]
@@ -503,11 +513,11 @@ fn save_canvas_document(
 #[tauri::command]
 fn scan_directory_structure_read_only(root: String) -> Result<ReadOnlyStructureScan, String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
+    let rules = Rules::load(&root_path)?;
 
     let mut entries = Vec::new();
     let mut truncated = false;
-    collect_read_only_structure(&root_path, &root_path, &mut entries, &mut truncated)?;
+    collect_read_only_structure(&root_path, &root_path, &rules, &mut entries, &mut truncated)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
 
     let folder_count = entries.iter().filter(|entry| entry.is_directory).count();
@@ -523,21 +533,15 @@ fn scan_directory_structure_read_only(root: String) -> Result<ReadOnlyStructureS
 #[tauri::command]
 fn list_trash_entries(root: String) -> Result<Vec<TrashEntry>, String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
-    purge_expired_trash(&root_path)?;
-    Ok(load_trash_index(&root_path)?.entries)
+    trash::visible_entries(&root_path)
 }
 
 #[tauri::command]
 fn preview_trash_entry(root: String, id: String) -> Result<TrashEntryPreview, String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
-    purge_expired_trash(&root_path)?;
-    let index = load_trash_index(&root_path)?;
-    let entry = index
-        .entries
+    let entry = trash::visible_entries(&root_path)?
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| "trash entry not found or already purged".to_string())?;
@@ -556,7 +560,7 @@ fn preview_trash_entry(root: String, id: String) -> Result<TrashEntryPreview, St
 }
 
 fn read_utf8_preview(path: &Path, max_bytes: usize) -> Result<(String, bool), String> {
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let file = vault_files::open_read(path).map_err(|error| error.to_string())?;
     let mut buffer = Vec::with_capacity(max_bytes.min(64 * 1024));
     file.take(max_bytes.saturating_add(1) as u64)
         .read_to_end(&mut buffer)
@@ -565,7 +569,19 @@ fn read_utf8_preview(path: &Path, max_bytes: usize) -> Result<(String, bool), St
     if truncated {
         buffer.truncate(max_bytes);
     }
-    Ok((String::from_utf8_lossy(&buffer).into_owned(), truncated))
+    if buffer.contains(&0) {
+        return Err("无法预览包含 NUL 的文本".into());
+    }
+    if let Err(error) = std::str::from_utf8(&buffer) {
+        if !truncated || error.error_len().is_some() {
+            return Err("无法预览非 UTF-8 文本".into());
+        }
+        buffer.truncate(error.valid_up_to());
+    }
+    Ok((
+        String::from_utf8(buffer).map_err(|e| e.to_string())?,
+        truncated,
+    ))
 }
 
 #[tauri::command]
@@ -592,7 +608,6 @@ fn move_notes_atomic(
     edits: Option<Vec<note_move::LinkEdit>>,
 ) -> Result<(), String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
     note_move::apply(&root_path, moves, edits.unwrap_or_default())
 }
@@ -601,12 +616,20 @@ fn move_notes_atomic(
 fn delete_note(root: String, path: String, expected_content: Option<String>) -> Result<(), String> {
     let root_path = PathBuf::from(root);
     let _write = note_write::lock()?;
+    let rules = Rules::load(&root_path)?;
+    rules.check_ignore(&path)?;
     let full_path = trash::checked_note_path(&root_path, &path)?;
-    purge_expired_trash(&root_path)?;
+    trash::purge_expired(&root_path, now_ms()?, &rules)?;
     note_write::check_content(&full_path, &path, expected_content.as_deref())?;
     if expected_content.is_some() || full_path.try_exists().map_err(|e| e.to_string())? {
-        trash::move_note_to_trash(&root_path, &path, &full_path, expected_content.as_deref())
-            .map_err(|error| format!("无法将笔记「{path}」移入回收站：{error}"))?;
+        trash::move_note_to_trash(
+            &root_path,
+            &path,
+            &full_path,
+            expected_content.as_deref(),
+            &rules,
+        )
+        .map_err(|error| format!("无法将笔记「{path}」移入回收站：{error}"))?;
     }
     Ok(())
 }
@@ -614,32 +637,25 @@ fn delete_note(root: String, path: String, expected_content: Option<String>) -> 
 #[tauri::command]
 fn restore_trash_entry(root: String, id: String) -> Result<String, String> {
     let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
     let _write = note_write::lock()?;
-    purge_expired_trash(&root_path)?;
-    restore_trash_entry_by_id(&root_path, &id)
+    let rules = Rules::load(&root_path)?;
+    trash::purge_expired(&root_path, now_ms()?, &rules)?;
+    trash::restore(&root_path, &id, &rules)
 }
 
 #[tauri::command]
 fn git_status(root: String) -> Result<String, String> {
-    run_git(&root, &["status", "--short"])
+    vault_git::status(Path::new(&root))
 }
 
 #[tauri::command]
 fn git_commit(root: String, paths: Vec<String>, message: String) -> Result<String, String> {
-    ensure_existing_dir(Path::new(&root))?;
-    for path in &paths {
-        ensure_allowed_path(path)?;
-    }
-    let mut add_args = vec!["add"];
-    add_args.extend(paths.iter().map(String::as_str));
-    run_git(&root, &add_args)?;
-    run_git(&root, &["commit", "-m", &message])
+    vault_git::commit(Path::new(&root), paths, &message)
 }
 
 #[tauri::command]
 fn git_push(root: String) -> Result<String, String> {
-    run_git(&root, &["push"])
+    vault_git::push(Path::new(&root))
 }
 
 #[tauri::command]
@@ -976,6 +992,7 @@ pub fn run() {
             start_vault_watcher,
             stop_vault_watcher,
             load_vault_notes,
+            load_vault_snapshot,
             load_canvas_document,
             save_canvas_document,
             scan_directory_structure_read_only,
@@ -1011,46 +1028,11 @@ fn has_markdown_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-fn collect_markdown_files(
-    root: &Path,
-    current: &Path,
-    files: &mut Vec<NoteFile>,
-) -> Result<(), String> {
-    for entry in fs::read_dir(current).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|error| error.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if !is_allowed_path(&relative) {
-            continue;
-        }
-        if path.is_dir() {
-            collect_markdown_files(root, &path, files)?;
-        } else if has_markdown_extension(&path) {
-            let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-            let modified_at = entry
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .map(|time| format!("{time:?}"));
-            files.push(NoteFile {
-                path: relative,
-                content,
-                modified_at,
-            });
-        }
-    }
-    Ok(())
-}
-
-// This scanner intentionally never opens a source file. It only enumerates names,
-// relative paths, and directory/file types so the UI can render a structure graph.
+// Only the root rules are read; structure entries never include source content.
 fn collect_read_only_structure(
     root: &Path,
     current: &Path,
+    rules: &Rules,
     entries: &mut Vec<StructureEntry>,
     truncated: &mut bool,
 ) -> Result<(), String> {
@@ -1068,24 +1050,25 @@ fn collect_read_only_structure(
             continue;
         };
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+        let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
             continue;
         };
-        let relative = match path.strip_prefix(root) {
-            Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if relative.is_empty() {
+        let relative = relative.replace('\\', "/");
+        if !rules.allows(&relative) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if vault_files::redirected(&meta) {
             continue;
         }
 
-        let is_directory = file_type.is_dir();
+        let is_directory = meta.is_dir();
         entries.push(StructureEntry {
             path: relative,
             is_directory,
         });
         if is_directory {
-            collect_read_only_structure(root, &path, entries, truncated)?;
+            collect_read_only_structure(root, &path, rules, entries, truncated)?;
             if *truncated {
                 return Ok(());
             }
@@ -1120,8 +1103,9 @@ fn list_directory_read_only_at(
     root: &Path,
     relative: &str,
 ) -> Result<ReadOnlyDirectoryListing, String> {
-    let directory_path = resolve_read_only_path(root, relative)?;
-    if !directory_path.is_dir() {
+    let rules = Rules::load(root)?;
+    let (directory_path, meta) = resolve_read_only_path(root, relative, &rules)?;
+    if !meta.is_dir() {
         return Err("the requested read-only path is not a directory".to_string());
     }
 
@@ -1134,38 +1118,39 @@ fn list_directory_read_only_at(
             break;
         }
         let Ok(item) = item else { continue };
-        let Ok(file_type) = item.file_type() else {
+        let Ok(name) = item.file_name().into_string() else {
             continue;
         };
-        let metadata = item.metadata().ok();
-        let name = item.file_name().to_string_lossy().to_string();
-        let item_relative = if relative.trim().is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", relative.trim_matches(&['/', '\\'][..]), name)
+        let item_path = item.path();
+        let Some(path) = item_path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
         };
-        let kind = if file_type.is_dir() {
+        let path = path.replace('\\', "/");
+        if !rules.allows(&path) {
+            continue;
+        }
+        let Ok(metadata) = item.metadata() else {
+            continue;
+        };
+        if vault_files::redirected(&metadata) {
+            continue;
+        }
+        let kind = if metadata.is_dir() {
             "directory"
-        } else if file_type.is_file() {
+        } else if metadata.is_file() {
             "file"
-        } else if file_type.is_symlink() {
-            "symlink"
         } else {
             "other"
         };
         entries.push(ReadOnlyDirectoryEntry {
             name,
-            path: item_relative.replace('\\', "/"),
+            path,
             kind: kind.to_string(),
-            extension: item
-                .path()
+            extension: item_path
                 .extension()
                 .map(|value| value.to_string_lossy().to_lowercase()),
-            size: metadata
-                .as_ref()
-                .filter(|_| file_type.is_file())
-                .map(|value| value.len()),
-            modified_at_ms: metadata.and_then(|value| modified_time_ms(&value)),
+            size: metadata.is_file().then_some(metadata.len()),
+            modified_at_ms: modified_time_ms(&metadata),
         });
     }
     entries.sort_by(|left, right| {
@@ -1188,11 +1173,11 @@ fn read_file_preview_read_only_at(
     root: &Path,
     relative: &str,
 ) -> Result<ReadOnlyFilePreview, String> {
-    let file_path = resolve_read_only_path(root, relative)?;
-    if !file_path.is_file() {
+    let rules = Rules::load(root)?;
+    let (file_path, metadata) = resolve_read_only_path(root, relative, &rules)?;
+    if !metadata.is_file() {
         return Err("the requested read-only path is not a regular file".to_string());
     }
-    let metadata = fs::metadata(&file_path).map_err(|error| error.to_string())?;
     let size = metadata.len();
     let name = file_path
         .file_name()
@@ -1244,8 +1229,17 @@ fn read_file_preview_read_only_at(
         });
     }
 
-    let bytes = fs::read(&file_path).map_err(|error| error.to_string())?;
-    if bytes.iter().take(8_192).any(|byte| *byte == 0) {
+    let mut bytes = Vec::new();
+    vault_files::open_read(&file_path)
+        .and_then(|f| {
+            f.take(MAX_READ_ONLY_PREVIEW_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_READ_ONLY_PREVIEW_BYTES {
+        return Err("文件已变更，超过预览大小限制".into());
+    }
+    if bytes.contains(&0) {
         return Ok(ReadOnlyFilePreview {
             root: root.to_string_lossy().to_string(),
             path: relative.replace('\\', "/"),
@@ -1262,32 +1256,25 @@ fn read_file_preview_read_only_at(
         path: relative.replace('\\', "/"),
         name,
         preview_kind: "text".to_string(),
-        content: Some(String::from_utf8_lossy(&bytes).to_string()),
+        content: Some(String::from_utf8(bytes).map_err(|_| "无法预览非 UTF-8 文本")?),
         message: None,
         size,
         modified_at_ms,
     })
 }
 
-fn resolve_read_only_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    ensure_existing_dir(root)?;
-    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
-    let normalized = relative.trim_matches(&['/', '\\'][..]);
+fn resolve_read_only_path(
+    root: &Path,
+    relative: &str,
+    rules: &Rules,
+) -> Result<(PathBuf, fs::Metadata), String> {
+    let normalized = relative.trim_matches(&['/', '\\'][..]).replace('\\', "/");
     if !normalized.is_empty() {
-        ensure_safe_relative(normalized)?;
+        rules.check(&normalized)?;
     }
-    let candidate = if normalized.is_empty() {
-        canonical_root.clone()
-    } else {
-        canonical_root
-            .join(normalized)
-            .canonicalize()
-            .map_err(|error| error.to_string())?
-    };
-    if !candidate.starts_with(&canonical_root) {
-        return Err("read-only path escapes the selected storage root".to_string());
-    }
-    Ok(candidate)
+    let candidate = root.join(normalized);
+    let meta = vault_files::checked_path(root, &candidate)?.ok_or("只读路径不存在")?;
+    Ok((candidate, meta))
 }
 
 fn modified_time_ms(metadata: &fs::Metadata) -> Option<u64> {
@@ -1650,47 +1637,16 @@ fn structure_note_target(entry: &StructureEntry) -> String {
         .to_string()
 }
 
-fn safe_join(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    ensure_safe_relative(relative)?;
-    let full_path = root.join(relative);
-    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
-    let nearest_existing_parent = nearest_existing_parent(&full_path);
-    let canonical_parent = nearest_existing_parent
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err("path escapes vault root".to_string());
-    }
-    Ok(full_path)
-}
-
 fn create_vault_dir_at(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    ensure_existing_dir(parent)?;
     let folder_name = validate_folder_name(name)?;
     let full_path = parent.join(folder_name);
-    let canonical_parent = parent.canonicalize().map_err(|error| error.to_string())?;
-
-    if full_path.exists() && !full_path.is_dir() {
-        return Err(format!(
-            "target exists and is not a directory: {}",
-            full_path.display()
-        ));
-    }
-
-    let nearest_parent = nearest_existing_parent(&full_path);
-    let canonical_nearest = nearest_parent
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    if !canonical_nearest.starts_with(&canonical_parent) {
-        return Err("new folder escapes the selected parent directory".to_string());
-    }
-
-    fs::create_dir_all(&full_path).map_err(|error| error.to_string())?;
+    vault_files::directories(parent, &full_path, true)?;
+    Rules::load(&full_path)?;
     Ok(full_path)
 }
 
 fn create_unique_vault_dir_at(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    ensure_existing_dir(parent)?;
+    vault_files::directories(parent, parent, false)?;
     let folder_name = validate_folder_name(name)?;
     for index in 0..=999 {
         let candidate_name = if index == 0 {
@@ -1699,34 +1655,25 @@ fn create_unique_vault_dir_at(parent: &Path, name: &str) -> Result<PathBuf, Stri
             format!("{folder_name} {index}")
         };
         let candidate = parent.join(candidate_name);
-        if candidate.exists() {
-            continue;
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
-        let canonical_parent = parent.canonicalize().map_err(|error| error.to_string())?;
-        let nearest_parent = nearest_existing_parent(&candidate);
-        let canonical_nearest = nearest_parent
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        if !canonical_nearest.starts_with(&canonical_parent) {
-            return Err("new folder escapes the selected parent directory".to_string());
-        }
-        fs::create_dir_all(&candidate).map_err(|error| error.to_string())?;
-        return Ok(candidate);
     }
     Err("could not create a unique vault folder name".to_string())
 }
 
 fn write_interlinked_demo_notes(root: &Path, count: usize) -> Result<(), String> {
-    let folder = root.join("关系测试");
-    fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let rules = Rules::load(root)?;
     for index in 1..=count {
         let relative = linked_note_path(index);
-        ensure_allowed_path(&relative)?;
-        let full_path = safe_join(root, &relative)?;
+        let full_path = note_write::checked_path(root, &relative, &rules)?;
         if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            vault_files::directories(root, parent, true)?;
         }
-        fs::write(full_path, build_interlinked_note(index, count))
+        fs::File::create_new(full_path)
+            .and_then(|mut file| file.write_all(build_interlinked_note(index, count).as_bytes()))
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1972,41 +1919,32 @@ fn is_relevant_watch_event(kind: &EventKind) -> bool {
     )
 }
 
-fn watched_relative_path(root: &Path, path: &Path) -> Option<String> {
-    let candidate = if let Ok(relative) = path.strip_prefix(root) {
-        relative.to_path_buf()
-    } else if path.starts_with(root) {
-        path.strip_prefix(root).ok()?.to_path_buf()
-    } else {
-        return None;
-    };
-
-    if candidate.as_os_str().is_empty() {
-        return None;
-    }
-
-    let normalized = candidate.to_string_lossy().replace('\\', "/");
-    if !is_allowed_path(&normalized) {
-        return None;
-    }
-
-    let is_markdown = has_markdown_extension(Path::new(&normalized));
-    let is_directory = path.is_dir() || Path::new(&normalized).extension().is_none();
-    if is_markdown || is_directory {
-        Some(normalized)
-    } else {
-        None
-    }
-}
-
-fn nearest_existing_parent(path: &Path) -> PathBuf {
-    let mut current = path.parent().unwrap_or(path).to_path_buf();
-    while !current.exists() {
-        if !current.pop() {
-            break;
-        }
-    }
-    current
+fn watched_paths(root: &Path, paths: &[PathBuf]) -> Vec<String> {
+    let mut rules = None;
+    paths
+        .iter()
+        .filter_map(|path| {
+            let relative = path.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+            // Report rule creation, replacement and removal even while parsing fails.
+            if relative.eq_ignore_ascii_case(vault_ignore::NAME) {
+                return Some(vault_ignore::NAME.to_owned());
+            }
+            if relative.is_empty() || !is_allowed_path(&relative) {
+                return None;
+            }
+            let rules = rules
+                .get_or_insert_with(|| Rules::load(root).ok())
+                .as_ref()?;
+            if rules.ignores(&relative) {
+                return None;
+            }
+            let meta = vault_files::checked_path(root, path).ok()?;
+            (has_markdown_extension(path)
+                || path.extension().is_none()
+                || meta.is_some_and(|m| m.is_dir()))
+            .then_some(relative)
+        })
+        .collect()
 }
 
 fn ensure_existing_dir(path: &Path) -> Result<(), String> {
@@ -2026,6 +1964,13 @@ fn ensure_allowed_path(path: &str) -> Result<(), String> {
 }
 
 fn ensure_safe_relative(path: &str) -> Result<(), String> {
+    if path.contains([':', '\0'])
+        || path
+            .split(['/', '\\'])
+            .any(|segment| segment.is_empty() || segment.ends_with(['.', ' ']))
+    {
+        return Err("invalid vault path component".into());
+    }
     let candidate = Path::new(path);
     if candidate.is_absolute() {
         return Err("absolute paths are not allowed inside the vault".to_string());
@@ -2354,25 +2299,6 @@ fn normalize_credential_status(status: Option<String>, configured: bool) -> Stri
         Some("invalid") => "invalid".to_string(),
         _ => "unchecked".to_string(),
     }
-}
-
-fn run_git(root: &str, args: &[&str]) -> Result<String, String> {
-    let root_path = PathBuf::from(root);
-    ensure_existing_dir(&root_path)?;
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(&root_path)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "git command failed".to_string()
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -2815,8 +2741,7 @@ mod tests {
             .expect("unique vault folder should be created");
         write_interlinked_demo_notes(&root, 30).expect("linked notes should be written");
 
-        let mut files = Vec::new();
-        collect_markdown_files(&root, &root, &mut files).expect("markdown files should load");
+        let files = load_vault_notes(root.to_string_lossy().into_owned()).unwrap();
         assert_eq!(files.len(), 30);
         let first = fs::read_to_string(root.join("关系测试").join("节点 01.md"))
             .expect("first note should exist");
@@ -2841,8 +2766,14 @@ mod tests {
         let before = fs::read(&source).expect("source bytes should be readable");
         let mut entries = Vec::new();
         let mut truncated = false;
-        collect_read_only_structure(&root, &root, &mut entries, &mut truncated)
-            .expect("structure scan should succeed");
+        collect_read_only_structure(
+            &root,
+            &root,
+            &Rules::load(&root).unwrap(),
+            &mut entries,
+            &mut truncated,
+        )
+        .expect("structure scan should succeed");
         let notes = structure_entries_as_notes(&entries);
 
         assert!(!truncated);
@@ -2906,7 +2837,7 @@ mod tests {
             fs::read(&source).expect("source should still be readable"),
             before
         );
-        assert!(resolve_read_only_path(&root, "../outside.md").is_err());
+        assert!(read_file_preview_read_only_at(&root, "../outside.md").is_err());
 
         fs::remove_dir_all(&root).expect("test folder should be removed");
     }
@@ -3010,16 +2941,21 @@ mod tests {
 
     #[test]
     fn watch_filter_keeps_safe_markdown_and_blocks_tool_paths() {
-        let root = PathBuf::from("C:/vault");
-        assert_eq!(
-            watched_relative_path(&root, Path::new("C:/vault/思考/系统.md")),
-            Some("思考/系统.md".to_string())
-        );
-        assert!(
-            watched_relative_path(&root, Path::new("C:/vault/.obsidian/workspace.json")).is_none()
-        );
-        assert!(watched_relative_path(&root, Path::new("C:/vault/账号/密码.md")).is_none());
-        assert!(watched_relative_path(&root, Path::new("C:/vault/assets/image.png")).is_none());
+        let root = env::temp_dir().join(format!(
+            "ka-watch-{}-{}",
+            std::process::id(),
+            now_ms().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let events = [
+            "思考/系统.md",
+            ".obsidian/workspace.json",
+            "账号/密码.md",
+            "assets/image.png",
+        ]
+        .map(|path| root.join(path));
+        assert_eq!(watched_paths(&root, &events), ["思考/系统.md"]);
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

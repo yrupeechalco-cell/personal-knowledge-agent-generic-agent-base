@@ -4,24 +4,40 @@ use std::{
     path::{Component, Path},
 };
 
+// Callers have checked the containing directories and file type before opening.
+pub(super) fn open_read(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    options.open(path)
+}
+
 pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("无法检查 {}：{e}", path.display())),
     };
-    #[cfg(windows)]
-    let redirected = {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-    };
-    #[cfg(not(windows))]
-    let redirected = meta.is_symlink();
-    if redirected {
+    if redirected(&meta) {
         return Err(format!("拒绝访问链接或重解析点：{}", path.display()));
     }
     Ok(Some(meta))
+}
+
+pub(super) fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
 }
 
 // Canonical containment alone would allow a junction back into the vault's ordinary notes.
@@ -49,11 +65,15 @@ pub(super) fn directories(root: &Path, dir: &Path, create: bool) -> Result<bool,
     Ok(true)
 }
 
-pub(super) fn checked_file(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, String> {
-    if !directories(root, path.parent().ok_or("invalid file path")?, false)? {
+pub(super) fn checked_path(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, String> {
+    if path != root && !directories(root, path.parent().ok_or("invalid file path")?, false)? {
         return Ok(None);
     }
-    match metadata(path)? {
+    metadata(path)
+}
+
+pub(super) fn checked_file(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match checked_path(root, path)? {
         None => Ok(None),
         Some(m) if m.is_file() => Ok(Some(m)),
         Some(_) => Err(format!("不是普通文件：{}", path.display())),

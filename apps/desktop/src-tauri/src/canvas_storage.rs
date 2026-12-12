@@ -1,5 +1,6 @@
 use super::{
-    note_write, now_ms, replace_file_atomic, vault_files, CANVAS_DIR, CANVAS_FILE, MAX_CANVAS_BYTES,
+    note_write, now_ms, replace_file_atomic, vault_files, Rules, CANVAS_DIR, CANVAS_FILE,
+    MAX_CANVAS_BYTES,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -29,7 +30,7 @@ fn read(root: &Path, target: &Path) -> Result<Option<Vec<u8>>, String> {
     };
     let mut bytes = Vec::new();
     if metadata.len() <= MAX_CANVAS_BYTES as u64 {
-        fs::File::open(target)
+        vault_files::open_read(target)
             .and_then(|f| f.take(MAX_CANVAS_BYTES as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| e.to_string())?;
         if bytes.len() <= MAX_CANVAS_BYTES {
@@ -41,6 +42,7 @@ fn read(root: &Path, target: &Path) -> Result<Option<Vec<u8>>, String> {
 
 pub(super) fn load(root: &Path) -> Result<Option<Snapshot>, String> {
     let _lock = note_write::lock()?;
+    Rules::load(root)?.check_ignore(&format!("{CANVAS_DIR}/{CANVAS_FILE}"))?;
     let Some(bytes) = read(root, &root.join(CANVAS_DIR).join(CANVAS_FILE))? else {
         return Ok(None);
     };
@@ -63,6 +65,7 @@ pub(super) fn save(
         return Err("画布文件超过 5 MiB 限制。".into());
     }
     let _lock = note_write::lock()?;
+    Rules::load(root)?.check_ignore(&format!("{CANVAS_DIR}/{CANVAS_FILE}"))?;
     let dir = root.join(CANVAS_DIR);
     let target = dir.join(CANVAS_FILE);
     vault_files::directories(root, &dir, true)?;

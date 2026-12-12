@@ -1,6 +1,6 @@
 //! The caller holds note_write::lock. Other processes can still change the vault.
 use super::vault_files::{checked_file, directories, file_exists, move_new};
-use super::{ensure_allowed_path, ensure_safe_relative, note_write, now_ms, PathMove, CANVAS_DIR};
+use super::{note_write, now_ms, PathMove, Rules, CANVAS_DIR};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -40,21 +40,11 @@ struct Change {
     edit: Option<LinkEdit>,
 }
 
-fn note_path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    ensure_safe_relative(name)?;
-    ensure_allowed_path(name)?;
-    if name.contains([':', '\0'])
-        || name
-            .split('/')
-            .any(|s| s.is_empty() || s.starts_with('.') || s.ends_with(['.', ' ']))
-        || !Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    {
+fn note_path(root: &Path, name: &str, rules: &Rules) -> Result<PathBuf, String> {
+    if name.split('/').any(|s| s.starts_with('.')) {
         return Err("无效的 Markdown 笔记路径".into());
     }
-    let path = root.join(name);
-    checked_file(root, &path)?;
+    let path = note_write::checked_path(root, name, rules)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -90,14 +80,15 @@ impl Change {
 }
 
 fn plan(root: &Path, moves: Vec<PathMove>, edits: Vec<LinkEdit>) -> Result<Vec<Change>, String> {
+    let rules = Rules::load(root)?;
     let mut sources = HashSet::new();
     let mut targets = HashMap::new();
     let mut changes = Vec::with_capacity(moves.len());
     for item in moves {
         let from = item.from.replace('\\', "/");
         let to = item.to.replace('\\', "/");
-        let source = note_path(root, &from)?;
-        let target = note_path(root, &to)?;
+        let source = note_path(root, &from, &rules)?;
+        let target = note_path(root, &to, &rules)?;
         if from == to {
             continue;
         }
@@ -123,7 +114,7 @@ fn plan(root: &Path, moves: Vec<PathMove>, edits: Vec<LinkEdit>) -> Result<Vec<C
     // Match final names to their original owners before looking up any reference text.
     for mut edit in edits {
         edit.path = edit.path.replace('\\', "/");
-        let path = note_path(root, &edit.path)?;
+        let path = note_path(root, &edit.path, &rules)?;
         let key = edit.path.to_lowercase();
         let change = if let Some(&index) = targets.get(&key) {
             &mut changes[index]

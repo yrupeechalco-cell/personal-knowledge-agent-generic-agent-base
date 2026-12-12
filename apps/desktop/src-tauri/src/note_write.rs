@@ -1,4 +1,4 @@
-use super::{ensure_allowed_path, ensure_existing_dir, now_ms, replace_file_atomic, safe_join};
+use super::{now_ms, replace_file_atomic, vault_files, Rules};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -15,20 +15,13 @@ pub(super) fn lock() -> Result<MutexGuard<'static, ()>, String> {
     WRITES.lock().map_err(|_| "笔记写入锁不可用".to_string())
 }
 
-pub(super) fn checked_path(root: &Path, path: &str) -> Result<PathBuf, String> {
-    ensure_allowed_path(path)?;
-    ensure_existing_dir(root).map_err(|_| format!("笔记「{path}」所在的知识库不存在或不可用"))?;
-    let full = safe_join(root, path)?;
-    if path.contains('\0') || !super::has_markdown_extension(&full) {
+pub(super) fn checked_path(root: &Path, path: &str, rules: &Rules) -> Result<PathBuf, String> {
+    rules.check(path)?;
+    let full = root.join(path.replace('\\', "/"));
+    if !super::has_markdown_extension(&full) {
         return Err(format!("只能写入或删除 Markdown 笔记：{path}"));
     }
-    match fs::symlink_metadata(&full) {
-        Ok(meta) if !meta.is_file() => return Err(format!("「{path}」不是普通笔记文件")),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            return Err(format!("无法检查「{path}」：{e}"))
-        }
-        _ => {}
-    }
+    vault_files::checked_file(root, &full)?;
     Ok(full)
 }
 
@@ -76,13 +69,13 @@ pub(super) fn save(
     create_only: bool,
 ) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let full = checked_path(root, path)?;
+    let full = checked_path(root, path, &Rules::load(root)?)?;
     if create_only && expected.is_some() {
         return Err(format!("笔记「{path}」不能同时指定仅新建和校验已有内容。"));
     }
     if expected.is_none() {
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建笔记「{path}」的目录：{e}"))?;
+            vault_files::directories(root, parent, true)?;
         }
     }
     let temp = full.with_file_name(format!(
@@ -103,6 +96,8 @@ pub(super) fn save(
         .map_err(|e| format!("无法写入笔记「{path}」：{e}"))
         .and_then(|_| {
             let _write = lock()?;
+            // The rules or a parent directory may have changed while staging the write.
+            checked_path(root, path, &Rules::load(root)?)?;
             if create_only {
                 return publish_new(&temp, &full, path);
             }
