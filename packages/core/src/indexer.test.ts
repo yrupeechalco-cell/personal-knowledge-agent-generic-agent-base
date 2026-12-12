@@ -154,6 +154,17 @@ describe("vault link targets", () => {
     ]);
   });
 
+  it("allows creating only missing Wiki concepts from an unresolved graph node", () => {
+    const index = buildVaultIndex([
+      { path: "Lab/Index.md", content: "[[New idea]] [[Shared]] [[Folder/Unknown]] ![[image.png]] [note](Topic.md)" },
+      { path: "A/Shared.md", content: "" }, { path: "B/Shared.md", content: "" },
+      { path: "Topic.md", content: "" }
+    ]);
+    const graph = buildNoteGraph(index, "Lab/Index.md");
+    expect(graph.nodes.filter((node) => node.canCreate).map((node) => node.id)).toEqual(["New idea"]);
+    expect(index.unresolvedLinks.filter((edge) => edge.canCreate).map((edge) => edge.target)).toEqual(["New idea"]);
+  });
+
   it("does not traverse an unresolved relative link through an unrelated root file", () => {
     const index = buildVaultIndex([
       { path: "Lab/Index.md", content: "[missing](Topic.md#方法)" },

@@ -27,7 +27,7 @@ export function MiniStarGraph({ graph, currentPath, onSelect }: MiniStarGraphPro
 
   return (
     <aside className="mini-graph-panel" aria-label={t("当前笔记关系小图")}>
-      <svg viewBox={`0 0 ${MINI_VIEWBOX.width} ${MINI_VIEWBOX.height}`} role="img">
+      <svg viewBox={`0 0 ${MINI_VIEWBOX.width} ${MINI_VIEWBOX.height}`} role="group">
         {layout.edges.map((edge, index) => {
           const source = layout.nodeById.get(edge.source);
           const target = layout.nodeById.get(edge.target);
@@ -46,21 +46,30 @@ export function MiniStarGraph({ graph, currentPath, onSelect }: MiniStarGraphPro
         {layout.nodes.map((node) => {
           const current = node.id === currentPath;
           const unresolved = !node.resolved;
+          const selectable = node.resolved || node.canCreate;
+          const label = unresolved ? `${node.canCreate ? t("待创建") : t("未解析")}: ${node.label}` : node.label;
           const directlyInvolved = current || node.depth <= 1;
           const active = isMiniNodeActive(node.id, currentPath, hoveredId, adjacency);
           return (
             <g
               className={miniNodeClass(node, current, hoveredId, active, directlyInvolved, unresolved)}
               key={node.id}
-              onClick={() => onSelect(node.id)}
+              aria-label={label}
+              role={selectable ? "button" : "img"}
+              onClick={selectable ? () => onSelect(node.id) : undefined}
+              onKeyDown={(event) => {
+                if (!selectable || (event.key !== "Enter" && event.key !== " ")) return;
+                event.preventDefault();
+                onSelect(node.id);
+              }}
               onPointerEnter={() => setHoveredId(node.id)}
               onPointerLeave={() => setHoveredId(undefined)}
-              tabIndex={0}
+              tabIndex={selectable ? 0 : undefined}
             >
               <circle className="mini-graph-hitbox" cx={node.x} cy={node.y} r={current ? 18 : 14} />
               <circle className="mini-graph-dot" cx={node.x} cy={node.y} r={current ? 7 : node.depth === 1 ? 5 : 4} />
               {unresolved ? <circle className="mini-graph-unresolved-ring" cx={node.x} cy={node.y} r={node.depth === 1 ? 8 : 7} /> : null}
-              <title>{unresolved ? `${t("待创建")}: ${node.label}` : node.label}</title>
+              <title>{label}</title>
               {directlyInvolved || hoveredId === node.id ? (
                 <text x={node.x} y={node.y + (current ? 20 : 16)}>
                   {shortLabel(node.label)}

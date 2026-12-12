@@ -195,6 +195,25 @@ describe("desktop persistence boundaries", () => {
     expect(saveCanvasDocument).not.toHaveBeenCalled();
   });
 
+  it("only creates explicit missing concepts, never ambiguous names or broken paths", async () => {
+    const files = [
+      { path: "A.md", content: "# A\n[[Shared]] [[New idea]] [missing](Folder/Unknown.md)" },
+      { path: "One.md", content: "# Shared" },
+      { path: "Two.md", content: "# Shared" }
+    ];
+    const { write, close } = await openEditor({ loadInitialVault: () => ({ ...vault("Links"), files }) });
+    fireEvent.click(screen.getByRole("tab", { name: "链接" }));
+    const ambiguous = screen.getByRole("button", { name: /Shared\s*未解析/ }) as HTMLButtonElement;
+    expect(ambiguous.disabled).toBe(true);
+    fireEvent.click(ambiguous);
+    fireEvent.click(screen.getByRole("img", { name: "未解析: Shared" }));
+    fireEvent.click(screen.getByRole("img", { name: "未解析: Unknown" }));
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByRole("button", { name: "待创建: New idea" }), { key: "Enter" });
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: "created", path: "New idea.md" })]);
+  });
+
   it("keeps a conflicting canvas exportable through cancelled and failed reloads", async () => {
     const loadCanvasDocument = vi.fn(async () => null);
     const saveCanvasDocument = vi.fn().mockRejectedValue(new Error("画布已变更"));

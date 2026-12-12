@@ -33,6 +33,7 @@ export interface VaultIndex {
 }
 
 export interface ParsedLinkEdge {
+  canCreate?: boolean;
   source: string;
   target: string;
   resolved: boolean;
@@ -43,6 +44,7 @@ export interface ParsedLinkEdge {
 }
 
 export interface GraphNode {
+  canCreate?: boolean;
   id: string;
   label: string;
   resolved: boolean;

@@ -35,6 +35,17 @@ describe("note inspector model", () => {
     });
   });
 
+  it("does not offer creation for ambiguous or path-based links", () => {
+    const index = buildVaultIndex([
+      { path: "Lab/A.md", content: "[[Shared]] [[New]] [relative](Root.md)" },
+      { path: "B.md", content: "# Shared" }, { path: "C.md", content: "# Shared" },
+      { path: "Root.md", content: "# Unrelated" }
+    ]);
+    const { outlinks } = buildInspectorLinks(index, getNote(index, "Lab/A.md"));
+    expect(outlinks.filter((item) => item.canCreate).map((item) => item.path)).toEqual(["New"]);
+    expect(outlinks.every((item) => !item.resolved)).toBe(true);
+  });
+
   it("normalizes bookmark storage by source and available note paths", () => {
     expect(bookmarkStorageKey("desktop", "F:/Vault")).toContain("desktop:F:/Vault");
     expect(normalizeBookmarkPaths(["A.md", "a.md", "Missing.md", 4], ["A.md", "B.md"])).toEqual(["A.md"]);

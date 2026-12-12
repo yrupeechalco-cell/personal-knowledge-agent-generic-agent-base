@@ -1,4 +1,4 @@
-import type { ParsedNote, VaultIndex } from "@knowledge-agent/core";
+import { getNote, type ParsedNote, type VaultIndex } from "@knowledge-agent/core";
 
 export interface NoteOutlineItem {
   id: string;
@@ -12,6 +12,7 @@ export interface NoteInspectorLink {
   label: string;
   path: string;
   resolved: boolean;
+  canCreate?: boolean;
   detail?: string;
 }
 
@@ -52,7 +53,7 @@ export function buildInspectorLinks(index: VaultIndex, note: ParsedNote | undefi
 } {
   if (!note) return { backlinks: [], outlinks: [] };
   const backlinks = (index.backlinks.get(note.path) ?? []).map((edge, itemIndex) => {
-    const source = index.noteByPath.get(edge.source);
+    const source = getNote(index, edge.source);
     return {
       id: `back:${edge.source}:${itemIndex}`,
       label: source?.title ?? leafName(edge.source),
@@ -62,12 +63,13 @@ export function buildInspectorLinks(index: VaultIndex, note: ParsedNote | undefi
     };
   });
   const outlinks = (index.outlinks.get(note.path) ?? []).map((edge, itemIndex) => {
-    const target = index.noteByPath.get(edge.target);
+    const target = edge.resolved ? getNote(index, edge.target) : undefined;
     return {
       id: `out:${edge.target}:${itemIndex}`,
       label: edge.alias || target?.title || leafName(edge.target),
       path: edge.target,
       resolved: edge.resolved,
+      canCreate: edge.canCreate,
       detail: edge.heading ? `#${edge.heading}` : edge.resolved ? undefined : "未解析"
     };
   });

@@ -155,6 +155,7 @@ export function NoteInspector({
               emptyLabel={t("没有出链")}
               icon={<FileOutput />}
               label={t("出链")}
+              canEdit={!readOnly}
               links={outlinks}
               onOpen={onOpenLink}
             />
@@ -282,14 +283,17 @@ function LinkGroup({
   icon,
   label,
   links,
+  canEdit,
   onOpen
 }: {
+  canEdit?: boolean;
   emptyLabel: string;
   icon: ReactNode;
   label: string;
   links: NoteInspectorLink[];
   onOpen(path: string): void;
 }) {
+  const { t } = useLocalization();
   return (
     <section>
       <header>
@@ -298,9 +302,17 @@ function LinkGroup({
         <span>{links.length}</span>
       </header>
       {links.length === 0 ? <p>{emptyLabel}</p> : links.map((link) => (
-        <button className={link.resolved ? "" : "unresolved"} key={link.id} onClick={() => onOpen(link.path)} type="button">
+        <button
+          className={link.resolved ? "" : "unresolved"}
+          disabled={!link.resolved && !(canEdit && link.canCreate)}
+          key={link.id}
+          onClick={() => onOpen(link.path)}
+          title={link.path}
+          type="button"
+        >
           <span>{link.label}</span>
-          {link.detail ? <small>{link.detail}</small> : null}
+          {!link.resolved ? <small>{canEdit && link.canCreate ? t("待创建") : t("未解析")}</small>
+            : link.detail ? <small>{link.detail}</small> : null}
         </button>
       ))}
     </section>

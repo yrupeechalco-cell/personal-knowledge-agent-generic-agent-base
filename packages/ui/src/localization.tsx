@@ -6,6 +6,7 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "未解析": "Unresolved",
   "GitHub 仓库地址格式不正确。": "Invalid GitHub repository URL.",
   "当前只支持 github.com 的公开仓库。": "Only public repositories on github.com are supported.",
   "请填写仓库首页地址，例如 https://github.com/owner/repo。": "Enter the repository homepage, e.g. https://github.com/owner/repo.",

@@ -101,6 +101,7 @@ export function buildNoteGraph(index: VaultIndex, centerPath: string): NoteGraph
   for (const item of firstHop) {
     const target = item.direction === "out" ? item.edge.target : item.edge.source;
     addNode(nodes, target, 1, item.direction, item.edge.resolved);
+    if (item.edge.canCreate) nodes.get(target)!.canCreate = true;
     edges.push(toGraphEdge(item.edge));
     if (!item.edge.resolved || target === center) continue;
 
@@ -142,11 +143,15 @@ function linkToEdge(
   lookup: LinkLookup
 ): ParsedLinkEdge {
   // Keep the same resolution on the freshly parsed span for preview and navigation.
-  const { resolvedPath } = Object.assign(link, resolveLink(source, link, lookup));
+  const { resolvedPath, unresolved } = Object.assign(link, resolveLink(source, link, lookup));
+  const canCreate = unresolved === "missing-name" && link.type === "wikilink"
+    && (!/\.[^./]+$/.test(link.target) || isMarkdownFile(link.target))
+    && safetyDecisionForPath(ensureMarkdownPath(link.target)).allowed;
   return {
     source,
     target: resolvedPath ?? link.target,
     resolved: Boolean(resolvedPath),
+    ...(canCreate && { canCreate }),
     type: link.type,
     raw: link.raw,
     alias: link.alias,
