@@ -103,6 +103,13 @@
   font-size: 11px;
   gap: 8px 16px;
 }
+.tag-unclassified { border-bottom: 1px solid var(--tag-line); }
+.tag-unclassified summary { color: var(--tag-ink); cursor: pointer; font-size: 12px; padding: 10px 6px; }
+.tag-unclassified summary:hover { color: var(--tag-accent); }
+.tag-root-view .knowledge-contribution:focus-visible .knowledge-contribution-dot {
+  stroke: var(--tag-accent);
+  stroke-width: 3;
+}
 .tag-list-search {
   align-items: center;
   border: 1px solid var(--tag-line);

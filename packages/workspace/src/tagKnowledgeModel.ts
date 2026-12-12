@@ -1,5 +1,8 @@
-import { buildNoteTagCloud, classifyKnowledgeTag, normalizeTagKey, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
-import type { KnowledgeContribution, KnowledgeDomain, KnowledgeDomainKind, KnowledgeRoleModel } from "./knowledgeRoleModel";
+import { classifyKnowledgeTag, normalizeTagKey, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
+import {
+  compareContributions, linkedDocumentPairs, noteSignalText, relativeGraphWeight,
+  type KnowledgeContribution, type KnowledgeDomain, type KnowledgeDomainKind, type KnowledgeRoleModel
+} from "./knowledgeRoleModel";
 
 export type KnowledgeViewDomain = "classification" | "context" | "application" | "source";
 export type TagKnowledgeRelationBasis = "co-occurrence" | "explicit-link";
@@ -19,7 +22,9 @@ export interface TagKnowledgeRelation {
   source: string;
   target: string;
   strength: number;
+  // One unit per co-tagged document, plus one per distinct linked pair.
   evidenceCount: number;
+  explicitCount: number;
   basis: TagKnowledgeRelationBasis;
   documentPaths: string[];
 }
@@ -28,13 +33,13 @@ export interface TagKnowledgeModel {
   nodes: TagKnowledgeNode[];
   relations: TagKnowledgeRelation[];
   sourceCount: number;
+  untaggedPaths: string[];
 }
 
 interface MutableNode {
   id: string;
   label: string;
   kind: KnowledgeTagKind;
-  salience: number;
   application: number;
   documentPaths: Set<string>;
   sources: Map<string, number>;
@@ -48,82 +53,88 @@ interface MutableRelation {
   documentPaths: Set<string>;
 }
 
-const APPLICATION_PATTERN = /应用|实践|项目|工程|案例|实现|部署|使用|解决|产品|实验|application|project|practice|implementation/i;
+const APPLICATION_PATTERN = /应用|实践|项目|工程|案例|实现|部署|使用|解决|产品|实验|\b(?:applications?|projects?|practice|implementations?|deployment|experiments?)\b/i;
 const MAX_TAG_NODES = 84;
 const MAX_RELATIONS = 240;
+const compareText = new Intl.Collator("zh-CN").compare;
 
 export function buildTagKnowledgeModel(index: VaultIndex, view: "scene" | "list" = "scene"): TagKnowledgeModel {
   const nodes = new Map<string, MutableNode>();
   const relations = new Map<string, MutableRelation>();
-  const tagsByPath = new Map<string, string[]>();
+  const tagsByPath = new Map<string, Set<string>>();
   const sources = new Set<string>();
+  const untaggedPaths: string[] = [];
 
+  // One vote per tagged article. Suggested terms and repeated inline tags are not graph evidence.
   for (const note of index.notes) {
-    if (!note.tags.length) continue;
+    const ids = new Set<string>();
     const source = topLevelSource(note.path);
-    // The cloud is ranked and truncated. Keep explicit tags even on devices without segmentation.
-    const cloud = typeof Intl.Segmenter === "function" ? buildNoteTagCloud(note, 5).filter((item) => item.existing) : [];
-    const tags = new Map(cloud.map(({ name, weight }) => [normalizeTagKey(name), { name, weight }]));
-    for (const name of note.tags) {
-      const id = normalizeTagKey(name);
-      if (id && !tags.has(id)) tags.set(id, { name, weight: 0.24 });
-    }
-    const application = APPLICATION_PATTERN.test(`${note.path}\n${note.title}\n${note.content}`);
-    const noteTagIds: string[] = [];
-    for (const [id, item] of tags) {
-      if (!id) continue;
-      sources.add(source);
-      noteTagIds.push(id);
-      const current = nodes.get(id) ?? {
-        id,
-        label: item.name,
-        kind: classifyKnowledgeTag(item.name),
-        salience: 0,
-        application: 0,
-        documentPaths: new Set<string>(),
-        sources: new Map<string, number>()
-      };
-      current.salience += 0.45 + item.weight;
-      current.application += application ? 1 : 0;
-      current.documentPaths.add(note.path);
-      current.sources.set(source, (current.sources.get(source) ?? 0) + 1);
-      nodes.set(id, current);
-    }
-
-    const uniqueIds = noteTagIds.slice(0, 18);
-    tagsByPath.set(note.path, uniqueIds);
-    for (let sourceIndex = 0; sourceIndex < uniqueIds.length; sourceIndex += 1) {
-      for (let targetIndex = sourceIndex + 1; targetIndex < uniqueIds.length; targetIndex += 1) {
-        addRelation(relations, uniqueIds[sourceIndex], uniqueIds[targetIndex], note.path, false);
+    const application = note.tags.length > 0 && APPLICATION_PATTERN.test(noteSignalText(note));
+    for (const label of note.tags) {
+      const id = normalizeTagKey(label);
+      if (!id || ids.has(id)) continue;
+      ids.add(id);
+      let node = nodes.get(id);
+      if (!node) {
+        node = {
+          id, label, kind: classifyKnowledgeTag(label), application: 0,
+          documentPaths: new Set(), sources: new Map()
+        };
+        nodes.set(id, node);
       }
+      node.documentPaths.add(note.path);
+      if (application) node.application++;
+      node.sources.set(source, (node.sources.get(source) ?? 0) + 1);
     }
-  }
-
-  for (const edges of index.outlinks.values()) {
-    for (const edge of edges) {
-      if (!edge.resolved) continue;
-      const sourceTags = tagsByPath.get(edge.source)?.slice(0, 3) ?? [];
-      const targetTags = tagsByPath.get(edge.target)?.slice(0, 3) ?? [];
-      for (const sourceTag of sourceTags) {
-        for (const targetTag of targetTags) {
-          if (sourceTag === targetTag) continue;
-          addRelation(relations, sourceTag, targetTag, `${edge.source} → ${edge.target}`, true);
-        }
-      }
+    if (ids.size === 0) {
+      untaggedPaths.push(note.path);
+      continue;
     }
+    sources.add(source);
+    tagsByPath.set(note.path, ids);
   }
 
   const rankedMutableNodes = [...nodes.values()]
-    .sort((a, b) => nodeRawWeight(b) - nodeRawWeight(a) || a.label.localeCompare(b.label, "zh-CN"))
+    .sort((a, b) => b.documentPaths.size - a.documentPaths.size || compareText(a.label, b.label))
     .slice(0, view === "scene" ? MAX_TAG_NODES : undefined);
-  const visibleIds = new Set(rankedMutableNodes.map((node) => node.id));
+  // Prune before expanding any tag pairs, never truncate the tags of a list article.
+  if (rankedMutableNodes.length < nodes.size) {
+    const visible = new Set(rankedMutableNodes.map((node) => node.id));
+    for (const [path, ids] of tagsByPath) {
+      for (const id of ids) if (!visible.has(id)) ids.delete(id);
+      if (!ids.size) tagsByPath.delete(path);
+    }
+  }
+  for (const [path, ids] of tagsByPath) {
+    if (ids.size < 2) continue;
+    const tags = [...ids];
+    for (let i = 0; i < tags.length; i++) {
+      for (let j = i + 1; j < tags.length; j++) {
+        addRelation(relations, tags[i], tags[j], path);
+      }
+    }
+  }
+
+  for (const { source, target } of linkedDocumentPairs(index, tagsByPath)) {
+    const from = tagsByPath.get(source)!;
+    const to = tagsByPath.get(target)!;
+    for (const a of from) {
+      for (const b of to) {
+        // Both documents can contain both tags. Count the unordered tag pair just once.
+        if (a === b || (a > b && from.has(b) && to.has(a))) continue;
+        addRelation(relations, a, b, source, target);
+      }
+    }
+  }
+
   const visibleRelations = [...relations.values()]
-    .filter((relation) => visibleIds.has(relation.source) && visibleIds.has(relation.target))
-    .sort((a, b) => relationRawWeight(b) - relationRawWeight(a))
+    .sort((a, b) => Number(b.explicitCount > 0) - Number(a.explicitCount > 0)
+      || relationRawWeight(b) - relationRawWeight(a)
+      || compareText(a.source, b.source) || compareText(a.target, b.target))
     .slice(0, view === "scene" ? MAX_RELATIONS : undefined);
-  const maxNodeWeight = Math.max(1, rankedMutableNodes.length ? nodeRawWeight(rankedMutableNodes[0]) : 0);
+  const maxDocuments = rankedMutableNodes[0]?.documentPaths.size ?? 1;
   const maxApplication = rankedMutableNodes.reduce((max, node) => Math.max(max, node.application), 1);
-  const maxRelationWeight = Math.max(1, visibleRelations.length ? relationRawWeight(visibleRelations[0]) : 0);
+  const maxRelationWeight = visibleRelations.reduce((max, relation) => Math.max(max, relationRawWeight(relation)), 1);
   const degree = new Map<string, number>();
   let maxDegree = 1;
   for (const relation of visibleRelations) {
@@ -137,21 +148,23 @@ export function buildTagKnowledgeModel(index: VaultIndex, view: "scene" | "list"
       id: node.id,
       label: node.label,
       kind: node.kind,
-      weight: round(nodeRawWeight(node) / maxNodeWeight),
-      centrality: round((degree.get(node.id) ?? 0) / maxDegree),
-      application: round(node.application / maxApplication),
-      documentPaths: [...node.documentPaths].sort((a, b) => a.localeCompare(b, "zh-CN")),
+      weight: relativeGraphWeight(node.documentPaths.size, maxDocuments),
+      centrality: relativeGraphWeight(degree.get(node.id) ?? 0, maxDegree),
+      application: relativeGraphWeight(node.application, maxApplication),
+      documentPaths: [...node.documentPaths].sort(compareText),
       dominantSource: dominantSource(node.sources)
     })),
     relations: visibleRelations.map((relation) => ({
       source: relation.source,
       target: relation.target,
-      strength: round(relationRawWeight(relation) / maxRelationWeight),
+      strength: relativeGraphWeight(relationRawWeight(relation), maxRelationWeight),
       evidenceCount: relation.evidenceCount,
+      explicitCount: relation.explicitCount,
       basis: relation.explicitCount > 0 ? "explicit-link" : "co-occurrence",
-      documentPaths: [...relation.documentPaths]
+      documentPaths: [...relation.documentPaths].sort(compareText)
     })),
-    sourceCount: sources.size
+    sourceCount: sources.size,
+    untaggedPaths
   };
 }
 
@@ -199,22 +212,23 @@ export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRo
     for (const article of group.contributions) byPath.set(article.path, article);
   }
   const byId = new Map(model.nodes.map((node) => [node.id, node]));
-  const related = new Map<string, Array<{ label: string; basis: TagKnowledgeRelationBasis }>>();
-  function connect(id: string, other: string, basis: TagKnowledgeRelationBasis) {
+  type LinkSummary = Pick<TagKnowledgeRelation, "basis" | "explicitCount" | "evidenceCount"> & { label: string };
+  const related = new Map<string, LinkSummary[]>();
+  function connect(id: string, other: string, { basis, explicitCount, evidenceCount }: TagKnowledgeRelation) {
     const neighbor = byId.get(other);
     const links = related.get(id) ?? [];
     if (!neighbor || links.length >= 3) return;
-    links.push({ label: neighbor.label, basis });
+    links.push({ label: neighbor.label, basis, explicitCount, evidenceCount });
     related.set(id, links);
   }
-  for (const { source, target, basis } of model.relations) {
-    connect(source, target, basis);
-    connect(target, source, basis);
+  for (const relation of model.relations) {
+    connect(relation.source, relation.target, relation);
+    connect(relation.target, relation.source, relation);
   }
 
   return [...model.nodes].sort((a, b) => {
     if (domain === "source") {
-      const sourceOrder = a.dominantSource.localeCompare(b.dominantSource, "zh-CN");
+      const sourceOrder = compareText(a.dominantSource, b.dominantSource);
       if (sourceOrder) return sourceOrder;
     }
     if (domain === "classification" && a.kind !== b.kind) return a.kind.localeCompare(b.kind);
@@ -257,10 +271,6 @@ export function buildTagRootDomain(node: TagKnowledgeNode, roleModel: KnowledgeR
   };
 }
 
-function compareContributions(left: KnowledgeContribution, right: KnowledgeContribution) {
-  return right.score - left.score || left.title.localeCompare(right.title, "zh-CN");
-}
-
 function tagKindToDomainKind(kind: KnowledgeTagKind): KnowledgeDomainKind {
   if (kind === "method") return "method";
   if (kind === "evidence") return "archive";
@@ -268,24 +278,22 @@ function tagKindToDomainKind(kind: KnowledgeTagKind): KnowledgeDomainKind {
   return "topic";
 }
 
-function addRelation(relations: Map<string, MutableRelation>, rawSource: string, rawTarget: string, evidence: string, explicit: boolean) {
-  const [source, target] = [rawSource, rawTarget].sort((a, b) => a.localeCompare(b, "zh-CN"));
-  const key = `${source}\u0000${target}`;
-  const current = relations.get(key) ?? {
-    source,
-    target,
-    evidenceCount: 0,
-    explicitCount: 0,
-    documentPaths: new Set<string>()
-  };
-  current.evidenceCount += 1;
-  if (explicit) current.explicitCount += 1;
-  current.documentPaths.add(evidence);
-  relations.set(key, current);
-}
-
-function nodeRawWeight(node: MutableNode): number {
-  return node.salience + Math.sqrt(node.documentPaths.size) * 1.4;
+function addRelation(
+  relations: Map<string, MutableRelation>, a: string, b: string, path: string, linkedPath?: string
+) {
+  const key = a < b ? `${a}\0${b}` : `${b}\0${a}`;
+  let current = relations.get(key);
+  if (!current) {
+    const [source, target] = [a, b].sort(compareText);
+    current = { source, target, evidenceCount: 0, explicitCount: 0, documentPaths: new Set() };
+    relations.set(key, current);
+  }
+  current.evidenceCount++;
+  current.documentPaths.add(path);
+  if (linkedPath !== undefined) {
+    current.explicitCount++;
+    current.documentPaths.add(linkedPath);
+  }
 }
 
 function relationRawWeight(relation: MutableRelation): number {
@@ -293,7 +301,7 @@ function relationRawWeight(relation: MutableRelation): number {
 }
 
 function dominantSource(sources: Map<string, number>): string {
-  return [...sources.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))[0]?.[0] ?? "根目录";
+  return [...sources.entries()].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))[0]?.[0] ?? "根目录";
 }
 
 function topLevelSource(path: string): string {

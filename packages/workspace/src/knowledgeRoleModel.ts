@@ -1,4 +1,4 @@
-import type { ParsedNote, VaultIndex } from "@knowledge-agent/core";
+import { normalizeTagKey, noteLinkSpans, type ParsedNote, type VaultIndex } from "@knowledge-agent/core";
 
 export type KnowledgeDomainKind = "project" | "topic" | "method" | "archive";
 export type KnowledgeNoteRole = "question" | "evidence" | "decision" | "output" | "reference";
@@ -47,64 +47,177 @@ export interface KnowledgeRoleModel {
   noteRelations: KnowledgeNoteRelation[];
 }
 
-const PROJECT_PATTERN = /项目|工程|产品|app|github|发布|版本|计划|路线/i;
-const METHOD_PATTERN = /方法|流程|工具|算法|模型|框架|教程|规范/i;
-const ARCHIVE_PATTERN = /归档|附件|素材|摘录|clipping|archive|草稿|临时|待整理|收件箱|inbox/i;
-const QUESTION_PATTERN = /问题|疑问|挑战|瓶颈|为什么|假设/i;
-const EVIDENCE_PATTERN = /证据|实验|数据|研究|论文|文献|资料|验证/i;
-const DECISION_PATTERN = /决策|方案|选择|计划|路线|取舍|设计/i;
-const OUTPUT_PATTERN = /成果|结论|发布|版本|总结|完成|交付/i;
-const AI_PATTERN = /\bai\b|aigc|agent|智能体|大模型|提示词|自动化|deepseek/i;
+const PROJECT_PATTERN = /项目|工程|产品|发布|版本|计划|路线|\b(?:projects?|products?|apps?|github|roadmap|releases?)\b/i;
+const METHOD_PATTERN = /方法|流程|工具|算法|模型|框架|教程|规范|\b(?:methods?|workflows?|algorithms?|tutorials?)\b/i;
+const ARCHIVE_PATTERN = /归档|附件|素材|摘录|草稿|临时|待整理|收件箱|\b(?:clippings?|archives?|inbox|drafts?)\b/i;
+const QUESTION_PATTERN = /问题|疑问|挑战|瓶颈|为什么|假设|\b(?:questions?|problems?|challenges?|hypothes[ie]s|why)\b/i;
+const EVIDENCE_PATTERN = /证据|实验|数据|研究|论文|文献|资料|验证|\b(?:evidence|experiments?|data|research|papers?|stud(?:y|ies)|validation)\b/i;
+const DECISION_PATTERN = /决策|方案|选择|计划|路线|取舍|设计|\b(?:decisions?|plans?|designs?|proposals?|trade[ -]?offs?)\b/i;
+const OUTPUT_PATTERN = /成果|结论|发布|版本|总结|完成|交付|\b(?:outputs?|deliverables?|results?|releases?|conclusions?|summar(?:y|ies))\b/i;
+const AI_PATTERN = /智能体|大模型|提示词|自动化|\b(?:ai|aigc|agents?|deepseek)\b/i;
 const THINKING_PATTERN = /思维|理论|定理|哲学|认知|第一性|系统论|意义|原则/i;
-const RESEARCH_PATTERN = /读书|阅读|文献|论文|书籍|研究|摘录|实验|数据/i;
+const RESEARCH_PATTERN = /读书|阅读|文献|论文|书籍|研究|摘录|实验|数据|\b(?:reading|research|papers?|experiments?|data)\b/i;
 const LOG_PATTERN = /日志|日记|复盘|周报|月报|过程记录/i;
-const SAFETY_PATTERN = /安全|密码|账号|账户|secret|token|权限|隐私/i;
+const SAFETY_PATTERN = /安全|密码|账号|账户|权限|隐私|\b(?:secrets?|tokens?|security|privacy)\b/i;
+
+// Domain and tag graphs are undirected. Preserve the actual direction(s) for article scores.
+export function linkedDocumentPairs(index: VaultIndex, participants: ReadonlyMap<string, unknown>) {
+  const pairs = new Map<string, { source: string; target: string; reciprocal: boolean }>();
+  for (const [path, edges] of index.outlinks) {
+    if (!participants.has(path)) continue;
+    for (const { source, target, resolved } of edges) {
+      if (!resolved || source === target || !participants.has(target)) continue;
+      const key = pairKey(source, target);
+      const previous = pairs.get(key);
+      if (previous) {
+        if (previous.source !== source) previous.reciprocal = true;
+      } else {
+        pairs.set(key, { source, target, reciprocal: false });
+      }
+    }
+  }
+  return pairs.values();
+}
+
+function pairKey(a: string, b: string): string {
+  return a < b ? `${a}\0${b}` : `${b}\0${a}`;
+}
+
+// Link destinations, aliases and fragments describe the target, not the author's role.
+export function noteSignalText(note: ParsedNote): string {
+  let start = 0;
+  const parts: string[] = [];
+  for (const link of noteLinkSpans(note)) {
+    parts.push(note.content.slice(start, link.start));
+    start = link.end;
+  }
+  parts.push(note.content.slice(start));
+  const body = parts.join(" ").replace(/^\uFEFF?---[ \t]*\r?\n(?:.*\r?\n)*?---[ \t]*(?:\r?\n|$)/, "");
+  return `${note.path}\n${note.tags.join(" ")}\n${body}`;
+}
+
+interface Article {
+  note: ParsedNote;
+  domain: string;
+  tags: Set<string>;
+  role: KnowledgeNoteRole;
+  project: boolean;
+  neighbours: number;
+  incoming: number;
+  outgoing: number;
+  projectReferences: number;
+  evidenceLinks: number;
+}
+
+interface TagPosting {
+  label: string;
+  count: number;
+  preview: Article[];
+}
 
 export function buildKnowledgeRoleModel(index: VaultIndex): KnowledgeRoleModel {
-  if (index.notes.length === 0) {
-    return { domains: [], domainRelations: [], noteRelations: [] };
-  }
-
-  const domainForPath = assignDomains(index.notes);
-  const grouped = new Map<string, ParsedNote[]>();
+  const tags = new Map<string, TagPosting>();
+  const articles = new Map<string, Article>();
   for (const note of index.notes) {
-    const domainId = domainForPath.get(note.path) ?? "未分类";
-    grouped.set(domainId, [...(grouped.get(domainId) ?? []), note]);
+    const ids = new Set<string>();
+    for (const label of note.tags) {
+      const id = normalizeTagKey(label);
+      if (!id || ids.has(id)) continue;
+      ids.add(id);
+      const posting = tags.get(id) ?? { label, count: 0, preview: [] };
+      posting.count++;
+      tags.set(id, posting);
+    }
+    const text = noteSignalText(note);
+    const domain = explicitDomainFor(note) || inferSemanticDomain(text);
+    articles.set(note.path, {
+      note, domain: domain ?? "", tags: ids, role: classifyNoteRole(note, text),
+      project: PROJECT_PATTERN.test(text) || PROJECT_PATTERN.test(domain ?? ""),
+      neighbours: 0, incoming: 0, outgoing: 0, projectReferences: 0, evidenceLinks: 0
+    });
   }
 
-  const maxDegree = Math.max(
-    1,
-    ...index.notes.map((note) => (index.backlinks.get(note.path)?.length ?? 0) + (index.outlinks.get(note.path)?.length ?? 0))
-  );
-
-  const domains = [...grouped.entries()].map(([id, notes]) => buildDomain(id, notes, index, maxDegree));
-  const maxImportance = Math.max(1, ...domains.map((domain) => domain.importance));
-  for (const domain of domains) {
-    domain.importance = round(domain.importance / maxImportance);
+  const grouped = new Map<string, Article[]>();
+  for (const article of articles.values()) {
+    if (!article.domain) {
+      let primary: TagPosting | undefined;
+      for (const id of article.tags) {
+        const tag = tags.get(id)!;
+        if (!primary || tag.count > primary.count) primary = tag;
+      }
+      article.domain = primary?.label || cleanFolderLabel(topLevelFolder(article.note.path)) || "未分类";
+    }
+    const group = grouped.get(article.domain) ?? [];
+    group.push(article);
+    grouped.set(article.domain, group);
   }
 
+  const domainRelations = new Map<string, KnowledgeDomainRelation>();
+  const noteRelations = new Map<string, KnowledgeNoteRelation>();
+  const domainLinks = new Map<string, number>();
+  let maxDegree = 1;
+  for (const { source, target, reciprocal } of linkedDocumentPairs(index, articles)) {
+    const from = articles.get(source)!;
+    const to = articles.get(target)!;
+    recordReference(from, to);
+    if (reciprocal) recordReference(to, from);
+    from.neighbours++;
+    to.neighbours++;
+    maxDegree = Math.max(maxDegree, from.neighbours, to.neighbours);
+    noteRelations.set(pairKey(source, target), { source, target, basis: "explicit-link", confidence: 1 });
+    domainLinks.set(from.domain, (domainLinks.get(from.domain) ?? 0) + 1);
+    if (from.domain === to.domain) continue;
+    domainLinks.set(to.domain, (domainLinks.get(to.domain) ?? 0) + 1);
+    const key = pairKey(from.domain, to.domain);
+    const relation = domainRelations.get(key);
+    if (relation) {
+      relation.evidenceCount++;
+      relation.strength = round(Math.min(1, 0.14 * (relation.evidenceCount + 1)));
+    } else {
+      const [a, b] = [from.domain, to.domain].sort(compareText);
+      domainRelations.set(key, { source: a, target: b, basis: "explicit-link", evidenceCount: 1, strength: 0.28 });
+    }
+  }
+
+  const domains: KnowledgeDomain[] = [];
+  let maxImportance = 1;
+  for (const [id, group] of grouped) {
+    const contributions = group.map((article) => buildContribution(article, tags, maxDegree)).sort(compareContributions);
+    const importance = round(contributions.reduce((sum, item) => sum + item.score, 0) / Math.sqrt(group.length));
+    maxImportance = Math.max(maxImportance, importance);
+    domains.push({
+      id, label: id, kind: classifyDomain(id),
+      notePaths: group.map(({ note }) => note.path),
+      importance,
+      confidence: round(Math.min(1, 0.42 + (domainLinks.get(id) ?? 0) * 0.06 + group.length * 0.035)),
+      contributions
+    });
+  }
+  for (const domain of domains) domain.importance = round(domain.importance / maxImportance);
+  addSharedTagRelations(domains, articles, tags, noteRelations);
   return {
-    domains: domains.sort((a, b) => b.importance - a.importance || a.label.localeCompare(b.label, "zh-CN")),
-    domainRelations: buildDomainRelations(index, domainForPath),
-    noteRelations: buildNoteRelations(index)
+    domains: domains.sort((a, b) => b.importance - a.importance || compareText(a.label, b.label)),
+    domainRelations: [...domainRelations.values()],
+    noteRelations: [...noteRelations.values()]
   };
 }
 
-function assignDomains(notes: ParsedNote[]): Map<string, string> {
-  const tagCount = new Map<string, number>();
+function recordReference(from: Article, to: Article) {
+  from.outgoing++;
+  to.incoming++;
+  if (from.project) to.projectReferences++;
+  if (to.role === "evidence") from.evidenceLinks++;
+}
 
-  for (const note of notes) {
-    for (const tag of note.tags) tagCount.set(tag, (tagCount.get(tag) ?? 0) + 1);
-  }
+const compareText = new Intl.Collator("zh-CN").compare;
 
-  const result = new Map<string, string>();
-  for (const note of notes) {
-    const explicitDomain = explicitDomainFor(note);
-    const semanticDomain = inferSemanticDomain(note);
-    const primaryTag = [...note.tags].sort((a, b) => (tagCount.get(b) ?? 0) - (tagCount.get(a) ?? 0))[0];
-    result.set(note.path, explicitDomain || semanticDomain || primaryTag || cleanFolderLabel(topLevelFolder(note.path)) || "未分类");
-  }
-  return result;
+// Log scaling keeps a single verified neighbour visible even next to a high-degree hub.
+export function relativeGraphWeight(count: number, maximum: number): number {
+  return round(Math.log1p(count) / Math.log1p(Math.max(1, maximum)));
+}
+
+export function compareContributions(left: KnowledgeContribution, right: KnowledgeContribution): number {
+  return right.score - left.score || compareText(left.title, right.title) || compareText(left.path, right.path);
 }
 
 function explicitDomainFor(note: ParsedNote): string | null {
@@ -114,142 +227,78 @@ function explicitDomainFor(note: ParsedNote): string | null {
   return null;
 }
 
-function buildDomain(id: string, notes: ParsedNote[], index: VaultIndex, maxDegree: number): KnowledgeDomain {
-  const contributions = notes
-    .map((note) => buildContribution(note, index, maxDegree))
-    .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, "zh-CN"));
-  const linkEvidence = notes.reduce(
-    (total, note) => total + (index.backlinks.get(note.path)?.length ?? 0) + (index.outlinks.get(note.path)?.length ?? 0),
-    0
-  );
-  const importance = contributions.reduce((total, contribution) => total + contribution.score, 0) / Math.max(1, Math.sqrt(notes.length));
-
-  return {
-    id,
-    label: id,
-    kind: classifyDomain(id, notes),
-    notePaths: notes.map((note) => note.path),
-    importance: round(importance),
-    confidence: round(Math.min(1, 0.42 + linkEvidence * 0.06 + notes.length * 0.035)),
-    contributions
-  };
-}
-
-function buildContribution(note: ParsedNote, index: VaultIndex, maxDegree: number): KnowledgeContribution {
-  const backlinks = index.backlinks.get(note.path)?.length ?? 0;
-  const outlinks = index.outlinks.get(note.path)?.length ?? 0;
-  const degree = backlinks + outlinks;
-  const body = `${note.path}\n${note.title}\n${note.content}`;
-  const structural = degree / maxDegree;
-  const projectUse = Math.min(1, backlinks / 4 + (PROJECT_PATTERN.test(body) ? 0.35 : 0));
-  const evidence = Math.min(1, (EVIDENCE_PATTERN.test(body) ? 0.68 : 0.18) + outlinks * 0.07);
-  const uniqueness = Math.min(1, 0.35 + note.tags.length * 0.12 + (note.headings.length > 3 ? 0.18 : 0));
+function buildContribution(article: Article, tags: Map<string, TagPosting>, maxDegree: number): KnowledgeContribution {
+  const { note, role, incoming, outgoing } = article;
+  const structural = relativeGraphWeight(article.neighbours, maxDegree);
+  const projectUse = round(Math.min(1, article.projectReferences / 4 + (article.project ? 0.35 : 0)));
+  const evidence = round(Math.min(1, (role === "evidence" ? 0.68 : 0) + article.evidenceLinks * 0.07));
+  let rarity = 0;
+  for (const id of article.tags) rarity += 1 / tags.get(id)!.count;
+  const uniqueness = round(rarity / Math.max(1, article.tags.size));
   const score = round(structural * 0.38 + projectUse * 0.27 + evidence * 0.2 + uniqueness * 0.15);
-  const role = classifyNoteRole(body);
-
+  const label = { question: "问题", evidence: "证据", decision: "决策", output: "成果", reference: "参考" }[role];
   return {
-    path: note.path,
-    title: note.title,
-    role,
-    score,
-    structural: round(structural),
-    projectUse: round(projectUse),
-    evidence: round(evidence),
-    uniqueness: round(uniqueness),
-    explanation: contributionExplanation(role, backlinks, outlinks)
+    path: note.path, title: note.title, role, score, structural, projectUse, evidence, uniqueness,
+    explanation: `${label}；被 ${incoming} 篇文档引用，链接到 ${outgoing} 篇文档。`
   };
 }
 
-function buildDomainRelations(index: VaultIndex, domainForPath: Map<string, string>): KnowledgeDomainRelation[] {
-  const relations = new Map<string, KnowledgeDomainRelation>();
+// DomainRootMap renders the top 12 contributions. Never form a vault-wide clique for a popular tag.
+const TAG_PREVIEW_SIZE = 12;
 
-  for (const edges of index.outlinks.values()) {
-    for (const edge of edges) {
-      if (!edge.resolved) continue;
-      const sourceDomain = domainForPath.get(edge.source);
-      const targetDomain = domainForPath.get(edge.target);
-      if (!sourceDomain || !targetDomain || sourceDomain === targetDomain) continue;
-      const [source, target] = [sourceDomain, targetDomain].sort((a, b) => a.localeCompare(b, "zh-CN"));
-      const key = `${source}\u0000${target}`;
-      const current = relations.get(key);
-      relations.set(key, {
-        source,
-        target,
-        strength: round(Math.min(1, (current?.evidenceCount ?? 0) * 0.14 + 0.28)),
-        basis: "explicit-link",
-        evidenceCount: (current?.evidenceCount ?? 0) + 1
-      });
+function addSharedTagRelations(
+  domains: KnowledgeDomain[],
+  articles: Map<string, Article>,
+  tags: Map<string, TagPosting>,
+  relations: Map<string, KnowledgeNoteRelation>
+) {
+  if (!tags.size) return;
+  const ranked = domains.flatMap((domain) => domain.contributions).sort(compareContributions);
+  for (const item of ranked) {
+    const article = articles.get(item.path)!;
+    for (const id of article.tags) {
+      const { preview } = tags.get(id)!;
+      if (preview.length >= TAG_PREVIEW_SIZE) continue;
+      for (const other of preview) {
+        const key = pairKey(item.path, other.note.path);
+        if (relations.has(key)) continue;
+        // A second shared tag may be too popular to include both in its own preview.
+        let shared = 0;
+        const [small, large] = article.tags.size < other.tags.size
+          ? [article.tags, other.tags] : [other.tags, article.tags];
+        for (const tag of small) {
+          if (!large.has(tag)) continue;
+          shared++;
+          if (shared === 3) break;
+        }
+        relations.set(key, {
+          source: other.note.path, target: item.path, basis: "shared-tag",
+          confidence: round(0.42 + shared * 0.12)
+        });
+      }
+      preview.push(article);
     }
   }
-
-  return [...relations.values()];
 }
 
-function buildNoteRelations(index: VaultIndex): KnowledgeNoteRelation[] {
-  const relations: KnowledgeNoteRelation[] = [];
-  const seen = new Set<string>();
-
-  for (const edges of index.outlinks.values()) {
-    for (const edge of edges) {
-      if (!edge.resolved) continue;
-      const key = `${edge.source}\u0000${edge.target}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      relations.push({ source: edge.source, target: edge.target, basis: "explicit-link", confidence: 1 });
-    }
-  }
-
-  const notes = index.notes;
-  for (let sourceIndex = 0; sourceIndex < notes.length; sourceIndex += 1) {
-    for (let targetIndex = sourceIndex + 1; targetIndex < notes.length; targetIndex += 1) {
-      const source = notes[sourceIndex];
-      const target = notes[targetIndex];
-      const sharedTags = source.tags.filter((tag) => target.tags.includes(tag));
-      if (sharedTags.length === 0) continue;
-      const key = `${source.path}\u0000${target.path}`;
-      const reverseKey = `${target.path}\u0000${source.path}`;
-      if (seen.has(key) || seen.has(reverseKey)) continue;
-      seen.add(key);
-      relations.push({
-        source: source.path,
-        target: target.path,
-        basis: "shared-tag",
-        confidence: round(Math.min(0.78, 0.42 + sharedTags.length * 0.12))
-      });
-    }
-  }
-
-  return relations;
-}
-
-function classifyDomain(id: string, notes: ParsedNote[]): KnowledgeDomainKind {
-  if (id === "项目与产品") return "project";
+function classifyDomain(id: string): KnowledgeDomainKind {
+  if (PROJECT_PATTERN.test(id)) return "project";
   if (id === "方法与工作流") return "method";
   if (id === "资料与归档" || id === "日志与复盘") return "archive";
-  const content = notes.map((note) => `${note.path}\n${note.title}`).join("\n");
-  if (PROJECT_PATTERN.test(id) && PROJECT_PATTERN.test(content)) return "project";
   return "topic";
 }
 
-function classifyNoteRole(content: string): KnowledgeNoteRole {
-  if (EVIDENCE_PATTERN.test(content)) return "evidence";
-  if (DECISION_PATTERN.test(content)) return "decision";
-  if (QUESTION_PATTERN.test(content)) return "question";
-  if (OUTPUT_PATTERN.test(content)) return "output";
+function classifyNoteRole(note: ParsedNote, text: string): KnowledgeNoteRole {
+  const declared = note.frontmatter.role ?? note.frontmatter["角色"] ?? note.frontmatter.document_type;
+  const title = note.title.includes("[") ? "" : note.title;
+  for (const signal of [String(declared ?? ""), title, text]) {
+    if (QUESTION_PATTERN.test(signal)) return "question";
+    if (DECISION_PATTERN.test(signal)) return "decision";
+    if (OUTPUT_PATTERN.test(signal)) return "output";
+    if (EVIDENCE_PATTERN.test(signal)) return "evidence";
+    if (/参考|\breferences?\b/i.test(signal)) return "reference";
+  }
   return "reference";
-}
-
-function contributionExplanation(role: KnowledgeNoteRole, backlinks: number, outlinks: number): string {
-  const roleLabel = {
-    question: "定义问题",
-    evidence: "提供证据",
-    decision: "支撑决策",
-    output: "沉淀成果",
-    reference: "补充背景"
-  }[role];
-  if (backlinks > 0) return `${roleLabel}；被 ${backlinks} 篇文档依赖，并连接 ${outlinks} 个依据。`;
-  if (outlinks > 0) return `${roleLabel}；连接 ${outlinks} 个已有知识依据。`;
-  return `${roleLabel}；当前尚未形成明确的文档依赖。`;
 }
 
 function topLevelFolder(path: string): string {
@@ -257,8 +306,7 @@ function topLevelFolder(path: string): string {
   return parts.length > 1 ? parts[0] : "未分类";
 }
 
-function inferSemanticDomain(note: ParsedNote): string | null {
-  const content = `${note.path}\n${note.title}\n${note.tags.join(" ")}\n${note.content}`;
+function inferSemanticDomain(content: string): string | null {
   if (SAFETY_PATTERN.test(content)) return "安全与权限";
   if (AI_PATTERN.test(content)) return "AI 与智能体";
   if (PROJECT_PATTERN.test(content)) return "项目与产品";

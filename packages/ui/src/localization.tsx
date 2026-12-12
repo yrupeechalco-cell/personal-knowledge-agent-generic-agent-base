@@ -6,6 +6,9 @@ export type TranslationValues = Record<string, string | number>;
 const LOCALE_STORAGE_KEY = "knowledge-agent.locale";
 
 const ENGLISH_MESSAGES: Record<string, string> = {
+  "待分类": "Needs classification",
+  "未加标签的文章": "Untagged articles",
+  "参考": "Reference",
   "已登录": "Signed in",
   "未登录": "Signed out",
   "已验证": "Verified",
@@ -836,6 +839,9 @@ export function translateRuntimeText(source: string, locale: AppLocale): string 
   if (locale !== "en" || !source) return source;
   const exact = ENGLISH_MESSAGES[source];
   if (exact) return exact;
+
+  const role = /^(问题|证据|决策|成果|参考)；被 (\d+) 篇文档引用，链接到 (\d+) 篇文档。$/.exec(source);
+  if (role) return translateText(role[1], locale) + " · Incoming articles: " + role[2] + " · Outgoing articles: " + role[3];
 
   const rules: Array<[RegExp, string]> = [
     [/^已只读载入 (.+)：(\d+) 篇 Markdown。$/, "Loaded $1 read only: $2 Markdown documents."],

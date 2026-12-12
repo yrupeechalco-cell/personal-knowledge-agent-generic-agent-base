@@ -1,7 +1,10 @@
 import { buildVaultIndex, type NoteFile } from "@knowledge-agent/core";
 import { describe, expect, it, vi } from "vitest";
 import { buildKnowledgeRoleModel } from "./knowledgeRoleModel";
-import { buildTagKnowledgeModel, buildTagRootDomain, domainNodeWeight, globalNodeScale, placeTagLabels, relationLineOpacity } from "./tagKnowledgeModel";
+import {
+  buildTagKnowledgeModel, buildTagRootDomain, domainNodeWeight, globalNodeScale, placeTagLabels, relationLineOpacity,
+  tagRelationshipRows
+} from "./tagKnowledgeModel";
 
 describe("tag knowledge model", () => {
   const files: NoteFile[] = [
@@ -72,6 +75,105 @@ describe("tag knowledge model", () => {
     expect(buildTagKnowledgeModel(index).nodes).toHaveLength(84);
     expect(buildTagKnowledgeModel(index, "list").nodes).toHaveLength(90);
   });
+
+  it("counts each co-tagged document and linked document pair once, even with both tag orders", () => {
+    const model = buildTagKnowledgeModel(buildVaultIndex([
+      { path: "A.md", content: "# A\n#Red #Blue #red\n[[B]] [[B#Part]] [again](B.md) [[#Part]]" },
+      { path: "B.md", content: "# B\n#blue #red\n[[A]] [[B]]" }
+    ]), "list");
+    expect(model.nodes).toHaveLength(2);
+    expect(model.relations).toEqual([{
+      source: "blue", target: "red", basis: "explicit-link", evidenceCount: 3, explicitCount: 1,
+      strength: 1, documentPaths: ["A.md", "B.md"]
+    }]);
+  });
+
+  it("keeps untagged paths accessible without inventing tags or turning self anchors into explicit edges", () => {
+    const index = buildVaultIndex([
+      { path: "S/A.md", content: "# A\n#Red #Blue\n[[#Part]] [part](#Part) [[A]] [[Missing]] [[B]]" },
+      { path: "Other/B.md", content: "# B\n[[A]]" }
+    ]);
+    const model = buildTagKnowledgeModel(index, "list");
+    expect(model.relations).toMatchObject([{ basis: "co-occurrence", evidenceCount: 1, documentPaths: ["S/A.md"] }]);
+    expect(model).toMatchObject({ sourceCount: 1, untaggedPaths: ["Other/B.md"] });
+    expect(model.nodes).toHaveLength(2);
+    const empty = buildTagKnowledgeModel(buildVaultIndex([{ path: "Plain.md", content: "# Nothing" }]), "list");
+    expect(empty).toMatchObject({ sourceCount: 0, nodes: [], relations: [], untaggedPaths: ["Plain.md"] });
+  });
+
+  it("retains late tags and every list relation beyond the scene edge budget", () => {
+    const tags = Array.from({ length: 24 }, (_, i) => `T${i}`);
+    const index = buildVaultIndex([
+      { path: "A.md", content: `---\ntags: [${tags.join(", ")}]\n---\n# A\n[[B]]` },
+      { path: "B.md", content: "# B\n#Left #Right" }
+    ]);
+    const scene = buildTagKnowledgeModel(index);
+    const model = buildTagKnowledgeModel(index, "list");
+    expect(scene.relations).toHaveLength(240);
+    expect(model.relations).toHaveLength(24 * 23 / 2 + 1 + 24 * 2);
+    expect(model.relations.filter((relation) => relation.basis === "explicit-link")).toHaveLength(48);
+    expect(scene.relations.filter((relation) => relation.basis === "explicit-link")).toHaveLength(48);
+    expect(model.relations).toContainEqual(expect.objectContaining({
+      source: "right", target: "t9", basis: "explicit-link", documentPaths: ["A.md", "B.md"]
+    }));
+  });
+
+  it("orders explicit neighbours ahead of popular co-occurrences and keeps drill-down rankings identical", () => {
+    const index = buildVaultIndex([
+      ...Array.from({ length: 6 }, (_, i) => ({
+        path: `S/${i}.md`, content: `---\ndomain: ${i % 2 ? "A" : "Z"}\n---\n# Same\n#Hot #Red #Blue #Green`
+      })),
+      { path: "S/Hub.md", content: "# Hub\n#Hot\n[[Peer]]" },
+      { path: "S/Peer.md", content: "# Peer\n#Unique" }
+    ]);
+    const roles = buildKnowledgeRoleModel(index);
+    const model = buildTagKnowledgeModel(index, "list");
+    const row = tagRelationshipRows(model, roles, "context").find(({ node }) => node.id === "hot")!;
+    expect(row.links[0]).toEqual({ label: "Unique", basis: "explicit-link", explicitCount: 1, evidenceCount: 1 });
+    expect(model.relations.every(({ strength }) => strength > 0 && strength <= 1)).toBe(true);
+    expect(row.articles.map((item) => item.path)).toEqual(["S/Hub.md", ...Array.from({ length: 6 }, (_, i) => `S/${i}.md`)]);
+    expect(buildTagRootDomain(row.node, roles).contributions).toEqual(row.articles);
+  });
+
+  it("bounds hot-tag expansion for 1000 articles and a high-outdegree hub", () => {
+    const count = 1000;
+    const links = Array.from({ length: count - 1 }, (_, i) => `[[Doc${i + 1}]] [[Doc${i + 1}#Section]]`).join(" ");
+    const index = buildVaultIndex(Array.from({ length: count }, (_, i) => ({
+      path: `S/Doc${i}.md`,
+      content: `---\ntags: [Hot, Shared, Topic${i}]\n---\n# Doc${i}\n${i === 0 ? links : ""}`
+    })));
+
+    // Only time the models; guard output size and evidence, not wall-clock speed.
+    const start = performance.now();
+    const roles = buildKnowledgeRoleModel(index);
+    const roleEnd = performance.now();
+    const scene = buildTagKnowledgeModel(index);
+    const sceneEnd = performance.now();
+    const list = buildTagKnowledgeModel(index, "list");
+    const rows = tagRelationshipRows(list, roles, "context");
+    const end = performance.now();
+    const hot = list.relations.find(({ source, target }) => source === "hot" && target === "shared");
+    console.info("1000 articles", {
+      roleMs: Math.round(roleEnd - start), sceneMs: Math.round(sceneEnd - roleEnd), listMs: Math.round(end - sceneEnd),
+      noteEdges: roles.noteRelations.length, tagEdges: list.relations.length, hotEvidence: hot?.evidenceCount
+    });
+
+    expect(roles.noteRelations.length).toBeLessThan(count * 10);
+    expect(roles.noteRelations.filter((edge) => edge.basis === "explicit-link")).toHaveLength(count - 1);
+    expect(scene.nodes).toHaveLength(84);
+    expect(scene.relations).toHaveLength(240);
+    expect(list.nodes).toHaveLength(count + 2);
+    expect(list.relations).toHaveLength(1 + 2 * count + count - 1);
+    expect(hot).toMatchObject({ basis: "explicit-link", evidenceCount: count + count - 1, explicitCount: count - 1 });
+    expect(hot?.documentPaths).toHaveLength(count);
+    expect(list.relations.every((edge) => edge.strength > 0 && edge.strength <= 1)).toBe(true);
+    expect(list.nodes.every((node) => node.centrality > 0 && node.centrality <= 1)).toBe(true);
+    const shared = rows.find(({ node }) => node.id === "shared")!;
+    expect(shared.articles).toHaveLength(count);
+    expect(shared.articles[0].path).toBe("S/Doc0.md");
+    expect(shared.articles.every((article) => article.structural > 0)).toBe(true);
+    expect(rows.find(({ node }) => node.id === "topic999")?.articles[0].path).toBe("S/Doc999.md");
+  }, 15000);
 
   it("places dense labels by priority, avoiding overlays, each other and clipped edges", () => {
     const candidates = [

@@ -54,4 +54,88 @@ describe("buildKnowledgeRoleModel", () => {
 
     expect(model.domains[0]).toMatchObject({ id: "重要性度量" });
   });
+
+  it("scores distinct resolved neighbours, not repeated links, fragments or missing destinations", () => {
+    const build = (body: string) => buildKnowledgeRoleModel(buildVaultIndex([
+      { path: "A.md", content: `---\ndomain: 甲\n---\n# A\n#Topic\n${body}` },
+      { path: "B.md", content: "---\ndomain: 乙\n---\n# B\n#topic" },
+      { path: "C.md", content: "# C\n[[#实验]] [same](#part) [[C]] [[Missing]]" }
+    ]));
+    const model = build("[[B]] ![[B]] [[B#数据]] [B](B.md) [[A]] [[#标题]] [[Missing]]");
+    expect(model).toEqual(build("[[B]]"));
+    expect(model.noteRelations).toEqual([{ source: "A.md", target: "B.md", basis: "explicit-link", confidence: 1 }]);
+    expect(model.domainRelations).toMatchObject([{ basis: "explicit-link", evidenceCount: 1 }]);
+    const articles = model.domains.flatMap((domain) => domain.contributions);
+    expect(articles.find((item) => item.path === "B.md")?.explanation).toContain("1 篇");
+    expect(articles.find((item) => item.path === "C.md")).toMatchObject({
+      role: "reference", structural: 0, projectUse: 0, evidence: 0
+    });
+  });
+
+  it("preserves incoming and outgoing signals but counts a mutual document pair once per undirected edge", () => {
+    const model = buildKnowledgeRoleModel(buildVaultIndex([
+      { path: "A.md", content: "---\ndomain: 甲\n---\n# A\n[[B]] [[B]]" },
+      { path: "B.md", content: "---\ndomain: 乙\n---\n# B\n[[A]]" }
+    ]));
+    expect(model.domainRelations).toMatchObject([{ evidenceCount: 1 }]);
+    expect(model.noteRelations).toHaveLength(1);
+    for (const article of model.domains.flatMap((domain) => domain.contributions)) {
+      expect(article.explanation).toMatch(/1 篇.*1 篇/);
+      expect(article.structural).toBe(1);
+    }
+  });
+
+  it("normalizes tag identities, merging shared tags and prioritizing a reverse explicit link", () => {
+    const model = buildKnowledgeRoleModel(buildVaultIndex([
+      { path: "A.md", content: "# A\n#Shared #Other" },
+      { path: "B.md", content: "# B\n#shared #other" },
+      { path: "C.md", content: "# C\n#shared\n[[A]]" }
+    ]));
+    expect(model.domains).toHaveLength(1);
+    expect(model.domainRelations).toEqual([]);
+    expect(model.noteRelations).toHaveLength(3);
+    expect(model.noteRelations[0]).toMatchObject({ source: "C.md", target: "A.md", basis: "explicit-link" });
+    expect(model.noteRelations).toContainEqual({ source: "A.md", target: "B.md", basis: "shared-tag", confidence: 0.66 });
+  });
+
+  it.each([
+    ["Questions", "question"], ["Evidence", "evidence"], ["Decision", "decision"], ["Deliverables", "output"],
+    ["问题", "question"], ["实验数据", "evidence"], ["方案选择", "decision"], ["交付成果", "output"],
+    ["Happy reagent database", "reference"]
+  ])("recognizes %s without treating substrings as role or project signals", (title, role) => {
+    const model = buildKnowledgeRoleModel(buildVaultIndex([{ path: "A.md", content: `# ${title}` }]));
+    expect(model.domains[0].contributions[0]).toMatchObject({ role, projectUse: 0 });
+    if (role === "reference") expect(model.domains[0].id).toBe("未分类");
+  });
+
+  it("uses explicit role and title before incidental mentions or link labels", () => {
+    const model = buildKnowledgeRoleModel(buildVaultIndex([
+      { path: "A.md", content: "---\nrole: output\n---\n# 研究数据\n[[B]]" },
+      { path: "B.md", content: "# Decision\n参考实验数据。" },
+      { path: "C.md", content: "# 记录\n[[B|项目决策]] [[#实验结果]]" }
+    ]));
+    const articles = model.domains.flatMap((domain) => domain.contributions);
+    expect(Object.fromEntries(articles.map(({ path, role }) => [path, role]))).toEqual({
+      "A.md": "output", "B.md": "decision", "C.md": "reference"
+    });
+    expect(articles.find((article) => article.path === "C.md")?.projectUse).toBe(0);
+  });
+
+  it("accounts for project use and evidence links only when the other endpoint supports it", () => {
+    const model = buildKnowledgeRoleModel(buildVaultIndex([
+      { path: "A.md", content: "# Project\n[[B]] [[B#Part]] [[C]]" },
+      { path: "B.md", content: "# Evidence" },
+      { path: "C.md", content: "# Reference\n[[D]]" },
+      { path: "D.md", content: "# Plain" }
+    ]));
+    const items = model.domains.flatMap((domain) => domain.contributions);
+    const articles = Object.fromEntries(items.map((item) => [item.path, item]));
+    expect(articles["A.md"]).toMatchObject({ projectUse: 0.35, evidence: 0.07 });
+    expect(articles["B.md"]).toMatchObject({ projectUse: 0.25, evidence: 0.68 });
+    expect(articles["C.md"]).toMatchObject({ projectUse: 0.25, evidence: 0 });
+    expect(articles["D.md"]).toMatchObject({ projectUse: 0, evidence: 0 });
+    for (const { score, structural, projectUse, evidence, uniqueness } of items) {
+      expect(score).toBeCloseTo(0.38 * structural + 0.27 * projectUse + 0.2 * evidence + 0.15 * uniqueness, 2);
+    }
+  });
 });

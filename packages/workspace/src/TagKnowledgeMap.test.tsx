@@ -145,6 +145,41 @@ describe("TagKnowledgeMap", () => {
     expect(screen.queryByRole("region", { name: "Solo 知识根系" })).toBeNull();
   });
 
+  it("surfaces untagged sources in a mixed vault without inventing a tag", () => {
+    const data = buildVaultIndex([
+      { path: "Tagged.md", content: "# Heading\n#Topic" },
+      { path: "Drafts/Raw.md", content: "# Awaiting review" }
+    ]);
+    render(<TagKnowledgeMap index={data} theme="light" onSelectNote={onSelectNote} />);
+    fireEvent.click(screen.getByTitle("关系列表"));
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "awaiting" } });
+    expect(screen.queryByText("没有匹配结果")).toBeNull();
+    fireEvent.click(screen.getByTitle("Drafts/Raw.md"));
+    expect(onSelectNote).toHaveBeenCalledWith("Drafts/Raw.md");
+    fireEvent.change(search, { target: { value: "#Topic" } });
+    expect(screen.queryByTitle("Drafts/Raw.md")).toBeNull();
+    expect(screen.getByTitle("Tagged.md")).toBeTruthy();
+  });
+
+  it("separates co-tagging from linked pairs and opens the root with the keyboard", () => {
+    const data = buildVaultIndex([
+      { path: "A.md", content: "# First\n#Wave #Light [[B]] [[B]]" },
+      { path: "B.md", content: "# Other\n#Light [[A]]" }
+    ]);
+    render(<TagKnowledgeMap index={data} theme="dark" onSelectNote={onSelectNote} />);
+    fireEvent.click(screen.getByTitle("关系列表"));
+    const link = screen.getByRole("button", { name: /#Wave/ });
+    expect(link.textContent).toContain("原文双链 1");
+    expect(link.textContent).toContain("同篇共现 1");
+    fireEvent.click(screen.getByRole("button", { name: "Wave" }));
+    const item = screen.getByRole("button", { name: "First · A.md" });
+    fireEvent.focus(item);
+    expect(screen.getByText(/被 1 篇文档引用/)).toBeTruthy();
+    fireEvent.keyDown(item, { key: "Enter" });
+    expect(onSelectNote).toHaveBeenCalledWith("A.md");
+  });
+
   it("limits a related-tag filter to tags, not unrelated articles with the same file name", () => {
     const data = buildVaultIndex([
       { path: "A.md", content: "---\ntags: [Light, Wave]\n---\n# A" },

@@ -363,7 +363,7 @@ export function DomainRootMap({
   onSelectNote(path: string): void;
 }) {
   const { runtime, t } = useLocalization();
-  const contributions = domain.contributions.slice(0, 12);
+  const contributions = useMemo(() => domain.contributions.slice(0, 12), [domain]);
   const [hoveredPath, setHoveredPath] = useState<string | null>(null);
   const positions = useMemo(() => contributionPositions(contributions), [contributions]);
   const rolePositions = useMemo(() => roleNodePositions(contributions, positions), [contributions, positions]);
@@ -396,7 +396,7 @@ export function DomainRootMap({
         </div>
       </header>
 
-      <svg className="knowledge-root-canvas" viewBox="0 0 980 620" role="img" aria-label={`${domain.label} ${t("知识根系")}`}>
+      <svg className="knowledge-root-canvas" viewBox="0 0 980 620" role="group" aria-label={`${domain.label} ${t("知识根系")}`}>
         <g className="knowledge-root-trunk">
           {[...rolePositions.entries()].map(([role, position]) => (
             <path d={`M 126 310 C 210 310, 220 ${position.y}, ${position.x - 26} ${position.y}`} key={role} />
@@ -453,6 +453,15 @@ export function DomainRootMap({
               <g
                 className={`knowledge-contribution role-${contribution.role}${hoveredPath === contribution.path ? " active" : ""}${dimmed ? " dimmed" : ""}`}
                 key={contribution.path}
+                aria-label={contribution.title + " · " + contribution.path}
+                onBlur={() => setHoveredPath(null)}
+                onFocus={() => setHoveredPath(contribution.path)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelectNote(contribution.path);
+                  }
+                }}
                 onClick={() => onSelectNote(contribution.path)}
                 onMouseEnter={() => setHoveredPath(contribution.path)}
                 onMouseLeave={() => setHoveredPath(null)}

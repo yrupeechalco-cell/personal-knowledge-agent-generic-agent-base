@@ -647,6 +647,7 @@ export function TagKnowledgeMap({ index, onSelectNote, theme }: TagKnowledgeMapP
       </div>
       {inList && roleModel ? (
         <TagRelationshipList
+          index={index}
           model={model}
           roles={roleModel}
           domain={domain}
@@ -726,7 +727,8 @@ function UntaggedNotes({ index, onSelectNote }: Pick<TagKnowledgeMapProps, "inde
   );
 }
 
-function TagRelationshipList({ model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote }: {
+function TagRelationshipList({ index, model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote }: {
+  index: VaultIndex;
   model: TagKnowledgeModel;
   roles: KnowledgeRoleModel;
   domain: KnowledgeViewDomain;
@@ -741,6 +743,10 @@ function TagRelationshipList({ model, roles, domain, query, unavailable, onQuery
   const rows = useMemo(() => tagRelationshipRows(model, roles, domain), [model, roles, domain]);
   const tagsOnly = query.trim().startsWith("#");
   const needle = query.trim().replace(/^#/, "").toLowerCase();
+  const untagged = tagsOnly ? [] : model.untaggedPaths.flatMap((path) => {
+    const note = index.noteByPath.get(path.toLowerCase());
+    return note && matchesArticle(note, needle) ? [note] : [];
+  });
   const matches = rows.flatMap((row) => {
     if (row.node.id.includes(needle)) return [row];
     if (tagsOnly) return [];
@@ -757,7 +763,13 @@ function TagRelationshipList({ model, roles, domain, query, unavailable, onQuery
         {unavailable && <span role="status">{t("三维图谱不可用")}</span>}
       </div>
       <div className="tag-list-results" key={`${domain}:${needle}`}>
-        {matches.length === 0 && <p role="status">{t("没有匹配结果")}</p>}
+        {matches.length === 0 && !untagged.length && <p role="status">{t("没有匹配结果")}</p>}
+        {untagged.length > 0 && (
+          <details className="tag-unclassified" open={Boolean(needle)}>
+            <summary>{t("待分类")} · {t("未加标签的文章")} ({untagged.length})</summary>
+            <ArticleButtons articles={untagged} onSelectNote={onSelectNote} />
+          </details>
+        )}
         {matches.slice(0, limit).map(({ node, articles, links }) => (
           <article className="tag-list-row" key={node.id}>
             <div>
@@ -770,9 +782,12 @@ function TagRelationshipList({ model, roles, domain, query, unavailable, onQuery
                 {" · "}{domain === "application" ? t("应用") : t("领域影响")} {Math.round((domain === "application" ? node.application : node.weight) * 100)}
               </div>
               <div className="tag-list-links">
-                {links.map(({ label, basis }) => (
+                {links.map(({ label, explicitCount, evidenceCount }) => (
                   <button key={label} title={t("筛选此标签")} type="button" onClick={() => onQuery(`#${label}`)}>
-                    #{label} <span>{basis === "explicit-link" ? t("原文双链") : t("同篇共现")}</span>
+                    #{label} <span>{[
+                      explicitCount && t("原文双链") + " " + explicitCount,
+                      evidenceCount > explicitCount && t("同篇共现") + " " + (evidenceCount - explicitCount)
+                    ].filter(Boolean).join(" · ")}</span>
                   </button>
                 ))}
               </div>
