@@ -2366,6 +2366,7 @@ fn normalize_model_name(model: Option<String>) -> String {
         }
     }
     match model.as_deref() {
+        Some("offline") => "offline".to_string(),
         Some("deepseek-v4-flash") => "deepseek-v4-flash".to_string(),
         Some("deepseek-v4-pro") => "deepseek-v4-pro".to_string(),
         _ => "deepseek-v4-pro".to_string(),
@@ -2719,6 +2720,11 @@ mod tests {
 
         assert_eq!(plain.vault_path.as_deref(), Some("F:\\demo"));
         assert_eq!(with_bom.vault_path.as_deref(), Some("F:\\demo"));
+    }
+
+    #[test]
+    fn preserves_offline_mode_across_settings_load_and_save() {
+        assert_eq!(normalize_model_name(Some("offline".to_string())), "offline");
     }
 
     #[test]
