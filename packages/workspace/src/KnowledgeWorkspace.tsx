@@ -119,6 +119,7 @@ export { removeAgentConversationSession, updateConversationById } from "./agentC
 export { agentMutationApprovalFor } from "./agentRequestModel";
 import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, reconcileDiskSnapshot, useLiveValue } from "./workspacePersistence";
 import { ArticleImpact } from "./ArticleImpact";
+import { mergeDraft } from "./mergeDraft";
 import { SlidesView } from "./SlidesView";
 import { FormatConverterDialog } from "./FormatConverterDialog";
 import { NoteInspector, type NoteInspectorTab } from "./NoteInspector";
@@ -3997,6 +3998,42 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     }
   }
 
+  async function saveMergedDraft(change: DraftChange, expectedDisk: string, merged: string) {
+    if (!adapter.readActiveVault || !adapter.writeChanges || sourceKind !== "desktop") return;
+    setWritingChanges(true);
+    try {
+      await serializeNotes(async () => {
+        const disk = await adapter.readActiveVault!();
+        if (disk.sourceName !== sourceNameRef.current) throw new Error(t("知识库已切换，操作已取消。"));
+        const matches = (file: NoteFile) => file.path === change.path;
+        const original = disk.files.find(matches);
+        if (original?.content !== expectedDisk || excludedPaths(disk.safetyManifest)(change.path)) {
+          acceptDiskResult({ ...disk, message: "" }, [], baseRef.current);
+          setStatus(t("磁盘内容再次变化，已刷新对比。"));
+          return;
+        }
+        if (scanErrorRef.current || conflictsRef.current.get(change.path) !== expectedDisk ||
+            baseRef.current.find(matches)?.content !== change.before || filesRef.current.find(matches)?.content !== change.after) {
+          throw new Error(t("草稿已变化，请重新选择。"));
+        }
+        // Do not unpause autosave until the native conditional write succeeds.
+        await writeToVault([{ path: change.path, kind: "modified", before: expectedDisk, after: merged }]);
+        if (filesRef.current.find(matches)?.content !== change.after) {
+          setConflicts((items) => new Map(items).set(change.path, merged));
+          setStatus(t("草稿已变化，请重新选择。"));
+          return;
+        }
+        setFiles((items) => items.map((file) => matches(file) ? { ...file, content: merged } : file));
+        setConflicts((items) => withoutConflict(items, change.path));
+        setStatus(t("已合并并保存：{path}", { path: change.path }));
+      });
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setWritingChanges(false);
+    }
+  }
+
   async function keepDraftCopy(change: DraftChange) {
     if (!adapter.readActiveVault || !adapter.writeChanges || sourceKind !== "desktop" || change.kind === "deleted") return;
     setWritingChanges(true);
@@ -4537,6 +4574,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
           isExcluded={excluded}
           onUseDisk={adapter.readActiveVault ? useDiskVersion : undefined}
           onKeepCopy={adapter.readActiveVault ? keepDraftCopy : undefined}
+          onMerge={adapter.readActiveVault && !scanError ? saveMergedDraft : undefined}
           changes={draftChanges}
           hasDraftChanges={draftChanges.length > 0}
           onClose={() => setChangesOpen(false)}
@@ -5455,6 +5493,29 @@ export function DraftChangesPanel({
   );
 }
 
+function MergePreview({ change, disk, writing, onMerge }: {
+  change: DraftChange;
+  disk?: string;
+  writing: boolean;
+  onMerge(change: DraftChange, disk: string, merged: string): void;
+}) {
+  const { t } = useLocalization();
+  const merged = useMemo(() => mergeDraft(change.before ?? "", change.after ?? "", disk ?? ""), [change, disk]);
+  const review = useRef<HTMLDetailsElement>(null);
+  useEffect(() => { if (review.current) review.current.open = false; }, [change.before, change.after, disk]);
+  if (!merged || !disk) return null;
+  return (
+    <details className="draft-merge" ref={review}>
+      <summary>{t("预览合并")}</summary>
+      <p>{t("将以下改动加入磁盘版本")}</p>
+      <ChangePreview before={disk} after={merged} />
+      <button type="button" disabled={writing} onClick={() => onMerge(change, disk, merged)}>
+        {t("合并并保存")}
+      </button>
+    </details>
+  );
+}
+
 function DraftChangesPanelWithTrash({
   canWrite,
   changes,
@@ -5463,6 +5524,7 @@ function DraftChangesPanelWithTrash({
   onAuthorizeTrash,
   onRestoreTrash,
   onKeepCopy,
+  onMerge,
   conflicts,
   isExcluded,
   onUseDisk,
@@ -5480,6 +5542,7 @@ function DraftChangesPanelWithTrash({
   onAuthorizeTrash(entry: TrashEntry): void;
   onRestoreTrash(entry: TrashEntry): void;
   onKeepCopy?(change: DraftChange): void;
+  onMerge?(change: DraftChange, disk: string, merged: string): void;
   conflicts: ReadonlyMap<string, string | undefined>;
   isExcluded?(path: string): boolean;
   onUseDisk?(change: DraftChange): void;
@@ -5576,6 +5639,8 @@ function DraftChangesPanelWithTrash({
                 </div>
               )}
               <ChangePreview before={conflicts.has(change.path) ? conflicts.get(change.path) : change.before} after={change.after} />
+              {canWrite && onMerge && conflicts.has(change.path) && !isExcluded?.(change.path) &&
+                <MergePreview change={change} disk={conflicts.get(change.path)} writing={writing} onMerge={onMerge} />}
             </article>
           ))
         )}

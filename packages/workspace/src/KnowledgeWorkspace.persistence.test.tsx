@@ -61,6 +61,67 @@ async function openEditor(overrides: Partial<KnowledgeWorkspaceAdapter> = {}) {
 }
 
 describe("desktop persistence boundaries", () => {
+  it("only merges disjoint edits after review with a fresh disk precondition", async () => {
+    const initial = "start\nmiddle\nend";
+    const disk = vault("first vault", "start\nmiddle\nexternal");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, write, close, editor } = await openEditor({
+      loadInitialVault: () => vault("first vault", initial),
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("local\nmiddle\nend");
+    act(() => notify(disk, ["A.md"]));
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    fireEvent.click(screen.getByText("预览合并"));
+    expect(write).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "合并并保存" })));
+    expect(editor.value).toBe("local\nmiddle\nexternal");
+    expect(await close()).toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith([{
+      path: "A.md", kind: "modified", before: disk.files[0].content, after: editor.value
+    }]);
+  });
+
+  it("abandons a stale merge if another editor changed the disk again", async () => {
+    const initial = "a\nb\nc";
+    const latest = vault("first vault", "edited again\nb\nexternal");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, write, editor } = await openEditor({
+      loadInitialVault: () => vault("first vault", initial),
+      readActiveVault: async () => latest,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("local\nb\nc");
+    act(() => notify(vault("first vault", "a\nb\nexternal"), ["A.md"]));
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    fireEvent.click(screen.getByText("预览合并"));
+    await act(async () => fireEvent.click(screen.getByText("合并并保存")));
+    expect(editor.value).toBe("local\nb\nc");
+    expect(screen.queryByText("预览合并")).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original conflict paused when the conditional merge write fails", async () => {
+    const disk = vault("first vault", "a\nb\nexternal");
+    let notify!: Parameters<NonNullable<KnowledgeWorkspaceAdapter["watchVault"]>>[0];
+    const { edit, write, editor, close } = await openEditor({
+      loadInitialVault: () => vault("first vault", "a\nb\nc"),
+      readActiveVault: async () => disk,
+      watchVault: (changed) => { notify = changed; return () => undefined; }
+    });
+    edit("local\nb\nc");
+    act(() => notify(disk, ["A.md"]));
+    fireEvent.click(screen.getByRole("button", { name: /改动 1/ }));
+    fireEvent.click(screen.getByText("预览合并"));
+    write.mockRejectedValueOnce(new Error("locked"));
+    await act(async () => fireEvent.click(screen.getByText("合并并保存")));
+    expect(editor.value).toBe("local\nb\nc");
+    expect(await close()).toBe(false);
+    expect(screen.getByText("预览合并")).toBeTruthy();
+    expect(write).toHaveBeenCalledOnce();
+  });
+
   it("does not replace a section when a split destination is already occupied", async () => {
     window.localStorage.setItem("knowledge-agent.shortcuts.v1", JSON.stringify({ "split-note": ["Ctrl+Alt+1"] }));
     const source = "# A\r\n\r\n## B\r\nfirst\r\n\r\n## End\r\nlast";
