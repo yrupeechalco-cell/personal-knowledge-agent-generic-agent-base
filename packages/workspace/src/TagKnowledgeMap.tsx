@@ -1,5 +1,5 @@
-import type { KnowledgeTagKind, VaultIndex } from "@knowledge-agent/core";
-import { Box, FileText, LayoutGrid, List, Map as MapIcon, Maximize2, RefreshCw, RotateCcw, Search, Sparkles } from "lucide-react";
+import { normalizeTagKey, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
+import { Box, FileText, LayoutGrid, List, Map as MapIcon, Maximize2, RefreshCw, RotateCcw, Search, Sparkles, TextSearch } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -12,6 +12,7 @@ import {
   placeTagLabels,
   relationLineOpacity,
   tagRelationshipRows,
+  tagEvidence,
   type KnowledgeViewDomain,
   type TagLabelRect,
   type TagKnowledgeModel,
@@ -36,6 +37,7 @@ interface TagKnowledgeMapProps {
   memory?: TagMapMemory;
   index: VaultIndex;
   onSelectNote(path: string): void;
+  onCitation?(path: string, heading?: string, line?: number): void;
   theme: AppTheme;
 }
 
@@ -88,7 +90,7 @@ const TAG_COLORS: Record<KnowledgeTagKind, number> = {
   evidence: 0x777a83
 };
 
-export function TagKnowledgeMap({ index, onSelectNote, theme, memory }: TagKnowledgeMapProps) {
+export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory }: TagKnowledgeMapProps) {
   const { locale, t } = useLocalization();
   const [view, setView] = useState<MapView>(memory?.view ?? "scene");
   const [query, setQuery] = useState(memory?.query ?? "");
@@ -703,6 +705,7 @@ export function TagKnowledgeMap({ index, onSelectNote, theme, memory }: TagKnowl
           query={query}
           onQuery={setQuery}
           onSelectTag={setSelectedId}
+          onCitation={onCitation}
           onSelectNote={onSelectNote}
         />
       ) : (
@@ -776,7 +779,8 @@ function UntaggedNotes({ index, onSelectNote }: Pick<TagKnowledgeMapProps, "inde
   );
 }
 
-function TagRelationshipList({ index, model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote }: {
+function TagRelationshipList({ index, model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote, onCitation }: {
+  onCitation?: TagKnowledgeMapProps["onCitation"];
   index: VaultIndex;
   model: TagKnowledgeModel;
   roles: KnowledgeRoleModel;
@@ -830,16 +834,7 @@ function TagRelationshipList({ index, model, roles, domain, query, unavailable, 
                 {t(tagKindLabel(node.kind))} · {node.dominantSource === "根目录" ? t("根目录") : node.dominantSource} · {runtime(`${node.documentPaths.length} 篇`)}
                 {" · "}{domain === "application" ? t("应用") : t("领域影响")} {Math.round((domain === "application" ? node.application : node.weight) * 100)}
               </div>
-              <div className="tag-list-links">
-                {links.map(({ label, explicitCount, evidenceCount }) => (
-                  <button key={label} title={t("筛选此标签")} type="button" onClick={() => onQuery(`#${label}`)}>
-                    #{label} <span>{[
-                      explicitCount && t("原文双链") + " " + explicitCount,
-                      evidenceCount > explicitCount && t("同篇共现") + " " + (evidenceCount - explicitCount)
-                    ].filter(Boolean).join(" · ")}</span>
-                  </button>
-                ))}
-              </div>
+              <TagConnections {...{ index, node, links, model, onQuery, onSelectNote, onCitation }} />
             </div>
             <ArticleButtons articles={articles} onSelectNote={onSelectNote} />
           </article>
@@ -850,6 +845,61 @@ function TagRelationshipList({ index, model, roles, domain, query, unavailable, 
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+function TagConnections({ index, node, links, model, onQuery, onSelectNote, onCitation }: {
+  index: VaultIndex;
+  model: TagKnowledgeModel;
+  node: TagKnowledgeNode;
+  links: ReturnType<typeof tagRelationshipRows>[number]["links"];
+  onQuery(value: string): void;
+  onSelectNote(path: string): void;
+  onCitation?: TagKnowledgeMapProps["onCitation"];
+}) {
+  const { t } = useLocalization();
+  const [limit, setLimit] = useState(3);
+  const [active, setActive] = useState("");
+  const [count, setCount] = useState(5);
+  const evidence = useMemo(() => {
+    if (!active) return [];
+    const other = model.nodes.find((item) => item.id === normalizeTagKey(active));
+    return other ? tagEvidence(index, node, other) : [];
+  }, [active, index, node, model]);
+  return (
+    <div className="tag-list-links">
+      {links.slice(0, limit).map(({ label, explicitCount, evidenceCount }) => {
+        const title = t("查看关系依据：{pair}", { pair: node.label + " · " + label });
+        return (
+          <div className="tag-link-pair" key={label}>
+            <button title={t("筛选此标签")} type="button" onClick={() => onQuery(`#${label}`)}>
+              #{label} <span>{[
+                explicitCount && t("原文双链") + " " + explicitCount,
+                evidenceCount > explicitCount && t("同篇共现") + " " + (evidenceCount - explicitCount)
+              ].filter(Boolean).join(" · ")}</span>
+            </button>
+            <button aria-label={title} title={title} aria-expanded={active === label} type="button"
+              onClick={() => { setActive(active === label ? "" : label); setCount(5); }}>
+              <TextSearch size={14} />
+            </button>
+          </div>
+        );
+      })}
+      {links.length > limit && <button type="button" onClick={() => setLimit(limit + 12)}>{t("更多关系")} ({links.length - limit})</button>}
+      {evidence.length > 0 && (
+        <section className="tag-evidence" aria-label={t("关系依据")}>
+          <strong>{node.label} · {active}</strong>
+          {evidence.slice(0, count).map(({ path, target, line, excerpt }) => (
+            <button type="button" key={JSON.stringify([path, target])} onClick={() =>
+              line && onCitation ? onCitation(path, undefined, line) : onSelectNote(path)}>
+              <span>{target ? path + ":" + line + " → " + target : t("同篇共现")}</span>
+              <b>{excerpt ?? path}</b>
+            </button>
+          ))}
+          {evidence.length > count && <button type="button" onClick={() => setCount(count + 12)}>{t("显示更多")} ({evidence.length - count})</button>}
+        </section>
+      )}
     </div>
   );
 }

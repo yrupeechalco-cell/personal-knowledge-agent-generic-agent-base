@@ -70,6 +70,25 @@ afterEach(() => {
 });
 
 describe("TagKnowledgeMap", () => {
+  it("traces both kinds of evidence and jumps to the first real reference, even beyond three neighbours", () => {
+    const data = buildVaultIndex([
+      { path: "A.md", content: "# First\r\n#Wave #Light #Sound #Water #Lens\r\n`[[B]]`\r\n查阅 [[B]] [[B]]" },
+      { path: "B.md", content: "# Other\n#Light [[A]]" }
+    ]);
+    const jump = vi.fn();
+    render(<TagKnowledgeMap index={data} theme="dark" onSelectNote={onSelectNote} onCitation={jump} />);
+    fireEvent.click(screen.getByTitle("关系列表"));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "#light" } });
+    fireEvent.click(screen.getByText(/更多关系/));
+    fireEvent.click(screen.getByRole("button", { name: "查看关系依据：Light · Wave" }));
+    const evidence = screen.getByRole("region", { name: "关系依据" });
+    expect(within(evidence).getByText("同篇共现")).toBeTruthy();
+    fireEvent.click(within(evidence).getByText(/查阅/));
+    expect(jump).toHaveBeenCalledWith("A.md", undefined, 4);
+    fireEvent.click(within(evidence).getByText("B.md:2 → A.md"));
+    expect(jump).toHaveBeenCalledWith("B.md", undefined, 2);
+  });
+
   it("stops scheduling WebGL frames once the scene settles and wakes up for zoom", () => {
     const { container } = render(<TagKnowledgeMap index={index} theme="light" onSelectNote={onSelectNote} />);
     settleScene();

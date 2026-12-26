@@ -4744,7 +4744,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
             </div>
             {graphPerspective === "knowledge" ? (
               <Suspense fallback={<div className="knowledge-empty"><strong>{t("正在构建标签知识图谱")}</strong></div>}>
-                <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} theme={appTheme} />
+                <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} onCitation={openCitation} theme={appTheme} />
               </Suspense>
             ) : (
               <StarGraph

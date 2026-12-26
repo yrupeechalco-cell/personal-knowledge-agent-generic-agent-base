@@ -184,6 +184,21 @@
 .tag-list-links { display: flex; flex-wrap: wrap; }
 .tag-list-results .tag-list-links button { color: var(--tag-accent); }
 .tag-list-links span { color: var(--tag-muted); }
+.tag-link-pair { display: flex; align-items: center; max-width: 100%; }
+.tag-link-pair button:first-child { flex-wrap: wrap; }
+.tag-link-pair button:last-child { flex: none; }
+.tag-link-pair button[aria-expanded=true] { background: var(--tag-hover); }
+.tag-evidence {
+  border-left: 2px solid var(--tag-accent);
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 5px 0;
+  padding: 3px 6px;
+  overflow-wrap: anywhere;
+}
+.tag-evidence > strong { display: block; padding: 4px 6px; }
+.tag-list-results .tag-evidence button { align-items: start; flex-direction: column; width: 100%; gap: 2px; }
+.tag-evidence b { font-weight: 400; color: var(--tag-ink); }
 .tag-list-results .tag-source { gap: 9px; min-height: 38px; width: 100%; }
 .tag-source svg { flex: none; }
 .tag-source-name { color: var(--tag-ink); flex: 1; font-size: 12px; min-width: 0; }

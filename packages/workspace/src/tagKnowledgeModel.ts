@@ -1,4 +1,4 @@
-import { classifyKnowledgeTag, normalizeTagKey, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
+import { classifyKnowledgeTag, normalizeTagKey, noteLinkSpans, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
 import {
   compareContributions, linkedDocumentPairs, noteSignalText, relativeGraphWeight,
   type KnowledgeContribution, type KnowledgeDomain, type KnowledgeDomainKind, type KnowledgeRoleModel
@@ -217,7 +217,7 @@ export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRo
   function connect(id: string, other: string, { basis, explicitCount, evidenceCount }: TagKnowledgeRelation) {
     const neighbor = byId.get(other);
     const links = related.get(id) ?? [];
-    if (!neighbor || links.length >= 3) return;
+    if (!neighbor) return;
     links.push({ label: neighbor.label, basis, explicitCount, evidenceCount });
     related.set(id, links);
   }
@@ -240,6 +240,33 @@ export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRo
       .filter((item): item is KnowledgeContribution => Boolean(item))
       .sort(compareContributions)
   }));
+}
+
+// Look up exact references only on demand, never copy excerpts into every graph edge.
+export function tagEvidence(index: VaultIndex, first: TagKnowledgeNode, second: TagKnowledgeNode) {
+  const left = new Set(first.documentPaths);
+  const right = new Set(second.documentPaths);
+  const members = new Map([...left, ...right].map((path) => [path, true]));
+  const rows: Array<{ path: string; target?: string; line?: number; excerpt?: string }> = [];
+  function addLink(path: string, target: string) {
+    const note = index.noteByPath.get(path.toLowerCase());
+    if (!note || note.path !== path) return;
+    const ref = noteLinkSpans(note).find((link) => link.resolvedPath === target);
+    if (!ref) return;
+    const start = note.content.lastIndexOf("\n", ref.start - 1) + 1;
+    const end = note.content.indexOf("\n", ref.end);
+    rows.push({
+      path, target, line: note.content.slice(0, start).split("\n").length,
+      excerpt: note.content.slice(Math.max(start, ref.start - 55), Math.min(end < 0 ? Infinity : end, ref.end + 55)).trim()
+    });
+  }
+  for (const { source, target, reciprocal } of linkedDocumentPairs(index, members)) {
+    if (!(left.has(source) && right.has(target)) && !(right.has(source) && left.has(target))) continue;
+    addLink(source, target);
+    if (reciprocal) addLink(target, source);
+  }
+  for (const path of left) if (right.has(path)) rows.push({ path });
+  return rows;
 }
 
 export function globalNodeScale(node: TagKnowledgeNode): number {
