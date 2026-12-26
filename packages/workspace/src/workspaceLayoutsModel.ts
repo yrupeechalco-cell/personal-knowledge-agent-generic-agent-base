@@ -8,7 +8,7 @@ export interface WorkspaceLayoutSnapshot {
   leftVisible: boolean;
   agentVisible: boolean;
   centerMode: SavedCenterMode;
-  graphPerspective: "knowledge" | "files";
+  graphPerspective: "knowledge" | "files" | "impact";
   updatedAt: string;
 }
 
@@ -34,7 +34,7 @@ export function normalizeWorkspaceLayouts(value: unknown): WorkspaceLayoutSnapsh
       leftVisible: input.leftVisible !== false,
       agentVisible: input.agentVisible !== false,
       centerMode: normalizeCenterMode(input.centerMode),
-      graphPerspective: input.graphPerspective === "files" ? "files" : "knowledge",
+      graphPerspective: input.graphPerspective === "files" || input.graphPerspective === "impact" ? input.graphPerspective : "knowledge",
       updatedAt: typeof input.updatedAt === "string" ? input.updatedAt : new Date(0).toISOString()
     }];
   }).slice(0, 24);

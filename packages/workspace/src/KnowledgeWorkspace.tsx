@@ -118,6 +118,7 @@ import {
 export { removeAgentConversationSession, updateConversationById } from "./agentConversations";
 export { agentMutationApprovalFor } from "./agentRequestModel";
 import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, reconcileDiskSnapshot, useLiveValue } from "./workspacePersistence";
+import { ArticleImpact } from "./ArticleImpact";
 import { SlidesView } from "./SlidesView";
 import { FormatConverterDialog } from "./FormatConverterDialog";
 import { NoteInspector, type NoteInspectorTab } from "./NoteInspector";
@@ -196,7 +197,7 @@ const TRASH_TAB_ID = "vault-trash";
 const BASES_TAB_ID = "vault-bases";
 
 type CenterMode = "graph" | "canvas" | "edit" | "explorer" | "trash" | "bases" | "slides";
-type GraphPerspective = "knowledge" | "files";
+type GraphPerspective = "knowledge" | "files" | "impact";
 type EditorMode = "edit" | "preview";
 type SourceKind = "empty" | "browser-directory" | "desktop" | "structure" | "github-public";
 type DraftChangeKind = "created" | "modified" | "deleted";
@@ -596,6 +597,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const [explorerQuery, setExplorerQuery] = useState("");
   const [explorerScope, setExplorerScope] = useState("");
   const [graphPerspective, setGraphPerspective] = useState<GraphPerspective>("knowledge");
+  const [impactPath, setImpactPath] = useState("");
   const [graphFilter, setGraphFilter] = useState("");
   const [graphViewport, setGraphViewport] = useState<Viewport | null>(null);
   const [graphRadius, setGraphRadius] = useState(1);
@@ -1822,6 +1824,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     setSourceSafety(vault.safetyManifest);
     setScanError("");
     setCurrentPath(nextIndex.notes[0]?.path ?? "");
+    setImpactPath("");
     setCenterMode(vault.sourceKind === "structure" ? "explorer" : "graph");
     setEditorMode("preview");
     setSelectedGraphPaths([]);
@@ -4666,7 +4669,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
           </div>
           <div className="breadcrumb">
             <span>{centerMode === "canvas" ? runtime(sourceName) : (centerMode === "edit" || centerMode === "slides") && currentNote ? currentPath.split("/").slice(0, -1).join(" / ") || t("笔记") : sourceKind === "empty" ? t("开始") : centerMode === "explorer" || centerMode === "trash" || centerMode === "bases" ? runtime(sourceName) : t("关系图谱")}</span>
-            <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? trashLabel : leafName(currentPath)}</strong>
+            <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "impact" ? t("文章作用") : graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? trashLabel : leafName(currentPath)}</strong>
           </div>
         </header>
         <div className="status-line">
@@ -4741,8 +4744,15 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
               >
                 {t("文件关系")}
               </button>
+              <button type="button" role="tab" aria-selected={graphPerspective === "impact"}
+                className={graphPerspective === "impact" ? "active" : ""}
+                onClick={() => setGraphPerspective("impact")}>
+                {t("文章作用")}
+              </button>
             </div>
-            {graphPerspective === "knowledge" ? (
+            {graphPerspective === "impact" ? (
+              <ArticleImpact index={index} path={impactPath || currentPath} onFocusPath={setImpactPath} onCitation={openCitation} />
+            ) : graphPerspective === "knowledge" ? (
               <Suspense fallback={<div className="knowledge-empty"><strong>{t("正在构建标签知识图谱")}</strong></div>}>
                 <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} onCitation={openCitation} theme={appTheme} />
               </Suspense>
