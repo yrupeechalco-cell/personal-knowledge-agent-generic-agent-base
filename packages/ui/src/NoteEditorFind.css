@@ -1,0 +1,94 @@
+.note-editor-find {
+  --find-border: var(--light-border, #49484e);
+  --find-accent: var(--light-accent, #c6a1ff);
+  flex: none;
+  font-size: 13px;
+  padding: 4px min(8cqw, 92px) 8px;
+}
+
+.note-editor-find > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.note-editor-find > div + div {
+  margin-top: 5px;
+  padding-left: 32px;
+}
+
+.note-editor-find input,
+.note-editor-find button {
+  background: transparent;
+  border: 1px solid var(--find-border);
+  border-radius: 5px;
+  color: inherit;
+  font: inherit;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+
+.note-editor-find input {
+  flex: 1 1 100px;
+  min-width: 0;
+}
+
+.note-editor-find [role="status"] {
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  min-width: 52px;
+}
+
+.note-editor-find button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.note-editor-find button[aria-label] {
+  border: 0;
+  padding: 0;
+  width: 28px;
+}
+
+.note-editor-find button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.note-editor-find button:enabled:hover {
+  background: var(--light-accent-soft, #37323f);
+  color: var(--find-accent);
+}
+
+.note-editor-find :focus-visible {
+  outline: 1px solid var(--find-accent);
+}
+
+.note-editor-find-highlight {
+  box-sizing: border-box;
+  color: transparent;
+  inset: 0;
+  overflow: hidden;
+  overflow-wrap: break-word;
+  pointer-events: none;
+  position: absolute;
+  white-space: pre-wrap;
+}
+
+.note-editor-find-highlight mark {
+  background: rgb(244 177 36 / 38%);
+  color: transparent;
+}
+
+@container note (max-width: 370px) {
+  .note-editor-find {
+    padding-inline: 6px;
+  }
+
+  .note-editor-find > div + div {
+    padding-left: 0;
+  }
+}

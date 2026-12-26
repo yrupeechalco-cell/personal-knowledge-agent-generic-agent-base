@@ -17,12 +17,13 @@ import {
   type KeyboardEvent,
   type SyntheticEvent
 } from "react";
-import { Network, PanelTopClose, PanelTopOpen } from "lucide-react";
+import { Network, PanelTopClose, PanelTopOpen, Search } from "lucide-react";
 import { MiniStarGraph } from "./MiniStarGraph";
 import { NoteTagCloud, type NoteTagCloudProps } from "./NoteTagCloud";
 import { ArticleProfileCard } from "./ArticleProfileCard";
 import { useLocalization } from "./localization";
 import { EditorCompletionMenu } from "./EditorCompletionMenu";
+import { NoteEditorFind } from "./NoteEditorFind";
 import { noteLinkCompletion } from "./noteLinkCompletion";
 import { editorLineContext, markdownEnter } from "./noteEditorEnter";
 import { editorText, lineEndingAt, restoreEditorText, type LineEndingHistory } from "./noteEditorText";
@@ -133,8 +134,11 @@ export function NoteEditor({
   readOnly = false,
   tagExtracting = false
 }: NoteEditorProps) {
-  const { t } = useLocalization();
+  const { t, locale } = useLocalization();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const findRef = useRef<{ open(): void }>(null);
+  const findLabel = locale === "en" ? "Find in note" : "文内查找";
+  const replacingAcrossLines = useRef(false);
   const lineEndings = useRef(new WeakMap<HTMLTextAreaElement, LineEndingHistory>());
   const viewerRef = useRef<HTMLElement>(null);
   const panelMode = mode === "edit" && !readOnly ? "edit" : "preview";
@@ -239,7 +243,13 @@ export function NoteEditor({
       activeNote.content, value, element.value, element.selectionStart, inputType, lineEndings.current.get(element)
     );
     if (history) lineEndings.current.set(element, history);
-    onChange(content);
+    // A single bulk insertion spans unchanged lines. Keep their individual
+    // separators while still recording the edit in the normal undo history.
+    if (replacingAcrossLines.current && activeNote.content.includes("\r")) {
+      const endings = activeNote.content.match(/\r\n?|\n/g)!;
+      let i = 0;
+      onChange(content.replace(/\r\n?|\n/g, () => endings[i++]));
+    } else onChange(content);
     updateCaret(element);
     setDismissed("");
     setChoiceIndex(0);
@@ -256,6 +266,17 @@ export function NoteEditor({
     }
     element.setSelectionRange(start + offset, start + offset);
     updateCaret(element);
+  }
+
+  function replaceMatch(start: number, end: number, text: string) {
+    const editor = textareaRef.current;
+    if (!editor || editor.value !== value || composing || panelMode !== "edit") return;
+    replacingAcrossLines.current = text.includes("\n");
+    try {
+      replaceText(editor, start, end, text);
+    } finally {
+      replacingAcrossLines.current = false;
+    }
   }
 
   function handleLeadingBom(event: SyntheticEvent<HTMLTextAreaElement>, data: string) {
@@ -336,6 +357,12 @@ export function NoteEditor({
           </div>
         </div>
         <div className="note-view-actions">
+          {panelMode === "edit" && (
+            <button aria-label={findLabel} className="note-view-toggle" onClick={() => findRef.current?.open()}
+              title={findLabel + " (Ctrl+F)"} type="button">
+              <Search size={16} />
+            </button>
+          )}
           <button
             aria-expanded={detailsOpen}
             aria-label={detailsOpen ? t("收起资料和标签") : t("展开资料和标签")}
@@ -386,7 +413,7 @@ export function NoteEditor({
       </div>
 
       {mode === "edit" && !readOnly ? (
-        <div className="markdown-editor-shell">
+        <NoteEditorFind ref={findRef} editorRef={textareaRef} composing={composing} value={value} onReplace={replaceMatch}>
           <textarea
             aria-label={t("Markdown 编辑器")}
             aria-controls={showMenu ? menuId : undefined}
@@ -418,7 +445,7 @@ export function NoteEditor({
               onSelect={acceptCompletion}
             />
           ) : null}
-        </div>
+        </NoteEditorFind>
       ) : (
         <article className="markdown-preview" ref={attachArticle} key={imageScope}>
           {renderPreview({
