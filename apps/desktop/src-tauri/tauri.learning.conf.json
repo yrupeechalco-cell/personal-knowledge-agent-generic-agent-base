@@ -1,0 +1,8 @@
+{
+  "identifier": "com.personal-knowledge-agent.learning",
+  "productName": "Knowledge Agent Learning Preview",
+  "bundle": {
+    "active": false,
+    "createUpdaterArtifacts": false
+  }
+}

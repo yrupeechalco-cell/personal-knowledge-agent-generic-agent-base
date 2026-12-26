@@ -1,0 +1,122 @@
+.learn-inbox {
+  --li-rule: #403e45;
+  --li-focus: #b795ea;
+  --li-fill: #262528;
+  --li-hover: #37303f;
+  --li-muted: #b1acb9;
+  --li-error: #ffac96;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-size: 13px;
+  container-type: inline-size;
+}
+.theme-light .learn-inbox {
+  --li-rule: #dcdce5;
+  --li-focus: #6c4895;
+  --li-fill: #fafafc;
+  --li-hover: #f0eaf9;
+  --li-muted: #666273;
+  --li-error: #a13622;
+}
+.vault-ribbon .icon-button:has(.inbox-indicator) { position: relative; }
+.inbox-indicator {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 3px;
+  min-width: 15px;
+  border-radius: 8px;
+  background: #7652a7;
+  color: white;
+}
+.li-page { max-width: 810px; padding: 25px 32px 50px; margin: 0 auto; }
+.li-head, .li-section, .li-actions, .li-controls, .li-queue, .li-head h2,
+.learn-inbox button, .li-controls label, .li-watch {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.li-head, .li-section { justify-content: space-between; }
+.li-head, .li-actions, .li-controls { flex-wrap: wrap; }
+.li-head { padding-bottom: 16px; border-bottom: 1px solid var(--li-rule); }
+.li-head h2 { margin: 0; line-height: 1.6; font-size: 19px; }
+.li-head h2 svg, .li-watch svg { color: var(--li-focus); }
+.li-page > .li-actions { margin-top: 14px; justify-content: flex-end; }
+.li-page > .li-actions:last-of-type {
+  position: sticky;
+  bottom: 0;
+  padding-block: 10px;
+  background: #1e1e1e;
+  border-top: 1px solid var(--li-rule);
+}
+.theme-light .li-page > .li-actions:last-of-type { background: white; }
+.li-actions button:first-child:not(:only-child) { margin-right: auto; }
+.learn-inbox button {
+  background: transparent;
+  border: 1px solid var(--li-rule);
+  border-radius: 5px;
+  min-height: 30px;
+  padding: 5px 9px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.learn-inbox button svg, .li-watch svg { width: 15px; height: 15px; flex-shrink: 0; }
+.learn-inbox button:hover:not(:disabled), .learn-inbox button[aria-pressed=true] { color: var(--li-focus); background: var(--li-hover); }
+.learn-inbox button.li-primary { background: #7450a2; border-color: #7450a2; color: #fff; }
+.learn-inbox button.li-primary:hover:not(:disabled) { background: #674397; color: white; }
+.learn-inbox button:disabled { opacity: .55; cursor: default; }
+.li-controls { margin-top: 10px; }
+.li-controls label { margin-right: auto; }
+.li-controls input[type=checkbox] { accent-color: var(--li-focus); margin: 0; }
+.li-controls kbd { color: var(--li-muted); font-size: 11px; }
+.li-watch { color: var(--li-muted); overflow-wrap: anywhere; }
+.li-list { border-bottom: 1px solid var(--li-rule); padding: 12px 0; }
+.li-list summary { cursor: pointer; }
+.li-list > div { max-height: 150px; overflow: auto; margin-top: 6px; }
+.li-list button { width: 100%; border: none; }
+.li-list time { margin-left: auto; color: var(--li-muted); flex-shrink: 0; }
+.li-queue { padding-top: 14px; overflow-x: auto; }
+.li-queue button { flex: none; max-width: 165px; }
+.li-queue button span, .li-list span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.li-section { margin: 20px 0 6px; min-height: 26px; }
+.li-section button { border: 0; padding: 3px; }
+.li-page > label, .li-row label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--li-muted);
+  margin-top: 13px;
+}
+.li-page input:not([type=checkbox],[type=file]), .li-page textarea {
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+  border: 1px solid var(--li-rule);
+  color: #e2e0e5;
+  background: var(--li-fill);
+  border-radius: 5px;
+  padding: 7px 10px;
+  resize: vertical;
+  min-width: 0;
+  width: 100%;
+}
+.theme-light .li-page input:not([type=checkbox]), .theme-light .li-page textarea { color: #282433; }
+.li-page :focus-visible { outline: 2px solid var(--li-focus); outline-offset: 1px; }
+.li-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
+.li-info, .li-path { display: block; font-size: 12px; line-height: 1.6; color: var(--li-muted); margin-top: 9px; overflow-wrap: anywhere; }
+.li-page p[role=alert] { color: var(--li-error); overflow-wrap: anywhere; }
+.li-spin { animation: li-rotate 1s linear infinite; }
+@keyframes li-rotate { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .li-spin { animation: none; } }
+@container (max-width: 540px) {
+  .li-page { padding: 15px 14px 32px; }
+  .li-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .li-actions { gap: 5px; }
+  .learn-inbox button { padding-inline: 7px; }
+}

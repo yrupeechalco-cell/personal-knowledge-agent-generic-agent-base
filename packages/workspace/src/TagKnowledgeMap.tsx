@@ -1,5 +1,5 @@
 import { normalizeTagKey, type KnowledgeTagKind, type VaultIndex } from "@knowledge-agent/core";
-import { Box, FileText, LayoutGrid, List, Map as MapIcon, Maximize2, RefreshCw, RotateCcw, Search, Sparkles, TextSearch } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Box, CalendarPlus, FileText, LayoutGrid, List, Map as MapIcon, Maximize2, RefreshCw, RotateCcw, Search, Sparkles, TextSearch } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -11,6 +11,7 @@ import {
   globalNodeScale,
   placeTagLabels,
   relationLineOpacity,
+  tagConnections,
   tagRelationshipRows,
   tagEvidence,
   type KnowledgeViewDomain,
@@ -21,10 +22,13 @@ import {
 import { buildKnowledgeRoleModel, type KnowledgeContribution, type KnowledgeRoleModel } from "./knowledgeRoleModel";
 import { DomainRootMap } from "./KnowledgeRoleMap";
 import type { AppTheme } from "./themeModel";
+import { loadTagProgress, saveTagProgress, type TagProgress, type TagStatus } from "./tagLearning";
 import "./tagKnowledgeMap.css";
 
 // Session-only state owned by one loaded vault; never retain a scene or renderer.
 export interface TagMapMemory {
+  learning?: { scope?: string; progress: TagProgress; unsaved: boolean };
+  trail?: string[];
   domain?: KnowledgeViewDomain;
   view?: "list" | "scene";
   query?: string;
@@ -34,6 +38,8 @@ export interface TagMapMemory {
 }
 
 interface TagKnowledgeMapProps {
+  learningScope?: string;
+  onPlanTag?(label: string): void;
   memory?: TagMapMemory;
   index: VaultIndex;
   onSelectNote(path: string): void;
@@ -42,6 +48,7 @@ interface TagKnowledgeMapProps {
 }
 
 interface VisualNode {
+  tint: number;
   root: THREE.Group;
   wash: THREE.Sprite;
   rim: THREE.Sprite;
@@ -90,8 +97,45 @@ const TAG_COLORS: Record<KnowledgeTagKind, number> = {
   evidence: 0x777a83
 };
 
-export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory }: TagKnowledgeMapProps) {
+const statuses = ["unlearned", "studying", "mastered"] as const;
+const marks = { unlearned: "○", studying: "◐", mastered: "✓" };
+const statusNames = {
+  en: { unlearned: "Not started", studying: "Studying", mastered: "Mastered" },
+  zh: { unlearned: "未学习", studying: "研究中", mastered: "已掌握" }
+};
+
+function StatusLabel({ status = "unlearned" }: { status?: TagStatus }) {
+  const { locale } = useLocalization();
+  const names = locale === "en" ? statusNames.en : statusNames.zh;
+  return <span data-learning={status}>{marks[status]} {names[status]}</span>;
+}
+
+export function TagKnowledgeMap(props: TagKnowledgeMapProps) {
+  return <ScopedTagMap key={JSON.stringify([props.learningScope])} {...props} />;
+}
+
+function ScopedTagMap({ index, onSelectNote, onCitation, theme, memory, learningScope, onPlanTag }: TagKnowledgeMapProps) {
   const { locale, t } = useLocalization();
+  const en = locale === "en";
+  const names = en ? statusNames.en : statusNames.zh;
+  const [learning, setLearning] = useState(() =>
+    memory?.learning && memory.learning.scope === learningScope ? memory.learning :
+      { scope: learningScope, progress: loadTagProgress(learningScope), unsaved: false });
+  const { progress } = learning;
+  const [trail, setTrail] = useState<string[]>(memory?.learning?.scope === learningScope ? memory?.trail ?? [] : []);
+  useEffect(() => {
+    if (!memory) return;
+    memory.learning = learning;
+    memory.trail = trail;
+  }, [memory, learning, trail]);
+
+  function mark(id: string, status: TagStatus) {
+    const next = new Map(progress);
+    if (status === "unlearned") next.delete(id);
+    else next.set(id, status);
+    const unsaved = learningScope !== undefined && !saveTagProgress(learningScope, next);
+    setLearning({ scope: learningScope, progress: next, unsaved });
+  }
   const [view, setView] = useState<MapView>(memory?.view ?? "scene");
   const [query, setQuery] = useState(memory?.query ?? "");
   const inList = view !== "scene";
@@ -119,13 +163,17 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
   domainRef.current = domain;
   showMinimapRef.current = showMinimap;
   const selected = model.nodes.find((node) => node.id === selectedId) ?? null;
+  const links = useMemo(() => selected ? tagConnections(model, selected.id).get(selected.id) ?? [] : [], [model, selected]);
   const needsRoles = (inList && model.nodes.length > 0) || Boolean(selected);
   const roleModel = useMemo(() => needsRoles ? buildKnowledgeRoleModel(index) : null, [index, needsRoles]);
   const selectedDomain = useMemo(() => selected && roleModel ? buildTagRootDomain(selected, roleModel) : null, [roleModel, selected]);
   const hovered = model.nodes.find((node) => node.id === hoveredId) ?? null;
 
   useEffect(() => {
-    if (!selected && selectedId) setSelectedId(null);
+    if (!selected && selectedId) {
+      setSelectedId(null);
+      setTrail([]);
+    }
     if (!model.nodes.length) cameras.current.clear();
   }, [model, selected, selectedId]);
 
@@ -164,7 +212,7 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
         }
       }
     };
-  }, [inList, model, selected, theme]);
+  }, [inList, model, selected, theme, progress]);
 
   function mountScene(
     host: HTMLDivElement,
@@ -234,18 +282,20 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
     let overlays: TagLabelRect[] = [];
 
     for (const node of model.nodes) {
-      const color = new THREE.Color(TAG_COLORS[node.kind]).multiplyScalar(lightTheme ? 0.72 : 0.6);
+      const status = progress.get(node.id) ?? "unlearned";
+      const tint = status === "mastered" ? 0x19bb61 : status === "studying" ? 0xf4ac19 : TAG_COLORS[node.kind];
+      const color = new THREE.Color(tint).multiplyScalar(lightTheme ? 0.72 : 0.6);
       const wash = new THREE.Sprite(new THREE.SpriteMaterial({ map: washTexture, color, transparent: true, opacity: lightTheme ? 0.72 : 0.88, depthWrite: false }));
       const rim = new THREE.Sprite(new THREE.SpriteMaterial({
         map: rimTexture,
-        color: new THREE.Color(TAG_COLORS[node.kind]).lerp(new THREE.Color(lightTheme ? 0x51495d : 0xe5e1ea), lightTheme ? 0.16 : 0.32),
+        color: new THREE.Color(tint).lerp(new THREE.Color(lightTheme ? 0x51495d : 0xe5e1ea), lightTheme ? 0.16 : 0.32),
         transparent: true,
         opacity: lightTheme ? 0.34 : 0.43,
         depthWrite: false
       }));
       const core = new THREE.Sprite(new THREE.SpriteMaterial({
         map: coreTexture,
-        color: lightTheme ? 0x4e4658 : 0xebe8f0,
+        color: status === "unlearned" ? (lightTheme ? 0x4e4658 : 0xebe8f0) : tint,
         transparent: true,
         opacity: lightTheme ? 0.58 : 0.8,
         depthWrite: false
@@ -263,11 +313,12 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
 
       const label = document.createElement("div");
       label.className = `tag-knowledge-label kind-${node.kind}`;
-      label.textContent = node.label;
+      label.dataset.learning = status;
+      label.textContent = marks[status] + " " + node.label;
       labelLayer.appendChild(label);
       const targetScale = globalNodeScale(node);
       const emphasis = domainNodeWeight(node, activeDomain);
-      const visual = { root, wash, rim, core, target: root.position.clone(), targetScale, emphasis, targetEmphasis: emphasis, label, labelWidth: 0 };
+      const visual = { root, wash, rim, core, tint, target: root.position.clone(), targetScale, emphasis, targetEmphasis: emphasis, label, labelWidth: 0 };
       setVisualNodeScale(visual, targetScale);
       visualNodes.set(node.id, visual);
     }
@@ -577,7 +628,7 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
       }
       if (transitioning) requestRender();
       if (showMinimapRef.current && (ticks++ % 3 === 0 || frame === null) && minimapRef.current) {
-        drawTagMinimap(minimapRef.current, visualNodes, visualRelations, controls.target, modelNodesById, theme);
+        drawTagMinimap(minimapRef.current, visualNodes, visualRelations, controls.target, theme);
       }
     }
 
@@ -608,15 +659,49 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
     );
   }
 
-  if (selectedDomain && roleModel) {
+  if (selected && selectedDomain && roleModel) {
+    const current = progress.get(selected.id) ?? "unlearned";
+    const previous = model.nodes.find(node => node.id === trail.at(-1));
+    const unseen = links.filter(link => !progress.has(normalizeTagKey(link.label)));
+    const suggestion = unseen.find(link => !trail.includes(normalizeTagKey(link.label))) ?? unseen[0];
+    const ordered = suggestion ? [suggestion, ...links.filter(link => link !== suggestion)] : links;
     return (
-      <div className="tag-knowledge-map tag-root-view">
+      <div key={selected.id} className="tag-knowledge-map tag-root-view">
         <DomainRootMap
           domain={selectedDomain}
           model={roleModel}
-          onBack={() => setSelectedId(null)}
+          onBack={() => { setTrail([]); setSelectedId(null); }}
           onSelectNote={onSelectNote}
         />
+        <div className="tag-explore tag-list-results">
+          <div className="tag-learning-tools">
+            {previous && (
+              <button type="button" onClick={() => {
+                setSelectedId(previous.id);
+                setTrail(trail.slice(0, -1));
+              }}>
+                <ArrowLeft size={14} />{en ? "Back to" : "返回"} #{previous.label}
+              </button>
+            )}
+            <div role="group" aria-label={en ? "Learning status" : "学习状态"} className="tag-status-options">
+              {statuses.map(status => (
+                <button key={status} type="button" aria-pressed={current === status}
+                  data-learning={status} onClick={() => mark(selected.id, status)}>
+                  <span aria-hidden="true">{marks[status]}</span>{names[status]}
+                </button>
+              ))}
+            </div>
+            {onPlanTag && <button type="button" onClick={() => onPlanTag(selected.label)}>
+              <CalendarPlus size={14} />{en ? "Plan review" : "安排复习"}
+            </button>}
+            {learning.unsaved && <span role="status">{en ? "Storage unavailable. Session only." : "本地存储不可用，仅本次会话有效。"}</span>}
+          </div>
+          <TagConnections {...{ index, node: selected, model, links: ordered, onSelectNote, onCitation }}
+            explore={{ progress, suggestion: suggestion?.label, follow(id) {
+              setTrail([...trail, selected.id]);
+              setSelectedId(id);
+            } }} />
+        </div>
         <div className="tag-root-sources tag-list-results">
           <ArticleButtons articles={selectedDomain.contributions} onSelectNote={onSelectNote} />
         </div>
@@ -697,6 +782,7 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
       </div>
       {inList && roleModel ? (
         <TagRelationshipList
+          progress={progress}
           index={index}
           model={model}
           roles={roleModel}
@@ -716,8 +802,9 @@ export function TagKnowledgeMap({ index, onSelectNote, onCitation, theme, memory
             <span><i className="method" />{t("方法")}</span>
             <span><i className="entity" />{t("对象")}</span>
             <span><i className="evidence" />{t("证据")}</span>
+            {statuses.map(status => <StatusLabel key={status} status={status} />)}
           </div>
-          {hovered ? <TagHoverInsight node={hovered} /> : null}
+          {hovered ? <TagHoverInsight node={hovered} status={progress.get(hovered.id) ?? "unlearned"} /> : null}
         </>
       )}
     </section>
@@ -779,7 +866,8 @@ function UntaggedNotes({ index, onSelectNote }: Pick<TagKnowledgeMapProps, "inde
   );
 }
 
-function TagRelationshipList({ index, model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote, onCitation }: {
+function TagRelationshipList({ index, model, roles, domain, query, unavailable, onQuery, onSelectTag, onSelectNote, onCitation, progress }: {
+  progress: TagProgress;
   onCitation?: TagKnowledgeMapProps["onCitation"];
   index: VaultIndex;
   model: TagKnowledgeModel;
@@ -831,6 +919,7 @@ function TagRelationshipList({ index, model, roles, domain, query, unavailable, 
                 {node.label}
               </button>
               <div className="tag-list-meta">
+                <StatusLabel status={progress.get(node.id)} />{" · "}
                 {t(tagKindLabel(node.kind))} · {node.dominantSource === "根目录" ? t("根目录") : node.dominantSource} · {runtime(`${node.documentPaths.length} 篇`)}
                 {" · "}{domain === "application" ? t("应用") : t("领域影响")} {Math.round((domain === "application" ? node.application : node.weight) * 100)}
               </div>
@@ -849,16 +938,18 @@ function TagRelationshipList({ index, model, roles, domain, query, unavailable, 
   );
 }
 
-function TagConnections({ index, node, links, model, onQuery, onSelectNote, onCitation }: {
+function TagConnections({ index, node, links, model, onQuery, onSelectNote, onCitation, explore }: {
   index: VaultIndex;
   model: TagKnowledgeModel;
   node: TagKnowledgeNode;
   links: ReturnType<typeof tagRelationshipRows>[number]["links"];
-  onQuery(value: string): void;
+  onQuery?(value: string): void;
+  explore?: { progress: TagProgress; suggestion?: string; follow(id: string): void };
   onSelectNote(path: string): void;
   onCitation?: TagKnowledgeMapProps["onCitation"];
 }) {
-  const { t } = useLocalization();
+  const { t, locale } = useLocalization();
+  const en = locale === "en";
   const [limit, setLimit] = useState(3);
   const [active, setActive] = useState("");
   const [count, setCount] = useState(5);
@@ -871,13 +962,18 @@ function TagConnections({ index, node, links, model, onQuery, onSelectNote, onCi
     <div className="tag-list-links">
       {links.slice(0, limit).map(({ label, explicitCount, evidenceCount }) => {
         const title = t("查看关系依据：{pair}", { pair: node.label + " · " + label });
+        const id = normalizeTagKey(label);
+        const suggested = explore?.suggestion === label;
         return (
           <div className="tag-link-pair" key={label}>
-            <button title={t("筛选此标签")} type="button" onClick={() => onQuery(`#${label}`)}>
+            <button title={explore ? t("知识根系") : t("筛选此标签")} type="button"
+              onClick={() => explore ? explore.follow(id) : onQuery?.(`#${label}`)}>
+              {explore && (suggested ? <><Sparkles size={14} />{en ? "Explore next" : "下一站"}</> : <ArrowUpRight size={14} />)}
               #{label} <span>{[
                 explicitCount && t("原文双链") + " " + explicitCount,
                 evidenceCount > explicitCount && t("同篇共现") + " " + (evidenceCount - explicitCount)
               ].filter(Boolean).join(" · ")}</span>
+              {explore && <StatusLabel status={explore.progress.get(id)} />}
             </button>
             <button aria-label={title} title={title} aria-expanded={active === label} type="button"
               onClick={() => { setActive(active === label ? "" : label); setCount(5); }}>
@@ -904,11 +1000,11 @@ function TagConnections({ index, node, links, model, onQuery, onSelectNote, onCi
   );
 }
 
-function TagHoverInsight({ node }: { node: TagKnowledgeNode }) {
+function TagHoverInsight({ node, status }: { node: TagKnowledgeNode; status: TagStatus }) {
   const { runtime, t } = useLocalization();
   return (
     <aside className="tag-knowledge-insight hover" data-tag-overlay>
-      <span>{t(tagKindLabel(node.kind))}</span>
+      <span>{t(tagKindLabel(node.kind))} · <StatusLabel status={status} /></span>
       <strong>{node.label}</strong>
       <small>{runtime(`${node.documentPaths.length} 篇`)} · {node.dominantSource === "根目录" ? t("根目录") : node.dominantSource}</small>
     </aside>
@@ -933,7 +1029,6 @@ function drawTagMinimap(
   nodes: Map<string, VisualNode>,
   relations: VisualRelation[],
   target: THREE.Vector3,
-  modelNodesById: Map<string, TagKnowledgeNode>,
   theme: AppTheme
 ) {
   const width = Math.max(1, Math.round(canvas.clientWidth));
@@ -983,10 +1078,9 @@ function drawTagMinimap(
     context.stroke();
   }
 
-  for (const [id, node] of nodes) {
+  for (const node of nodes.values()) {
     const location = point(node.root.position);
-    const kind = modelNodesById.get(id)?.kind ?? "concept";
-    context.fillStyle = `#${TAG_COLORS[kind].toString(16).padStart(6, "0")}`;
+    context.fillStyle = `#${node.tint.toString(16).padStart(6, "0")}`;
     context.beginPath();
     context.arc(location.x, location.y, 2, 0, Math.PI * 2);
     context.fill();

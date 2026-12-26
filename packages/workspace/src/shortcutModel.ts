@@ -31,6 +31,8 @@ export const SHORTCUT_COMMANDS = [
   { id: "graph", category: "views", defaults: ["Ctrl+G"], allowInInput: true },
   { id: "canvas", category: "views", defaults: ["Ctrl+Shift+C"], allowInInput: true },
   { id: "bases", category: "views", defaults: ["Ctrl+Shift+B"], allowInInput: true },
+  { id: "inbox", category: "views", defaults: ["Ctrl+Alt+I"], allowInInput: true },
+  { id: "agenda", category: "views", defaults: ["Ctrl+Alt+D"], allowInInput: true },
   { id: "slides", category: "views", defaults: [], allowInInput: true },
   { id: "explorer", category: "views", defaults: ["Ctrl+Shift+E"], allowInInput: true },
   { id: "trash", category: "views", defaults: ["Ctrl+Shift+Backspace"], allowInInput: true },

@@ -206,15 +206,12 @@ export function domainNodeWeight(node: TagKnowledgeNode, domain: KnowledgeViewDo
   return node.weight;
 }
 
-export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRoleModel, domain: KnowledgeViewDomain) {
-  const byPath = new Map<string, KnowledgeContribution>();
-  for (const group of roles.domains) {
-    for (const article of group.contributions) byPath.set(article.path, article);
-  }
+export function tagConnections(model: TagKnowledgeModel, onlyId?: string) {
   const byId = new Map(model.nodes.map((node) => [node.id, node]));
   type LinkSummary = Pick<TagKnowledgeRelation, "basis" | "explicitCount" | "evidenceCount"> & { label: string };
   const related = new Map<string, LinkSummary[]>();
   function connect(id: string, other: string, { basis, explicitCount, evidenceCount }: TagKnowledgeRelation) {
+    if (onlyId !== undefined && id !== onlyId) return;
     const neighbor = byId.get(other);
     const links = related.get(id) ?? [];
     if (!neighbor) return;
@@ -225,6 +222,15 @@ export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRo
     connect(relation.source, relation.target, relation);
     connect(relation.target, relation.source, relation);
   }
+  return related;
+}
+
+export function tagRelationshipRows(model: TagKnowledgeModel, roles: KnowledgeRoleModel, domain: KnowledgeViewDomain) {
+  const byPath = new Map<string, KnowledgeContribution>();
+  for (const group of roles.domains) {
+    for (const article of group.contributions) byPath.set(article.path, article);
+  }
+  const related = tagConnections(model);
 
   return [...model.nodes].sort((a, b) => {
     if (domain === "source") {

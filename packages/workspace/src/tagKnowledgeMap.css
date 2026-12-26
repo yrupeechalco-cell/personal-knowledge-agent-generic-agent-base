@@ -4,6 +4,8 @@
   --tag-line: #3b393f;
   --tag-hover: #333137;
   --tag-accent: #b59aef;
+  --tag-studying: #ffc555;
+  --tag-mastered: #61df90;
 }
 
 .obsidian-shell.theme-light .tag-knowledge-map {
@@ -12,6 +14,8 @@
   --tag-line: #dcdbe2;
   --tag-hover: #eeeaf5;
   --tag-accent: #7351af;
+  --tag-studying: #915900;
+  --tag-mastered: #087438;
 }
 
 .tag-knowledge-map .tag-knowledge-heading strong,
@@ -206,6 +210,42 @@
 .tag-source-score { flex: none; font-variant-numeric: tabular-nums; }
 .tag-source-score b { color: var(--tag-accent); }
 .tag-list-results .tag-list-more { color: var(--tag-accent); }
+
+.tag-knowledge-map .tag-knowledge-legend {
+  color: var(--tag-muted);
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  right: 16px;
+  pointer-events: none;
+}
+.tag-knowledge-map .tag-knowledge-minimap { bottom: 70px; }
+.tag-knowledge-map .tag-knowledge-insight.hover { bottom: 70px; }
+.tag-root-view .tag-explore {
+  flex: none;
+  margin: 0 12px;
+  max-height: 34%;
+  padding: 8px 0;
+}
+.tag-learning-tools, .tag-status-options {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tag-explore .tag-learning-tools button { color: var(--tag-ink); }
+.tag-status-options {
+  border: 1px solid var(--tag-line);
+  border-radius: 5px;
+  gap: 0;
+}
+.tag-status-options button[aria-pressed=true] {
+  background: var(--tag-hover);
+  box-shadow: inset 0 -2px currentColor;
+  font-weight: 600;
+}
+.tag-explore .tag-list-links:not(:empty) { margin-top: 5px; gap: 4px 14px; }
+.tag-knowledge-map [data-learning=mastered]:not([aria-pressed=false]) { color: var(--tag-mastered); }
+.tag-knowledge-map [data-learning=studying]:not([aria-pressed=false]) { color: var(--tag-studying); }
 
 @container (max-width: 800px) {
   .tag-root-view .knowledge-root-heading { left: 12px; right: 12px; top: 56px; }

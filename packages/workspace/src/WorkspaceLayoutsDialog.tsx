@@ -83,6 +83,8 @@ export function WorkspaceLayoutsDialog({
 function centerModeLabel(mode: WorkspaceLayoutSnapshot["centerMode"]): string {
   if (mode === "canvas") return "知识画布";
   if (mode === "bases") return "属性数据库";
+  if (mode === "inbox") return "资料收集箱";
+  if (mode === "agenda") return "每日待办";
   if (mode === "slides") return "幻灯片";
   if (mode === "explorer") return "资源查询";
   if (mode === "trash") return "回收站";

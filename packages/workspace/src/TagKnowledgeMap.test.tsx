@@ -2,7 +2,7 @@
 import { buildVaultIndex } from "@knowledge-agent/core";
 import { LanguageProvider } from "@knowledge-agent/ui";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { PerspectiveCamera, Scene } from "three";
+import type { PerspectiveCamera, Scene, Sprite } from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TagKnowledgeMap, type TagMapMemory } from "./TagKnowledgeMap";
 
@@ -70,6 +70,76 @@ afterEach(() => {
 });
 
 describe("TagKnowledgeMap", () => {
+  it("isolates progress by vault and paints the 3D core and label when returning to the map", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value)
+    });
+    const view = (scope: string) => <TagKnowledgeMap index={index} learningScope={scope}
+      memory={{ selectedId: "optics" }} theme="light" onSelectNote={onSelectNote} />;
+    const { rerender, container } = render(view("one"));
+    fireEvent.click(screen.getByRole("button", { name: "已掌握" }));
+    expect([...storage.values()].map(value => JSON.parse(value))).toEqual([{ optics: "mastered" }]);
+    rerender(view("two"));
+    expect(screen.getByRole("button", { name: "未学习", pressed: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "研究中" }));
+    function checkScene(label: string, tint: number) {
+      fireEvent.click(screen.getByTitle("返回宏观知识地形"));
+      settleScene();
+      expect(container.querySelector(".tag-knowledge-label-layer")?.textContent).toContain(label);
+      const scene = gpu.render.mock.lastCall![0] as Scene;
+      const node = scene.children.flatMap(group => group.children).find(child => child.userData.id === "optics")!;
+      expect((node.children[2] as Sprite).material.color.getHex()).toBe(tint);
+    }
+    checkScene("◐ Optics", 0xf4ac19);
+    rerender(view("one"));
+    expect(screen.getByRole("button", { name: "已掌握", pressed: true })).toBeTruthy();
+    checkScene("✓ Optics", 0x19bb61);
+    rerender(view("two"));
+    fireEvent.click(screen.getByRole("button", { name: "未学习" }));
+    expect([...storage.values()]).toContain("{}");
+  });
+
+  it("follows evidenced recommendations, plans the displayed tag and retraces the trail", () => {
+    const plan = vi.fn();
+    const storage = { getItem: vi.fn(), setItem: vi.fn() };
+    vi.stubGlobal("localStorage", storage);
+    render(<LanguageProvider initialLocale="en">
+      <TagKnowledgeMap index={index} theme="dark" onSelectNote={onSelectNote}
+        memory={{ view: "list", selectedId: "optics" }} onPlanTag={plan} />
+    </LanguageProvider>);
+    fireEvent.click(screen.getByRole("button", { name: "Studying" }));
+    fireEvent.click(screen.getByRole("button", { name: /Explore next.*#Lens.*Not started/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Plan review" }));
+    expect(plan).toHaveBeenCalledWith("Lens");
+    fireEvent.click(screen.getByRole("button", { name: "Mastered" }));
+    fireEvent.click(screen.getByRole("button", { name: /Back to.*Optics/ }));
+    expect(screen.getByRole("button", { name: "Studying", pressed: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Explore next.*#Spectrum/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /#Lens.*Mastered/ })).toBeTruthy();
+    expect(screen.queryByText(/#Geometry/)).toBeNull();
+    expect(storage.getItem).not.toHaveBeenCalled();
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it("keeps edits in vault memory when storage is blocked and opens root evidence", () => {
+    const blocked = () => { throw new Error("blocked"); };
+    vi.stubGlobal("localStorage", { getItem: blocked, setItem: blocked });
+    const memory: TagMapMemory = { selectedId: "optics" };
+    const mount = () => render(<TagKnowledgeMap index={index} theme="dark" memory={memory}
+      learningScope="blocked" onSelectNote={onSelectNote} />);
+    const first = mount();
+    fireEvent.click(screen.getByRole("button", { name: "研究中" }));
+    first.unmount();
+    mount();
+    expect(screen.getByText(/仅本次会话有效/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "研究中", pressed: true })).toBeTruthy();
+    expect(screen.queryByText("安排复习")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "查看关系依据：Optics · Lens" }));
+    expect(screen.getByRole("region", { name: "关系依据" })).toBeTruthy();
+  });
+
   it("traces both kinds of evidence and jumps to the first real reference, even beyond three neighbours", () => {
     const data = buildVaultIndex([
       { path: "A.md", content: "# First\r\n#Wave #Light #Sound #Water #Lens\r\n`[[B]]`\r\n查阅 [[B]] [[B]]" },

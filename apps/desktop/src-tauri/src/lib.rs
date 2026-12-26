@@ -14,6 +14,8 @@ use tauri::{Emitter, Manager, State};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 mod attachment_image;
+mod learning_folder;
+mod quick_capture;
 mod canvas_storage;
 mod codex_bridge;
 mod note_move;
@@ -991,6 +993,14 @@ pub fn run() {
             list_directory_read_only,
             read_file_preview_read_only,
             select_agent_attachments,
+            quick_capture::set_capture_hotkey,
+            quick_capture::start_capture,
+            quick_capture::ocr_pasted_png,
+            learning_folder::choose_learning_folder,
+            learning_folder::scan_learning_folder,
+            learning_folder::learning_video_titles,
+            learning_folder::read_learning_item,
+            learning_folder::clear_learning_folder,
             create_vault_dir,
             create_interlinked_demo_vault,
             create_word_document_on_desktop,

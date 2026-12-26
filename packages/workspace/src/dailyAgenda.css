@@ -1,0 +1,122 @@
+.daily-agenda {
+  --da-ink: #e1dfe6;
+  --da-muted: #a9a7b1;
+  --da-line: #3b393f;
+  --da-hover: #333137;
+  --da-accent: #b59aef;
+  --da-warn: #f3a391;
+  --da-check: #77c6ac;
+  color-scheme: dark;
+  color: var(--da-ink);
+  container-type: inline-size;
+  flex: 1;
+  font-size: 14px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.obsidian-shell.theme-light .daily-agenda {
+  --da-ink: #34313a;
+  --da-muted: #686570;
+  --da-line: #dcdbe2;
+  --da-hover: #eeeaf5;
+  --da-accent: #7351af;
+  --da-warn: #a73b26;
+  --da-check: #187454;
+  color-scheme: light;
+}
+.da-inner {
+  max-width: 780px;
+  margin: auto;
+  padding: 22px 24px 48px;
+}
+.daily-agenda :is(header, h2, h3, small, p, time, button),
+.da-nav, .da-form, .da-row, .da-description, .da-source, .da-undo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.daily-agenda :is(header, h3) {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.daily-agenda h2 { font-size: 17px; margin: 0; }
+.daily-agenda h2 svg, .daily-agenda .da-undo button:first-of-type { color: var(--da-accent); }
+.daily-agenda h3 { font-size: 14px; margin: 22px 0 6px; }
+.daily-agenda :is(small, time, b) {
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--da-muted);
+}
+.daily-agenda button {
+  background: transparent;
+  color: var(--da-muted);
+  cursor: pointer;
+  border: none;
+  padding: 0 6px;
+  height: 30px;
+  min-width: 30px;
+  flex: none;
+  border-radius: 5px;
+  justify-content: center;
+  font-size: 13px;
+}
+.daily-agenda button:hover:not(:disabled), .daily-agenda .da-today[aria-pressed=true] {
+  color: var(--da-accent);
+  background: var(--da-hover);
+}
+.daily-agenda button:disabled { cursor: default; opacity: .5; }
+.daily-agenda :is(button, input, summary):focus-visible { outline: 2px solid var(--da-accent); outline-offset: 1px; }
+.da-nav { margin: 18px 0 12px; flex-wrap: wrap; gap: 3px; }
+.daily-agenda .da-today { margin-left: auto; padding: 0 10px; }
+.daily-agenda input {
+  font: inherit;
+  font-size: 13px;
+  color: var(--da-ink);
+  background: transparent;
+  border: 1px solid var(--da-line);
+  border-radius: 5px;
+  height: 32px;
+  padding: 0 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+.da-form { flex-wrap: wrap; padding: 6px 0; }
+.da-form input[type=text] { flex: 1 1 160px; }
+.da-form input[type=time] { width: 126px; }
+.daily-agenda .da-primary {
+  background: var(--da-accent);
+  color: #20172e;
+  height: 32px;
+  width: 32px;
+}
+.theme-light .daily-agenda .da-primary { color: white; }
+.da-source, .da-undo { color: var(--da-muted); font-size: 13px; min-width: 0; flex-basis: 100%; }
+.da-source span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.da-undo { border-bottom: 1px solid var(--da-line); padding: 6px 0; flex-wrap: wrap; }
+.da-undo button:first-of-type { margin-left: auto; }
+.daily-agenda ul { list-style: none; margin: 0; padding: 0; }
+.daily-agenda p { justify-content: center; color: var(--da-muted); margin: 0; padding: 28px 0; }
+.da-row { padding: 6px 0; gap: 2px; }
+.da-row + li { border-top: 1px solid var(--da-line); }
+.da-description { flex: 1; min-width: 0; flex-wrap: wrap; gap: 4px 9px; }
+.da-description span { flex: 1 1 100px; overflow-wrap: anywhere; line-height: 1.5; }
+.daily-agenda .da-jump { padding: 0; height: 24px; font-size: 12px; color: var(--da-accent); flex-shrink: 1; }
+.da-done span { text-decoration: line-through; color: var(--da-muted); }
+.daily-agenda .da-done > button:first-child { color: var(--da-check); }
+.daily-agenda details { margin-top: 14px; border-top: 1px solid var(--da-line); }
+.daily-agenda summary { padding: 12px 0 4px; cursor: pointer; font-weight: 600; font-size: 13px; }
+.daily-agenda summary b { margin-left: 5px; }
+.daily-agenda .da-warning, .daily-agenda .da-overdue .da-jump { color: var(--da-warn); }
+
+@container (max-width: 500px) {
+  .da-inner { padding: 14px 10px 32px; }
+  .da-form input[type=text] { flex-basis: 100%; }
+  .da-form input[type=time] { flex: 1 1 110px; }
+  .da-description { flex-direction: column; align-items: start; }
+  .da-description span { flex: none; max-width: 100%; }
+  .daily-agenda .da-jump { height: auto; white-space: normal; text-align: left; }
+}

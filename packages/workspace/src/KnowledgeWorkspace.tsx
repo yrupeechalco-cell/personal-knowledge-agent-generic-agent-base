@@ -59,6 +59,8 @@ import {
   ArrowUp,
   BookOpen,
   Bot,
+  CalendarCheck,
+  Inbox,
   Command,
   CheckCircle2,
   ChevronLeft,
@@ -110,6 +112,9 @@ import { MoveReview } from "./MoveReview";
 import { ScanReport } from "./ScanReport";
 import { WorkspaceLauncher, type WorkspaceLauncherMode, type WorkspaceLauncherSelectionOptions } from "./WorkspaceLauncher";
 import { BasesView } from "./BasesView";
+import { DailyAgenda } from "./DailyAgenda";
+import { LearningInbox, type LearningBridge } from "./LearningInbox";
+import type { SavedCenterMode } from "./workspaceLayoutsModel";
 import { checkDeleteReview, deletionSnapshot } from "./deleteReview";
 import { agentMutationApprovalFor, reportedUsage, requestedTarget, restoreTarget } from "./agentRequestModel";
 import {
@@ -199,7 +204,7 @@ const TOOL_LABELS: Record<string, string> = {
 const TRASH_TAB_ID = "vault-trash";
 const BASES_TAB_ID = "vault-bases";
 
-type CenterMode = "graph" | "canvas" | "edit" | "explorer" | "trash" | "bases" | "slides";
+type CenterMode = SavedCenterMode;
 type GraphPerspective = "knowledge" | "files" | "impact";
 type EditorMode = "edit" | "preview";
 type SourceKind = "empty" | "browser-directory" | "desktop" | "structure" | "github-public";
@@ -361,6 +366,7 @@ export interface CodexConnectionStatus {
 }
 
 export interface KnowledgeWorkspaceAdapter {
+  learning?: LearningBridge;
   canOpenVault: boolean;
   windowControls?: {
     close(): Promise<void> | void;
@@ -637,6 +643,14 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sourceRevision = useRef(0);
   const [loadedSourceId, setLoadedSourceId] = useState(0);
+  const [review, setReview] = useState<{ id: number; text: string; path?: string }>();
+  function planReview(tag: string) {
+    setReview({ id: Date.now(), text: t("复习：{tag}", { tag }) });
+    openLearningTab("agenda");
+  }
+  const inboxPending = useRef(false);
+  const [inboxCount, setInboxCount] = useState(0);
+  const learningScope = JSON.stringify([sourceKind, sourceName]);
   const notePositions = useMemo(() => new Map<string, NotePosition>(), [loadedSourceId]);
   useEffect(() => {
     const open = new Set(workspaceTabs.map((tab) => tab.path));
@@ -1126,7 +1140,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
       try {
         // Never use the close flow's discard confirmation for an installer.
         await flushWorkspace();
-        return !hasPendingDrafts();
+        return !hasPendingDrafts() && !inboxPending.current;
       } catch (error) {
         setStatus(t("保存失败") + ": " + errorMessage(error));
         return false;
@@ -1152,7 +1166,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     }
 
     function warnOnExit(event: BeforeUnloadEvent) {
-      if (!hasPendingDrafts()) return;
+      if (!hasPendingDrafts() && !inboxPending.current) return;
       event.preventDefault();
       event.returnValue = true;
     }
@@ -1807,6 +1821,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   }, [adapter, sourceKind, sourceName, loadedSourceId]);
 
   function applyLoadedVault(vault: LoadedVault, nextStatus?: string, options?: { preserveAgentSessions?: boolean }) {
+    setReview(undefined);
     setLoadedSourceId(++sourceRevision.current);
     setSnapshotOnly(Boolean(vault.snapshotOnly));
     setCanvasLoadState("loading");
@@ -3082,6 +3097,10 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
       case "bases":
         openBasesTab();
         break;
+      case "agenda":
+      case "inbox":
+        openLearningTab(commandId);
+        break;
       case "slides":
         openSlidesTab();
         break;
@@ -3365,6 +3384,10 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     }
     setGraphPerspective(layout.graphPerspective);
     switch (layout.centerMode) {
+      case "agenda":
+      case "inbox":
+        openLearningTab(layout.centerMode);
+        break;
       case "canvas":
         openCanvasTab();
         break;
@@ -3499,6 +3522,29 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
     );
     setActiveTabId(EXPLORER_TAB_ID);
     setCenterMode("explorer");
+  }
+
+  function openLearningTab(mode: "inbox" | "agenda") {
+    setStorageOpen(false);
+    setDrawer(null);
+    const id = "learning-" + mode;
+    setWorkspaceTabs(current => current.some(tab => tab.id === id) ? current : [...current, { id, mode }]);
+    setActiveTabId(id);
+    setCenterMode(mode);
+  }
+
+  function archiveLearningNote(path: string, content: string) {
+    if (isReadOnlyContent || sourceKind === "empty" || switchingRef.current || movingRef.current ||
+        scanErrorRef.current || sourceRevision.current !== loadedSourceId ||
+        !isVaultRelativeNotePath(path) || excluded(path) || buildSafetyManifest([path]).excluded.length) {
+      throw new Error(t("安全规则阻止写回") + ": " + path);
+    }
+    if ([filesRef.current, baseRef.current].some(group => group.some(file => file.path.toLowerCase() === path.toLowerCase()))) {
+      throw new Error(t("该位置已有同名笔记，请修改标题或目录。"));
+    }
+    createNamedNote(path, content);
+    setNoteFilter("");
+    setEditorMode("preview");
   }
 
   function openBasesTab() {
@@ -3715,6 +3761,7 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
   async function prepareToClose() {
     if (!beginSourceChange()) return false;
     try {
+      if (inboxPending.current && !window.confirm(t("收集箱中有未归档的内容，确认丢弃并离开？"))) return false;
       await prepareToLeave();
       return true;
     } catch (error) {
@@ -4235,6 +4282,8 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
                   ? <GitBranch size={13} />
                   : tab.mode === "canvas"
                     ? <PanelsTopLeft size={13} />
+                  : tab.mode === "agenda" ? <CalendarCheck size={13} />
+                  : tab.mode === "inbox" ? <Inbox size={13} />
                     : tab.mode === "explorer"
                       ? <HardDrive size={13} />
                       : tab.mode === "bases"
@@ -4422,6 +4471,12 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
         </IconButton>
         <IconButton active={centerMode === "graph"} label={t("关系图谱")} onClick={openGraphTab}>
           <Network />
+        </IconButton>
+        <IconButton active={centerMode === "inbox"} label={t("资料收集箱")} onClick={() => openLearningTab("inbox")}>
+          <><Inbox />{inboxCount > 0 && <span className="inbox-indicator">{inboxCount > 99 ? "99+" : inboxCount}</span>}</>
+        </IconButton>
+        <IconButton active={centerMode === "agenda"} label={t("每日待办")} onClick={() => openLearningTab("agenda")}>
+          <CalendarCheck />
         </IconButton>
         <IconButton active={centerMode === "canvas"} label={t("知识画布")} onClick={openCanvasTab}>
           <PanelsTopLeft />
@@ -4708,8 +4763,8 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
             </IconButton>
           </div>
           <div className="breadcrumb">
-            <span>{centerMode === "canvas" ? runtime(sourceName) : (centerMode === "edit" || centerMode === "slides") && currentNote ? currentPath.split("/").slice(0, -1).join(" / ") || t("笔记") : sourceKind === "empty" ? t("开始") : centerMode === "explorer" || centerMode === "trash" || centerMode === "bases" ? runtime(sourceName) : t("关系图谱")}</span>
-            <strong>{centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "impact" ? t("文章作用") : graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? trashLabel : leafName(currentPath)}</strong>
+            <span>{centerMode === "inbox" || centerMode === "agenda" ? runtime(sourceName) : centerMode === "canvas" ? runtime(sourceName) : (centerMode === "edit" || centerMode === "slides") && currentNote ? currentPath.split("/").slice(0, -1).join(" / ") || t("笔记") : sourceKind === "empty" ? t("开始") : centerMode === "explorer" || centerMode === "trash" || centerMode === "bases" ? runtime(sourceName) : t("关系图谱")}</span>
+            <strong>{centerMode === "inbox" ? t("资料收集箱") : centerMode === "agenda" ? t("每日待办") : centerMode === "canvas" ? t("知识画布") : centerMode === "edit" && currentNote ? leafName(currentPath) : centerMode === "slides" && currentNote ? t("幻灯片") : sourceKind === "empty" ? t("未连接知识库") : centerMode === "graph" ? (graphPerspective === "impact" ? t("文章作用") : graphPerspective === "knowledge" ? t("标签知识图谱") : t("文件关系图谱")) : centerMode === "explorer" ? (isReadOnlyStructure ? t("只读文件浏览") : t("资源查询")) : centerMode === "bases" ? t("属性数据库") : centerMode === "trash" ? trashLabel : leafName(currentPath)}</strong>
           </div>
         </header>
         <div className="status-line">
@@ -4737,7 +4792,27 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
             </div>
           )}
         </div>
-        {centerMode === "canvas" ? (
+        <LearningInbox
+          active={centerMode === "inbox"}
+          adapter={adapter}
+          model={modelSettings.model}
+          configured={modelSettings.deepSeekApiKeyConfigured}
+          onConfigure={() => openAppSettings("agent")}
+          onActivate={() => openLearningTab("inbox")}
+          onReview={planReview}
+          onConnect={() => setStorageOpen(true)}
+          onPending={(pending, count) => {
+            inboxPending.current = pending;
+            setInboxCount(count);
+          }}
+          onArchive={archiveLearningNote}
+          target={isReadOnlyContent || sourceKind === "empty" ? null : sourceName}
+          desktop={sourceKind === "desktop"}
+        />
+        {centerMode === "inbox" ? null : centerMode === "agenda" ? (
+          <DailyAgenda scope={learningScope} suggestion={review} onSuggestionUsed={() => setReview(undefined)}
+            onOpenNote={(path) => { if (index.noteByPath.has(path.toLowerCase())) openNoteTab(path); }} />
+        ) : centerMode === "canvas" ? (
           <KnowledgeCanvas
             key={canvasEpoch}
             document={canvasDocument}
@@ -4794,7 +4869,9 @@ export function KnowledgeWorkspace({ adapter, updateGuard }: {
               <ArticleImpact index={index} path={impactPath || currentPath} onFocusPath={setImpactPath} onCitation={openCitation} />
             ) : graphPerspective === "knowledge" ? (
               <Suspense fallback={<div className="knowledge-empty"><strong>{t("正在构建标签知识图谱")}</strong></div>}>
-                <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} onCitation={openCitation} theme={appTheme} />
+                <TagKnowledgeMap key={loadedSourceId} memory={tagMapMemory} index={index} onSelectNote={selectNote} onCitation={openCitation} theme={appTheme}
+                  learningScope={learningScope}
+                  onPlanTag={planReview} />
               </Suspense>
             ) : (
               <StarGraph
@@ -6052,6 +6129,8 @@ function tabIdForPath(path: string): string {
 }
 
 function tabTitle(tab: WorkspaceTab, index: ReturnType<typeof buildVaultIndex>): string {
+  if (tab.mode === "inbox") return "资料收集箱";
+  if (tab.mode === "agenda") return "每日待办";
   if (tab.mode === "graph") return "关系图谱";
   if (tab.mode === "canvas") return "知识画布";
   if (tab.mode === "bases") return "属性数据库";
@@ -6391,7 +6470,7 @@ export function shouldShowWorkspaceEmptyState(
   centerMode: CenterMode,
   hasCurrentNote: boolean
 ): boolean {
-  return sourceKind === "empty" && centerMode !== "canvas" && !hasCurrentNote;
+  return sourceKind === "empty" && centerMode !== "canvas" && centerMode !== "agenda" && centerMode !== "inbox" && !hasCurrentNote;
 }
 
 function workspaceCommandItems(
@@ -6559,6 +6638,14 @@ function workspaceCommandItems(
       label: t("打开知识画布"),
       detail: t("在自由画布中连接文本、笔记和分组"),
       keywords: ["canvas", "board", "画布"]
+    },
+    {
+      id: "inbox", kind: "command", label: t("资料收集箱"), detail: t("整理摘录、字幕与收藏"),
+      keywords: ["inbox", "capture", "微信", "截图", "B站", "字幕", "归档", "收藏"]
+    },
+    {
+      id: "agenda", kind: "command", label: t("每日待办"), detail: t("安排学习与复习时间"),
+      keywords: ["agenda", "schedule", "tasks", "代办", "计划", "日程", "复习"]
     },
     {
       id: "bases",

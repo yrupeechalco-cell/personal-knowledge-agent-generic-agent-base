@@ -73,6 +73,17 @@ export function createDesktopWorkspaceAdapter(): KnowledgeWorkspaceAdapter {
 
   return {
     canOpenVault: true,
+    learning: {
+      choose: () => invoke("choose_learning_folder"),
+      scan: () => invoke("scan_learning_folder"),
+      videoTitles: () => invoke("learning_video_titles"),
+      read: ({ path, modifiedMs }) => invoke("read_learning_item", { path, modifiedMs }),
+      clear: () => invoke("clear_learning_folder"),
+      start: () => invoke("start_capture"),
+      ocr: (bytes) => invoke("ocr_pasted_png", { bytes: Array.from(bytes) }),
+      setHotkey: (enabled) => invoke("set_capture_hotkey", { enabled }),
+      subscribe: (handler) => listen<Parameters<typeof handler>[0]>("learning-capture", event => handler(event.payload))
+    },
     windowControls: {
       close: () => getCurrentWindow().close(),
       onCloseRequested: (prepare) => getCurrentWindow().onCloseRequested(async (event) => {

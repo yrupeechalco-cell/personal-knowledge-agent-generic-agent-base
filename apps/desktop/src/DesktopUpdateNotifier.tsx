@@ -18,6 +18,7 @@ const AUTO_CHECK_STORAGE_KEY = "knowledge-agent:auto-update-check";
 const OPEN_UPDATE_SETTINGS_EVENT = "knowledge-agent:open-update-settings";
 const UPDATE_PUBLISHER = "yrupeechalco-cell";
 const previewCommit = (import.meta as ImportMeta & { env: Record<string, string> }).env.VITE_PREVIEW_COMMIT;
+const isPreview = /^[a-f0-9]{7,12}$/i.test(previewCommit ?? "");
 
 function release(update: Update | null) {
   void update?.close?.().catch(() => undefined);
@@ -157,7 +158,7 @@ export function DesktopUpdateNotifier({ prepareWorkspace }: { prepareWorkspace?:
   }, [t]);
 
   useEffect(() => {
-    if (!isTauri() || !autoCheckEnabled) return;
+    if (isPreview || !isTauri() || !autoCheckEnabled) return;
     const startupTimer = window.setTimeout(() => void runCheck(true), 2_000);
     const interval = window.setInterval(() => void runCheck(true), CHECK_INTERVAL_MS);
     return () => {
@@ -199,7 +200,7 @@ export function DesktopUpdateNotifier({ prepareWorkspace }: { prepareWorkspace?:
   }, [t, prepareWorkspace]);
 
   if (state.status === "idle") return null;
-  const versionLabel = /^[a-f0-9]{7,12}$/i.test(previewCommit ?? "")
+  const versionLabel = isPreview
     ? currentVersion + " · " + t("预览构建 {commit}", { commit: previewCommit })
     : currentVersion;
   const update = state.status === "available" || state.status === "downloading"
@@ -259,7 +260,10 @@ export function DesktopUpdateNotifier({ prepareWorkspace }: { prepareWorkspace?:
             </>
           )}
           {state.status === "error" && <p>{state.message}</p>}
-          {state.status === "settings" && (
+          {state.status === "settings" && isPreview && (
+            <p>{versionLabel}<br/>{locale === "en" ? "This preview is separate from stable updates." : "预览版独立运行，不接收正式版自动更新。"}</p>
+          )}
+          {state.status === "settings" && !isPreview && (
             <>
               <p>{t("控制启动时自动检查，并核对当前版本、发布者与安装前签名验证方式。")}</p>
               <UpdateTrustDetails currentVersion={versionLabel} targetVersion="—" t={t} verified={false} />
@@ -318,9 +322,9 @@ export function DesktopUpdateNotifier({ prepareWorkspace }: { prepareWorkspace?:
               <button className="desktop-update-secondary" onClick={dismiss} type="button">
                 {t("关闭")}
               </button>
-              <button className="desktop-update-primary" onClick={() => void runCheck(false)} type="button">
+              {!isPreview && <button className="desktop-update-primary" onClick={() => void runCheck(false)} type="button">
                 <RefreshCw size={16} />{t("立即检查")}
-              </button>
+              </button>}
             </>
           )}
         </div>
