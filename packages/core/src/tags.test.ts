@@ -1,9 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
 import { parseNote } from "./parser";
-import { buildNoteTagCloud, setNoteTags, suggestLocalTags } from "./tags";
+import { buildNoteTagCloud, reviewTagCandidates, setNoteTags, suggestLocalTags } from "./tags";
 
 describe("tag cloud", () => {
   const parse = (content: string) => parseNote({ path: "sample.md", content });
+
+  it("reviews distinct new tags in extraction order within the remaining granularity budget", () => {
+    const note = parse("---\ntags: [Keep, 研究/光学]\n---\n# Prism\nKeep Prism 迭代算法 实验数据 GitHub");
+    const candidates = [" #keep", "##研究/光学", "#Prism", "prism", "迭代算法", "实验数据", "GitHub"];
+    expect(reviewTagCandidates(note, candidates, 1)).toEqual([
+      { name: "Prism", kind: "concept", source: "title", excerpt: "Prism" },
+      { name: "迭代算法", kind: "method", source: "body", excerpt: "Keep Prism 迭代算法 实验数据 GitHub" },
+      { name: "实验数据", kind: "evidence", source: "body", excerpt: "Keep Prism 迭代算法 实验数据 GitHub" }
+    ]);
+    expect(reviewTagCandidates(note, candidates, 5).at(-1)).toMatchObject({ name: "GitHub", kind: "entity" });
+    expect(note.tags).toEqual(["Keep", "研究/光学"]);
+  });
+
+  it("shows only bounded prose evidence, not metadata, links' URLs, code or partial words", () => {
+    const note = parse([
+      "---", "source: Hidden", "---", "`Particle scattering` <!-- Private -->",
+      "粒子Particle   scattering。 " + "长".repeat(500) + "折射现象", "https://example.org/Private"
+    ].join("\r\n"));
+    const matches = reviewTagCandidates(note, ["Hidden", "art", "Private", "particle scattering", "折射"], 3);
+    expect(matches.map((item) => item.name)).toEqual(["particle scattering", "折射"]);
+    expect(matches[0].excerpt).toContain("粒子Particle scattering。");
+    expect(matches[1].excerpt).toContain("折射现象");
+    for (const { excerpt } of matches) expect(excerpt.length).toBeLessThan(120);
+  });
 
   it("reserves space for every manual tag before limiting frequent terms", () => {
     const body = "Prism Vector Quartz Orbit Tensor Kernel ".repeat(12);

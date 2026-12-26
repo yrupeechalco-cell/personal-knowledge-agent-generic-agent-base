@@ -69,6 +69,12 @@ describe("tag extraction", () => {
     expect(parseExtractedTags(response, source, 5)).toEqual(["particle scattering", "粒子"]);
   });
 
+  it("does not manufacture evidence by joining a wiki alias to its target or words across code", () => {
+    const source = parseNote({ path: "sample.md", content: "[[Prism|Crystal]]\nVector `x` Space" });
+    const response = JSON.stringify({ tags: ["Crystal Prism", "Vector Space", "Crystal", "Prism"] });
+    expect(parseExtractedTags(response, source, 3)).toEqual(["Crystal", "Prism"]);
+  });
+
   it("skips malformed siblings without replacing a valid response with local suggestions", () => {
     const source = parseNote({ path: "sample.md", content: "折射 折射 Prism Prism" });
     const response = JSON.stringify({ tags: [null, { name: 123 }, { label: "#Prism" }, "PRISM"] });

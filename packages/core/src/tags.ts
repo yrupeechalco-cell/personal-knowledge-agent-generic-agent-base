@@ -1,4 +1,6 @@
-import { filterBodyTags, normalizeTagKey, TAG_KEYS, textForTagCloud, uniqueTags } from "./parserTags";
+import {
+  filterBodyTags, markdownTokenPattern, maskMarkdownCode, normalizeTagKey, TAG_KEYS, textForTagCloud, uniqueTags
+} from "./parserTags";
 import { parseFrontmatter } from "./propertiesFrontmatter";
 import type { ParsedNote } from "./types";
 
@@ -13,6 +15,13 @@ export interface TagCloudItem {
   weight: number;
   occurrences: number;
   existing: boolean;
+}
+
+export interface TagCandidate {
+  name: string;
+  kind: KnowledgeTagKind;
+  source: "title" | "body";
+  excerpt: string;
 }
 
 const TARGET_COUNTS: Record<TagGranularity, number> = { 1: 5, 2: 9, 3: 14, 4: 22, 5: 32 };
@@ -96,31 +105,60 @@ export function classifyKnowledgeTag(tag: string): KnowledgeTagKind {
 
 function tagSource(content: string): string {
   return textForTagCloud(content)
-    .replace(/!?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, "$2 $1")
-    .replace(/https?:\/\/\S+/g, " ");
+    .replace(/!?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, "\n$2\n$1\n")
+    .replace(/https?:\/\/\S+/g, "\n");
 }
 
 export function supportedTagCandidates(note: ParsedNote, candidates: string[]): string[] {
-  if (!candidates.length) return [];
-  const body = parseFrontmatter(note.content).body;
-  const source = [tagSource(note.title), tagSource(body)].join("\n").toLowerCase().replace(/[ \t]+/g, " ");
-  return candidates.filter((tag) => {
-    const key = normalizeTagKey(tag).replace(/[ \t]+/g, " ");
-    return !STOP_WORDS.has(key) && /\p{L}/u.test(key) && containsLabel(source, key);
-  });
+  return Array.from(matchingTags(note, candidates), (item) => item.name);
+}
+
+export function reviewTagCandidates(note: ParsedNote, candidates: string[], granularity: TagGranularity): TagCandidate[] {
+  const existing = new Set(note.tags.map(normalizeTagKey));
+  const available = tagTargetCount(granularity, note.content.length) - existing.size;
+  if (available <= 0) return [];
+  const additions = uniqueTags(candidates).filter((tag) => !existing.has(normalizeTagKey(tag)));
+  const result: TagCandidate[] = [];
+  for (const item of matchingTags(note, additions)) {
+    result.push(item);
+    if (result.length === available) break;
+  }
+  return result;
+}
+
+// Keep removed literals and separate link fields from becoming evidence for a phrase.
+const LITERALS = markdownTokenPattern();
+function evidenceText(content: string): string {
+  return tagSource(maskMarkdownCode(content).replace(LITERALS, "\n")).replace(/[ \t]+/g, " ");
+}
+
+function* matchingTags(note: ParsedNote, candidates: string[]): Iterable<TagCandidate> {
+  if (!candidates.length) return;
+  const title = evidenceText(note.title);
+  const text = title + "\n" + evidenceText(parseFrontmatter(note.content).body);
+  const source = text.toLowerCase();
+  for (const name of candidates) {
+    const key = normalizeTagKey(name);
+    if (STOP_WORDS.has(key) || !/\p{L}/u.test(key)) continue;
+    const index = labelIndex(source, key);
+    if (index < 0) continue;
+    const start = Math.max(index - 40, text.lastIndexOf("\n", index) + 1);
+    const excerpt = text.slice(start, index + key.length + 40).split(/[\r\n]/, 1)[0].trim();
+    yield { name, kind: classifyKnowledgeTag(name), source: index < title.length ? "title" : "body", excerpt };
+  }
 }
 
 // Latin words need boundaries, but a Chinese label can be embedded in a continuous sentence.
-function containsLabel(source: string, key: string): boolean {
+function labelIndex(source: string, key: string): number {
   const word = /[\p{Script=Latin}\p{N}]/u;
   const checkStart = word.test(key.charAt(0));
   const checkEnd = word.test(key.charAt(key.length - 1));
   for (let i = source.indexOf(key); i >= 0; i = source.indexOf(key, i + 1)) {
     if (checkStart && word.test(source.charAt(i - 1))) continue;
     if (checkEnd && word.test(source.charAt(i + key.length))) continue;
-    return true;
+    return i;
   }
-  return false;
+  return -1;
 }
 
 function* extractTerms(content: string): Iterable<string> {

@@ -1,17 +1,24 @@
 import {
   buildNoteTagCloud,
+  reviewTagCandidates,
   tagTargetCount,
   type KnowledgeTagKind,
   type ParsedNote,
+  type TagCandidate,
   type TagGranularity
 } from "@knowledge-agent/core";
 import { Check, PencilLine, Plus, Sparkles, Tags, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocalization } from "./localization";
 
 export interface TagSuggestions {
   tags: string[];
   source: "model" | "local" | "fallback";
+}
+
+interface TagReview {
+  candidates: TagCandidate[];
+  source: TagSuggestions["source"];
 }
 
 export interface NoteTagCloudProps {
@@ -41,8 +48,8 @@ const TAG_KIND_FILTERS: Array<{ id: "all" | KnowledgeTagKind; label: string }> =
 export function NoteTagCloud({ note, readOnly = false, extracting = false, onExtract, onTagsChange }: NoteTagCloudProps) {
   const { runtime, t } = useLocalization();
   const [granularity, setGranularity] = useState<TagGranularity>(3);
-  const [review, setReview] = useState<(TagSuggestions & { content: string; selected: string[] }) | undefined>();
-  const suggestions = review?.content === note.content && !readOnly ? review : undefined;
+  const [review, setReview] = useState<TagReview>();
+  const request = useRef(0);
   const [editing, setEditing] = useState(false);
   const [draftTag, setDraftTag] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | KnowledgeTagKind>("all");
@@ -53,13 +60,28 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
   const filtered = cloud.filter((item) => kindFilter === "all" || item.kind === kindFilter);
   const visible = editing ? filtered : filtered.slice(0, visibleLimit);
 
+  useLayoutEffect(() => {
+    request.current++;
+    setReview(undefined);
+    if (readOnly) {
+      setEditing(false);
+      setRenaming(null);
+      setDraftTag("");
+    }
+  }, [note.path, note.content, granularity, readOnly]);
+
   async function requestSuggestions() {
+    const id = ++request.current;
     setReview(undefined);
     const result = await onExtract?.(granularity);
-    if (result?.tags.length) setReview({ ...result, content: note.content, selected: result.tags });
+    if (id !== request.current || !result?.tags.length) return;
+    const candidates = reviewTagCandidates(note, result.tags, granularity);
+    if (candidates.length) setReview({ source: result.source, candidates });
   }
 
   function commitTags(tags: string[]) {
+    if (readOnly) return;
+    request.current++;
     setReview(undefined);
     onTagsChange?.(tags);
   }
@@ -104,10 +126,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
             max="5"
             min="1"
             disabled={extracting}
-            onChange={(event) => {
-              setReview(undefined);
-              setGranularity(Number(event.target.value) as TagGranularity);
-            }}
+            onChange={(event) => setGranularity(Number(event.target.value) as TagGranularity)}
             step="1"
             type="range"
             value={granularity}
@@ -143,40 +162,12 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
         </div>
       </header>
 
-      {suggestions && (
-        <section className="tag-suggestions" aria-label={t("候选标签")}>
-          <header>
-            <strong>{t("候选标签")}</strong>
-            <span>{suggestions.source === "model" ? t("模型提取") : t("本地提取")}</span>
-          </header>
-          <div>
-            {suggestions.tags.map((tag) => (
-              <label key={tag}>
-                <input
-                  type="checkbox"
-                  checked={suggestions.selected.includes(tag)}
-                  onChange={(event) => {
-                    const selected = event.target.checked
-                      ? [...suggestions.selected, tag]
-                      : suggestions.selected.filter((value) => value !== tag);
-                    setReview({ ...suggestions, selected });
-                  }}
-                />
-                {tag}
-              </label>
-            ))}
-          </div>
-          <footer>
-            <button type="button" onClick={() => setReview(undefined)}>{t("放弃候选")}</button>
-            <button
-              type="button"
-              disabled={!suggestions.selected.length}
-              onClick={() => commitTags([...note.tags, ...suggestions.selected])}
-            >
-              {t("加入 {count} 个标签", { count: suggestions.selected.length })}
-            </button>
-          </footer>
-        </section>
+      {review && !readOnly && (
+        <CandidateReview
+          review={review}
+          onDiscard={() => setReview(undefined)}
+          onAdd={onTagsChange && ((tags) => commitTags([...note.tags, ...tags]))}
+        />
       )}
 
       <div className="tag-kind-filters" aria-label={t("标签类型筛选")}>
@@ -226,7 +217,7 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
             </span>
           );
         })}
-        {cloud.length === 0 && !editing && !suggestions ? <span className="tag-cloud-empty">{t("尚无标签，使用 Agent 拆解或手动添加。")}</span> : null}
+        {cloud.length === 0 && !editing && !review ? <span className="tag-cloud-empty">{t("尚无标签，使用 Agent 拆解或手动添加。")}</span> : null}
         {cloud.length > 0 && visible.length === 0 && !editing ? <span className="tag-cloud-empty">{t("当前类型下没有标签。")}</span> : null}
         {editing ? (
           <span className="tag-cloud-add">
@@ -243,6 +234,90 @@ export function NoteTagCloud({ note, readOnly = false, extracting = false, onExt
           </span>
         ) : null}
       </div>
+    </section>
+  );
+}
+
+function CandidateReview({ review: { candidates, source }, onDiscard, onAdd }: {
+  review: TagReview;
+  onDiscard(): void;
+  onAdd?(tags: string[]): void;
+}) {
+  const { locale, t } = useLocalization();
+  const [showSources, setShowSources] = useState(false);
+  const [selected, setSelected] = useState(() => new Set(candidates.map((item) => item.name)));
+  const chosen = candidates.filter((item) => selected.has(item.name));
+
+  function select(items: TagCandidate[], checked: boolean) {
+    const next = new Set(selected);
+    for (const { name } of items) {
+      if (checked) next.add(name);
+      else next.delete(name);
+    }
+    setSelected(next);
+  }
+
+  function groupCheckbox(label: string, items: TagCandidate[]) {
+    const count = items.filter((item) => selected.has(item.name)).length;
+    return (
+      <label>
+        <input
+          type="checkbox"
+          aria-label={label}
+          checked={count === items.length}
+          ref={(input) => { if (input) input.indeterminate = count > 0 && count < items.length; }}
+          onChange={(event) => select(items, event.target.checked)}
+        />
+        <strong>{label} {count}/{items.length}</strong>
+      </label>
+    );
+  }
+
+  return (
+    <section className="tag-suggestions" aria-label={t("候选标签")}>
+      <header>
+        <strong>{t("候选标签")}</strong>
+        <span>{source === "model" ? t("模型提取") : t("本地提取")}</span>
+        <label>
+          <input type="checkbox" checked={showSources} onChange={(event) => setShowSources(event.target.checked)} />
+          {locale === "en" ? "Show sources" : "显示出处"}
+        </label>
+      </header>
+      {TAG_KIND_FILTERS.map(({ id, label }) => {
+        const items = candidates.filter((item) => item.kind === id);
+        if (!items.length) return null;
+        return (
+          <div key={id}>
+            {groupCheckbox(t(label), items)}
+            {items.map((item) => {
+              const origin = item.source === "title" ? t("标题") : locale === "en" ? "Body" : "正文";
+              const evidence = `${origin}: ${item.excerpt}`;
+              return (
+                <label key={item.name} title={evidence} style={showSources ? { flexBasis: "100%" } : undefined}>
+                  <input
+                    type="checkbox"
+                    aria-label={item.name}
+                    aria-description={evidence}
+                    checked={selected.has(item.name)}
+                    onChange={(event) => select([item], event.target.checked)}
+                  />
+                  <span>
+                    {item.name}
+                    {showSources && <small style={{ display: "block" }}>{evidence}</small>}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        );
+      })}
+      <footer>
+        {groupCheckbox(locale === "en" ? "Select all" : "全选", candidates)}
+        <button type="button" onClick={onDiscard}>{t("放弃候选")}</button>
+        <button type="button" disabled={!onAdd || !chosen.length} onClick={() => onAdd?.(chosen.map((item) => item.name))}>
+          {t("加入 {count} 个标签", { count: chosen.length })}
+        </button>
+      </footer>
     </section>
   );
 }
