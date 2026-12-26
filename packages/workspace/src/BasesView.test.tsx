@@ -6,7 +6,7 @@ import { LanguageProvider } from "@knowledge-agent/ui";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BasesView, type BasesViewProps } from "./BasesView";
-import { baseViewStorageKey } from "./basesModel";
+import { DEFAULT_BASE_VIEW_SETTINGS, baseViewStorageKey, savedBaseViewsStorageKey } from "./basesModel";
 
 afterEach(() => {
   cleanup();
@@ -46,6 +46,10 @@ function headers() {
 
 function select(name: string, value: string) {
   fireEvent.change(screen.getByRole("combobox", { name }), { target: { value } });
+}
+
+function nameView(value: string) {
+  fireEvent.change(screen.getByRole("textbox", { name: "视图名称" }), { target: { value } });
 }
 
 describe("BasesView", () => {
@@ -180,5 +184,165 @@ describe("BasesView", () => {
     select("标签", "map");
     rerender(<BasesView {...view} notes={[...notes, parseNote({ path: "X.md", content: "---\nx: 1\n---\n# X" })]} />);
     expect(screen.getByText("2 / 4 篇笔记")).toBeTruthy();
+  });
+
+  it("saves independent views per vault and restores the whole selection after an empty load", () => {
+    const view = props();
+    const { rerender } = render(<BasesView {...view} />);
+    select("排序字段", "category");
+    fireEvent.click(button("切换排序方向"));
+    fireEvent.click(button("列"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "来源" }));
+    fireEvent.click(button("列"));
+    select("文档类型", "Paper");
+    select("资料分类", "History");
+    select("标签", "map");
+    select("整理状态", "source");
+    fireEvent.change(screen.getByLabelText("筛选数据库"), { target: { value: "index" } });
+    fireEvent.click(button("视图"));
+    nameView("  待补来源  ");
+    fireEvent.click(button("保存当前视图"));
+    fireEvent.click(button("视图"));
+
+    fireEvent.click(button("清除筛选"));
+    select("排序字段", "title");
+    fireEvent.click(button("切换排序方向"));
+    fireEvent.click(button("列"));
+    fireEvent.click(button("恢复默认列"));
+    fireEvent.click(button("视图"));
+    nameView("全部");
+    fireEvent.click(button("保存当前视图"));
+    const savedKey = savedBaseViewsStorageKey(view.sourceKind, view.sourceName);
+    const saved = window.localStorage.getItem(savedKey);
+    expect(saved).not.toMatch(/Old map|Atlas|\.md|frontmatter|content/);
+    for (const other of [{ sourceKind: "web" }, { sourceName: "Synthetic B" }]) {
+      rerender(<BasesView {...view} {...other} />);
+      fireEvent.click(button("视图"));
+      expect(screen.queryByRole("button", { name: "待补来源" })).toBeNull();
+    }
+    rerender(<BasesView {...view} notes={[]} />);
+    rerender(<BasesView {...view} />);
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("待补来源"));
+    expect(screen.getByDisplayValue("index")).toBeTruthy();
+    expect(screen.getByText("1 / 3 篇笔记")).toBeTruthy();
+    expect(button("Index")).toBeTruthy();
+    expect(headers()).not.toContain("来源");
+    expect(screen.getByRole("columnheader", { name: "资料分类" }).getAttribute("aria-sort")).toBe("descending");
+    for (const [name, value] of [["文档类型", "Paper"], ["资料分类", "History"], ["标签", "map"], ["整理状态", "source"]]) {
+      expect(screen.getByRole<HTMLSelectElement>("combobox", { name }).value).toBe(value);
+    }
+    fireEvent.click(button("清除筛选"));
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("全部"));
+    expect(headers()).toContain("来源");
+    expect(screen.getByRole("columnheader", { name: "标题" }).getAttribute("aria-sort")).toBe("ascending");
+    expect(window.localStorage.getItem(savedKey)).toBe(saved);
+    expect(view.onPropertyChange).not.toHaveBeenCalled();
+  });
+
+  it("rejects blank or duplicate names and confirms deletion without changing the live settings", () => {
+    const view = props();
+    const { unmount } = render(<BasesView {...view} />);
+    select("标签", "index");
+    fireEvent.click(button("视图"));
+    nameView("  ");
+    expect(button("保存当前视图").hasAttribute("disabled")).toBe(true);
+    nameView("Maps");
+    fireEvent.click(button("保存当前视图"));
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("清除筛选"));
+    fireEvent.click(button("视图"));
+    nameView(" maps ");
+    expect(screen.getByRole("alert").textContent).toContain("已存在");
+    expect(button("保存当前视图").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button("Maps"));
+    expect(screen.getByText("1 / 3 篇笔记")).toBeTruthy();
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("删除视图：Maps"));
+    fireEvent.click(button("取消"));
+    fireEvent.click(button("删除视图：Maps"));
+    fireEvent.click(button("确认删除"));
+    unmount();
+    render(<BasesView {...view} />);
+    fireEvent.click(button("视图"));
+    expect(screen.queryByRole("button", { name: "Maps" })).toBeNull();
+    expect(screen.getByText("1 / 3 篇笔记")).toBeTruthy();
+  });
+
+  it("does not overwrite damaged storage or claim success when a write fails", () => {
+    const view = props();
+    const key = savedBaseViewsStorageKey(view.sourceKind, view.sourceName);
+    window.localStorage.setItem(key, "{invalid");
+    render(<BasesView {...view} />);
+    fireEvent.click(button("视图"));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(window.localStorage.getItem(key)).toBe("{invalid");
+    fireEvent.click(button("视图"));
+    window.localStorage.removeItem(key);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+    fireEvent.click(button("视图"));
+    nameView("Maps");
+    fireEvent.click(button("保存当前视图"));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Maps" })).toBeNull();
+    expect(screen.getByDisplayValue("Maps")).toBeTruthy();
+  });
+
+  it("does not replace a view created in another window while naming a new one", () => {
+    const view = props();
+    const key = savedBaseViewsStorageKey(view.sourceKind, view.sourceName);
+    render(<BasesView {...view} />);
+    fireEvent.click(button("视图"));
+    nameView("Maps");
+    const other = JSON.stringify([{ name: "Maps", settings: { ...DEFAULT_BASE_VIEW_SETTINGS, query: "other" } }]);
+    window.localStorage.setItem(key, other);
+    fireEvent.click(button("保存当前视图"));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(window.localStorage.getItem(key)).toBe(other);
+  });
+
+  it("repairs stale options on use without dropping them from other saved views", () => {
+    const view = props();
+    const settings = {
+      ...DEFAULT_BASE_VIEW_SETTINGS, sortKey: "score", visibleProperties: ["score", "summary"],
+      filters: { ...DEFAULT_BASE_VIEW_SETTINGS.filters, tag: "study" }
+    };
+    window.localStorage.setItem(savedBaseViewsStorageKey(view.sourceKind, view.sourceName),
+      JSON.stringify([{ name: "Study", settings }]));
+    const { rerender } = render(<BasesView {...view} />);
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("Study"));
+    expect(headers()).toEqual(["标题", "路径", "标签", "一句话简介"]);
+    expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "排序字段" }).value).toBe("title");
+    expect(screen.getByText("3 / 3 篇笔记")).toBeTruthy();
+    fireEvent.click(button("视图"));
+    nameView("Other");
+    fireEvent.click(button("保存当前视图"));
+    fireEvent.click(button("视图"));
+    const added = parseNote({ path: "New.md", content: "---\nscore: 1\n---\n# New\n#study" });
+    rerender(<BasesView {...view} notes={[...notes, added]} />);
+    fireEvent.click(button("视图"));
+    fireEvent.click(button("Study"));
+    expect(screen.getByRole("columnheader", { name: "score" }).getAttribute("aria-sort")).toBe("ascending");
+    expect(screen.getByText("1 / 4 篇笔记")).toBeTruthy();
+  });
+
+  it("allows local views in English read-only mode and closes the menu with Escape", () => {
+    const view = props();
+    render(<LanguageProvider initialLocale="en"><BasesView {...view} readOnly /></LanguageProvider>);
+    select("Tags", "index");
+    fireEvent.click(button("Views"));
+    const input = screen.getByRole("textbox", { name: "View name" });
+    fireEvent.change(input, { target: { value: "Reading" } });
+    fireEvent.click(button("Save current view"));
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(document.activeElement).toBe(button("Views"));
+    expect(screen.queryByRole("button", { name: "Reading" })).toBeNull();
+    select("Tags", "");
+    fireEvent.click(button("Views"));
+    fireEvent.click(button("Reading"));
+    expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Tags" }).value).toBe("index");
+    expect(view.onPropertyChange).not.toHaveBeenCalled();
   });
 });

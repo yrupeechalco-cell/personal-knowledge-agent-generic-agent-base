@@ -130,6 +130,11 @@
   font-size: 12px;
 }
 
+.bases-view .bases-column-control {
+  display: flex;
+  gap: 7px;
+}
+
 .bases-view .bases-column-menu {
   background: var(--base-panel);
   border-color: var(--base-edge);
@@ -137,6 +142,60 @@
   max-height: min(320px, 45dvh);
   min-width: 0;
   width: min(264px, 100cqi - 24px);
+}
+
+.bases-view .bases-views-menu {
+  font-size: 12px;
+  width: min(324px, 100cqi - 24px);
+}
+
+.bases-view .bases-views-menu form,
+.bases-view .bases-view-row {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  padding: 3px;
+}
+
+.bases-view .bases-views-menu form {
+  border-bottom: 1px solid var(--base-edge);
+  margin-bottom: 4px;
+  padding-bottom: 8px;
+}
+
+.bases-view .bases-views-menu input {
+  background: var(--light-canvas, #19191b);
+  border: 1px solid var(--base-edge);
+  border-radius: 4px;
+  color: inherit;
+  flex: 1;
+  font: inherit;
+  height: 30px;
+  min-width: 0;
+  padding: 0 7px;
+}
+
+.bases-view .bases-views-menu p {
+  color: var(--base-accent);
+  margin: 6px;
+}
+
+.bases-view .bases-view-row > span,
+.bases-view .bases-view-row .bases-restore-view {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  flex: 1;
+  font: inherit;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 7px;
+  text-align: left;
+}
+
+.bases-view .bases-restore-view {
+  cursor: pointer;
 }
 
 .bases-view .bases-column-menu label {
@@ -174,6 +233,7 @@
 }
 
 .bases-view .bases-search:focus-within,
+.bases-view .bases-views-menu input:focus-visible,
 .bases-view .bases-sort select:focus-visible,
 .bases-view :is(button, select, input[type="checkbox"]):focus-visible {
   outline: 2px solid var(--base-accent);
@@ -246,7 +306,7 @@
 }
 
 /* The workspace width changes with both sidebars, independently of the window. */
-@container (max-width: 720px) {
+@container (max-width: 800px) {
   .bases-view .bases-toolbar {
     grid-template-columns: minmax(0, 1fr) minmax(0, 164px) 30px auto;
   }
@@ -277,7 +337,7 @@
   }
 }
 
-@container (max-width: 470px) {
+@container (max-width: 540px) {
   .bases-view .bases-toolbar {
     grid-template-columns: minmax(0, 1fr) 30px auto;
   }
@@ -290,6 +350,20 @@
 @container (max-width: 340px) {
   .bases-view .bases-sort > span {
     display: none;
+  }
+
+  .bases-view .bases-column-control > .bases-columns-button {
+    padding: 0 5px;
+  }
+
+  .bases-view .bases-views-menu form,
+  .bases-view .bases-view-row {
+    flex-wrap: wrap;
+  }
+
+  .bases-view .bases-views-menu input,
+  .bases-view .bases-view-row > span {
+    flex-basis: 100%;
   }
 
   .bases-view .bases-table-wrap {

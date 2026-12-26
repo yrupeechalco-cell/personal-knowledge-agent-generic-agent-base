@@ -1,18 +1,25 @@
 import type { ParsedNote } from "@knowledge-agent/core";
-import { ArrowDownAZ, ArrowUpAZ, Columns3, Database, FunnelX, LockKeyhole, Search } from "lucide-react";
+import {
+  ArrowDownAZ, ArrowUpAZ, Bookmark, Columns3, Database, FunnelX, LockKeyhole, Save, Search, Trash2
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useLocalization } from "@knowledge-agent/ui";
 import {
+  BASE_VIEW_NAME_LIMIT,
   DEFAULT_BASE_VIEW_SETTINGS,
   baseValue,
+  baseViewNameKey,
   baseViewStorageKey,
   collectBaseFilterOptions,
   collectBasePropertyColumns,
   filterAndSortBaseNotes,
   formatBaseValue,
   normalizeBaseViewSettings,
+  normalizeSavedBaseViews,
+  savedBaseViewsStorageKey,
   type BaseFilters,
-  type BaseViewSettings
+  type BaseViewSettings,
+  type SavedBaseView
 } from "./basesModel";
 import "./bases.css";
 
@@ -38,6 +45,122 @@ function readSettings(storageKey: string): unknown {
   }
 }
 
+function readSavedViews(storageKey: string) {
+  try {
+    const raw = window.localStorage.getItem(storageKey) ?? "[]";
+    const parsed: unknown = JSON.parse(raw);
+    const views = normalizeSavedBaseViews(parsed);
+    // A damaged list can still supply usable views, but must not be overwritten.
+    return { views, raw: Array.isArray(parsed) && views.length === parsed.length ? raw : null };
+  } catch {
+    return { views: [], raw: null };
+  }
+}
+
+function SavedViewsMenu({ storageKey, settings, onRestore }: {
+  storageKey: string;
+  settings: BaseViewSettings;
+  onRestore(settings: BaseViewSettings): void;
+}) {
+  const { locale, t } = useLocalization();
+  const en = locale === "en";
+  const [list, setList] = useState(() => readSavedViews(storageKey));
+  const [name, setName] = useState("");
+  const [pendingDelete, setPendingDelete] = useState("");
+  const [failed, setFailed] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const nameKey = baseViewNameKey(name);
+  const duplicate = list.views.some((view) => baseViewNameKey(view.name) === nameKey);
+  const locked = list.raw === null;
+  const canSave = !locked && nameKey && !duplicate && name.length <= BASE_VIEW_NAME_LIMIT;
+  const nameLabel = en ? "View name" : "视图名称";
+
+  function persist(views: SavedBaseView[]) {
+    if (locked) return false;
+    try {
+      // Don't replace changes made in another window while the menu was open.
+      if ((window.localStorage.getItem(storageKey) ?? "[]") === list.raw) {
+        const raw = JSON.stringify(views);
+        window.localStorage.setItem(storageKey, raw);
+        setList({ views, raw });
+        setFailed(false);
+        setPendingDelete("");
+        input.current?.focus();
+        return true;
+      }
+    } catch {
+      // Keep the last confirmed list and the user's input on storage errors.
+    }
+    setFailed(true);
+    return false;
+  }
+
+  return (
+    <div aria-label={t("视图")} className="bases-column-menu bases-views-menu" role="group">
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        if (canSave && persist([{ name: name.trim(), settings }, ...list.views])) setName("");
+      }}>
+        <input
+          aria-label={nameLabel}
+          autoFocus
+          disabled={locked}
+          maxLength={BASE_VIEW_NAME_LIMIT}
+          onChange={(event) => setName(event.target.value)}
+          placeholder={nameLabel}
+          ref={input}
+          value={name}
+        />
+        <button className="bases-columns-button" disabled={!canSave} type="submit">
+          <Save size={14} />{en ? "Save current view" : "保存当前视图"}
+        </button>
+      </form>
+      {locked ? (
+        <p role="alert">{en ? "Saved views could not be fully read. Changes are disabled." : "无法完整读取已存视图，已暂停保存和删除。"}</p>
+      ) : failed ? (
+        <p role="alert">{en ? "Changes not saved. Reopen Views and try again." : "更改未保存，请重新打开视图后重试。"}</p>
+      ) : duplicate ? (
+        <p role="alert">{en ? "A view with this name already exists." : "同名视图已存在，请换个名称。"}</p>
+      ) : null}
+      {!locked && !list.views.length && <span>{en ? "No saved views" : "暂无已保存的视图"}</span>}
+      {list.views.map((view) => {
+        const removeLabel = en ? `Delete view: ${view.name}` : `删除视图：${view.name}`;
+        return (
+          <div className="bases-view-row" key={view.name}>
+            {pendingDelete === view.name ? (
+              <>
+                <span>{view.name}</span>
+                <button className="bases-columns-button" type="button" onClick={() => persist(list.views.filter((item) => item !== view))}>
+                  {en ? "Confirm delete" : "确认删除"}
+                </button>
+                <button autoFocus className="bases-columns-button" type="button" onClick={() => setPendingDelete("")}>
+                  {t("取消")}
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="bases-restore-view" type="button" onClick={() => onRestore(view.settings)}>
+                  {view.name}
+                </button>
+                <button
+                  aria-label={removeLabel}
+                  className="bases-icon-button"
+                  disabled={locked}
+                  onClick={() => setPendingDelete(view.name)}
+                  title={removeLabel}
+                  type="button"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function handleEditKey(event: KeyboardEvent<HTMLInputElement>) {
   if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
   if (event.key !== "Enter" && event.key !== "Escape") return;
@@ -51,6 +174,8 @@ function handleEditKey(event: KeyboardEvent<HTMLInputElement>) {
 function VaultBasesView({
   notes,
   readOnly = false,
+  sourceKind,
+  sourceName,
   storageKey,
   onOpenNote,
   onPropertyChange
@@ -67,9 +192,10 @@ function VaultBasesView({
   );
   const { filters } = settings;
   const hasFilters = Boolean(settings.query || Object.values(filters).some(Boolean));
-  const [columnsOpen, setColumnsOpen] = useState(false);
-  const columnControl = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<"columns" | "views" | null>(null);
+  const menuControl = useRef<HTMLDivElement>(null);
   const columnButton = useRef<HTMLButtonElement>(null);
+  const viewsButton = useRef<HTMLButtonElement>(null);
   const visibleProperties = settings.visibleProperties ?? columns.slice(0, 4).map((column) => column.key);
   const rows = useMemo(
     () => filterAndSortBaseNotes(notes, settings),
@@ -77,13 +203,18 @@ function VaultBasesView({
   );
 
   useEffect(() => {
-    if (!columnsOpen) return;
+    if (!menu) return;
     function closeOutside(event: PointerEvent) {
-      if (!columnControl.current?.contains(event.target as Node)) setColumnsOpen(false);
+      if (!menuControl.current?.contains(event.target as Node)) setMenu(null);
     }
     document.addEventListener("pointerdown", closeOutside);
     return () => document.removeEventListener("pointerdown", closeOutside);
-  }, [columnsOpen]);
+  }, [menu]);
+
+  function closeMenu() {
+    setMenu(null);
+    (menu === "columns" ? columnButton : viewsButton).current?.focus();
+  }
 
   function updateSettings(patch: Partial<BaseViewSettings>) {
     const next = { ...settings, ...patch };
@@ -180,29 +311,28 @@ function VaultBasesView({
         </button>
         <div
           className="bases-column-control"
-          ref={columnControl}
+          ref={menuControl}
           onBlur={(event) => {
-            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setColumnsOpen(false);
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setMenu(null);
           }}
           onKeyDown={(event) => {
-            if (columnsOpen && event.key === "Escape") {
+            if (menu && event.key === "Escape" && !event.nativeEvent.isComposing) {
               event.stopPropagation();
-              setColumnsOpen(false);
-              columnButton.current?.focus();
+              closeMenu();
             }
           }}
         >
           <button
-            aria-expanded={columnsOpen}
+            aria-expanded={menu === "columns"}
             className="bases-columns-button"
-            onClick={() => setColumnsOpen((open) => !open)}
+            onClick={() => setMenu(menu === "columns" ? null : "columns")}
             ref={columnButton}
             type="button"
           >
             <Columns3 size={15} />
             {t("列")}
           </button>
-          {columnsOpen ? (
+          {menu === "columns" ? (
             <div className="bases-column-menu" role="group" aria-label={t("列")}>
               {columns.length === 0 ? <span>{t("暂无自定义属性")}</span> : columns.map((column) => (
                 <label key={column.key}>
@@ -228,6 +358,26 @@ function VaultBasesView({
               )}
             </div>
           ) : null}
+          <button
+            aria-expanded={menu === "views"}
+            className="bases-columns-button"
+            onClick={() => setMenu(menu === "views" ? null : "views")}
+            ref={viewsButton}
+            type="button"
+          >
+            <Bookmark size={15} />
+            {t("视图")}
+          </button>
+          {menu === "views" && (
+            <SavedViewsMenu
+              storageKey={savedBaseViewsStorageKey(sourceKind, sourceName)}
+              settings={settings}
+              onRestore={(saved) => {
+                updateSettings(saved);
+                closeMenu();
+              }}
+            />
+          )}
         </div>
       </header>
 

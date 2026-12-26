@@ -27,6 +27,11 @@ export interface BaseViewSettings {
   filters: BaseFilters;
 }
 
+export interface SavedBaseView {
+  name: string;
+  settings: BaseViewSettings;
+}
+
 export interface BasePropertyColumn {
   key: string;
   type: "text" | "number" | "boolean" | "list" | "mixed";
@@ -73,18 +78,47 @@ export function baseViewStorageKey(sourceKind: string, sourceName: string): stri
   return `knowledge-agent.base-view.v1:${sourceKind}:${sourceName.trim() || "default"}`;
 }
 
+export function savedBaseViewsStorageKey(sourceKind: string, sourceName: string): string {
+  return `knowledge-agent.saved-base-views.v1:${sourceKind}:${sourceName.trim() || "default"}`;
+}
+
+export const BASE_VIEW_NAME_LIMIT = 50;
+
+export function baseViewNameKey(name: string): string {
+  return name.trim().normalize("NFKC").toLowerCase();
+}
+
+export function normalizeSavedBaseViews(value: unknown): SavedBaseView[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const views: SavedBaseView[] = [];
+  for (const item of value) {
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const key = baseViewNameKey(name);
+    if (!key || name.length > BASE_VIEW_NAME_LIMIT || seen.has(key)) continue;
+    const settings = item.settings;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) continue;
+    seen.add(key);
+    // Validate against the live vault only on restore. A temporarily absent field
+    // must not disappear from other snapshots when saving or deleting a view.
+    views.push({ name, settings: normalizeBaseViewSettings(settings) });
+  }
+  return views;
+}
+
 export function normalizeBaseViewSettings(
   value: unknown,
-  availableProperties: readonly string[],
+  availableProperties?: readonly string[],
   options?: BaseFilterOptions
 ): BaseViewSettings {
   if (!value || typeof value !== "object") return DEFAULT_BASE_VIEW_SETTINGS;
   const input = value as Partial<BaseViewSettings>;
-  const available = new Set(availableProperties);
+  const available = availableProperties && new Set(availableProperties);
+  const isAvailable = (key: string) => !available || available.has(key);
   let visibleProperties: string[] | null = null;
   if (Array.isArray(input.visibleProperties)) {
     const keys = input.visibleProperties.filter((key) => typeof key === "string").map(canonicalKey);
-    const valid = [...new Set(keys.filter((key) => !builtIns.has(key) && available.has(key)))];
+    const valid = [...new Set(keys.filter((key) => !builtIns.has(key) && isAvailable(key)))];
     // Before filters existed, [] meant automatic columns. Now null is automatic
     // and an explicit [] means the user hid the last optional column.
     if (valid.length || (!input.visibleProperties.length && input.filters)) visibleProperties = valid;
@@ -94,7 +128,7 @@ export function normalizeBaseViewSettings(
   const missing = filters?.missing;
   return {
     query: typeof input.query === "string" ? input.query : "",
-    sortKey: builtIns.has(requestedSort) || available.has(requestedSort) ? requestedSort : "title",
+    sortKey: builtIns.has(requestedSort) || isAvailable(requestedSort) ? requestedSort : "title",
     sortDirection: input.sortDirection === "desc" ? "desc" : "asc",
     visibleProperties,
     filters: {

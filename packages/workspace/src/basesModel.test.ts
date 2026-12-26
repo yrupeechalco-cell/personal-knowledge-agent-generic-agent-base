@@ -6,7 +6,8 @@ import {
   collectBaseFilterOptions,
   collectBasePropertyColumns,
   filterAndSortBaseNotes,
-  normalizeBaseViewSettings
+  normalizeBaseViewSettings,
+  normalizeSavedBaseViews
 } from "./basesModel";
 
 const notes = [
@@ -109,5 +110,29 @@ describe("bases model", () => {
       visibleProperties: ["category"],
       filters: { ...DEFAULT_BASE_VIEW_SETTINGS.filters, tag: "map" }
     });
+  });
+
+  it("salvages named settings without note data, invalid entries or duplicate names", () => {
+    expect(normalizeSavedBaseViews({})).toEqual([]);
+    const settings = {
+      ...DEFAULT_BASE_VIEW_SETTINGS,
+      query: "map",
+      sortKey: "domain",
+      visibleProperties: ["domain", "score", "score", "path", 1],
+      filters: { tag: "History", missing: "bad", content: "private" },
+      notes
+    };
+    expect(normalizeSavedBaseViews([
+      null, 3, { name: 3, settings }, { name: " ", settings }, { name: "Broken", settings: [] },
+      { name: "  Maps  ", settings, content: "private" },
+      { name: "maps", settings: DEFAULT_BASE_VIEW_SETTINGS },
+      { name: "精简", settings: { ...DEFAULT_BASE_VIEW_SETTINGS, visibleProperties: [] } }
+    ])).toEqual([
+      { name: "Maps", settings: {
+        ...DEFAULT_BASE_VIEW_SETTINGS, query: "map", sortKey: "category", visibleProperties: ["category", "score"],
+        filters: { ...DEFAULT_BASE_VIEW_SETTINGS.filters, tag: "History" }
+      } },
+      { name: "精简", settings: { ...DEFAULT_BASE_VIEW_SETTINGS, visibleProperties: [] } }
+    ]);
   });
 });
