@@ -64,6 +64,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CopyPlus,
+  FileArchive,
   Download,
   FilePlus2,
   File,
@@ -117,7 +118,8 @@ import {
 } from "./agentConversations";
 export { removeAgentConversationSession, updateConversationById } from "./agentConversations";
 export { agentMutationApprovalFor } from "./agentRequestModel";
-import { applyWrittenChanges, downloadDraft, downloadText, errorMessage, reconcileDiskSnapshot, useLiveValue } from "./workspacePersistence";
+import { applyWrittenChanges, downloadBlob, downloadDraft, downloadText, errorMessage, reconcileDiskSnapshot, useLiveValue } from "./workspacePersistence";
+import { archiveDrafts, draftSelection } from "./draftArchive";
 import { ArticleImpact } from "./ArticleImpact";
 import { mergeDraft } from "./mergeDraft";
 import { SlidesView } from "./SlidesView";
@@ -5556,6 +5558,28 @@ function DraftChangesPanelWithTrash({
   const { locale, runtime, t } = useLocalization();
   const blocked = safety.excluded.length > 0;
   const hasConflict = changes.some((change) => conflicts.has(change.path));
+  const exportable = useMemo(() => draftSelection(changes, isExcluded), [changes, isExcluded]);
+  const [preparing, setPreparing] = useState(false);
+  const [archiveError, setArchiveError] = useState(false);
+  const latest = useRef(exportable);
+  latest.current = exportable;
+  async function exportZip() {
+    setArchiveError(false);
+    setPreparing(true);
+    try {
+      const data = await archiveDrafts(exportable);
+      if (!panel.current || latest.current !== exportable) {
+        setArchiveError(true);
+        return;
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
+      downloadBlob(new Blob([new Uint8Array(data)], { type: "application/zip" }), "drafts-" + stamp + "Z.zip");
+    } catch {
+      setArchiveError(true);
+    } finally {
+      setPreparing(false);
+    }
+  }
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -5596,6 +5620,15 @@ function DraftChangesPanelWithTrash({
           <X size={14} />
         </button>
       </header>
+      {changes.length > 1 && (
+        <div className="draft-archive">
+          <button type="button" disabled={!exportable.length || preparing} onClick={exportZip}>
+            <FileArchive size={15} />{t("打包草稿")} · {exportable.length} (.zip)
+          </button>
+          {changes.length > exportable.length && <span>{t("未包含 {count} 项（删除、排除或路径不兼容）", { count: changes.length - exportable.length })}</span>}
+          {archiveError && <span role="alert">{t("无法打包。请检查重名、路径和大小（上限 64 MiB），或逐篇下载。")}</span>}
+        </div>
+      )}
       <div className="draft-list">
         {changes.length === 0 ? (
           <p className="draft-empty">{t("当前没有待写回改动。")}</p>

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### 2026-12-26 · 十轮升级 / Ten preview updates
+
+升级前的源码固定在 `checkpoint-20261226-before-10`（`9630ab6`）。新版源码在 `iteration/20261226-ten`，不改变正式安装包。切换程序版本不会撤销已经保存的文章。
+
+| 操作 | 变化 |
+| --- | --- |
+| 画布多选 | 选中两张以上卡片后可对齐，三张以上可等间距排列。每次排列都可以单独撤销。 |
+| 关系列表 | 展开更多关系，点标签旁的查证图标查看同篇共现文章，或按双链方向跳至原文行。 |
+| 属性数据库 | 在“视图”里保存多个筛选、搜索、列和排序组合。在当前设备按知识库标识保存，不同步正文。 |
+| 离线智能体 | 提问“[[甲]] 和 [[乙]] 有什么联系？”可查看最短链路、逐段方向和原文证据。没有链接不推断。 |
+| 全库搜索 | 使用 `has:broken`、`is:unreferenced`、`is:isolated` 检查文档链接，不检查章节是否存在。 |
+| 候选标签 | 依照颗粒度生成建议，按来源和类别审阅后批量采纳。 |
+| 正文编辑 | Ctrl+F 查找，Ctrl+H 替换。批量替换先确认数量，跳过开头的属性区。 |
+| 图谱 → 文章作用 | 统计不同引用文章数，查看双向直接引用和经一篇中间笔记的间接引用。引用数不等于内容质量。 |
+| 桌面文件冲突 | 分开的改动可以预览合并，确认后重新检查磁盘再写入。交叠改动仍需人工处理。 |
+| 改动面板 | 多份草稿可按相对目录导出 ZIP，不包含移除的文件或受限路径。最多 10,000 份、64 MiB；不会自动写回。 |
+
+The pre-upgrade snapshot is `checkpoint-20261226-before-10` (`9630ab6`). These changes are on the preview branch, not a stable installer release. Rolling back the app does not revert saved notes.
+
+- **Organize:** Align or distribute canvas cards with undo. Save multiple property views locally per library. Check suggested tags against source passages and accept them in batches.
+- **Find:** Filter search by broken, unreferenced or isolated notes using the operators above. Use Ctrl+F or Ctrl+H in the editor without changing frontmatter.
+- **Verify:** Inspect the evidence behind tag connections. Ask the offline agent “How are [[A]] and [[B]] connected?” for the shortest linked path. Article impact counts distinct citing notes and shows direct and two-hop references, not a quality score.
+- **Recover:** Review separated edits before merging a desktop conflict. Download multiple drafts as a ZIP with relative folders, excluding deletions and restricted paths (10,000 notes and 64 MiB maximum).
+
 ### 中文 · 预览分支
 
 本节记录开发分支的变化，不代表 GitHub Releases 中的安装包或线上网站已经更新。

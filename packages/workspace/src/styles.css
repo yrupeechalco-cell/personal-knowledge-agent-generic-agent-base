@@ -871,6 +871,10 @@ body.resizing-columns {
 .draft-panel > .trash-section .trash-list { max-height: 25vh; overflow: auto; }
 .draft-panel .draft-card-heading strong { flex: 1; }
 .draft-panel .draft-card-heading button { flex: none; }
+.draft-archive { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; padding: 10px 14px 0; }
+.draft-archive button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border-radius: 4px; font: inherit; background: #9665db19; color: inherit; border: 1px solid #9665db66; cursor: pointer; }
+.draft-archive button:hover { background: #9665db30; }
+.draft-archive button:disabled { opacity: .55; cursor: default; }
 .draft-merge { border-top: 1px solid #8884; font-size: 12px; padding-top: 8px; margin-top: 8px; }
 .draft-merge summary { cursor: pointer; font-weight: 600; }
 .draft-merge > button { padding: 6px 10px; background: #714aa0; border: 0; border-radius: 4px; color: white; cursor: pointer; }

@@ -96,7 +96,10 @@ export function downloadDraft(change: DraftChange) {
 }
 
 export function downloadText(contents: string, name: string, type: string) {
-  const blob = new Blob([contents], { type: type + ";charset=utf-8" });
+  downloadBlob(new Blob([contents], { type: type + ";charset=utf-8" }), name);
+}
+
+export function downloadBlob(blob: Blob, name: string) {
   const link = document.createElement("a");
   link.download = name;
   link.href = URL.createObjectURL(blob);
