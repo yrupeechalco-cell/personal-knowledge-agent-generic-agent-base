@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseNote } from "@knowledge-agent/core";
+import { buildVaultIndex, parseNote } from "@knowledge-agent/core";
 import {
   buildQuickSwitcherItems,
   filterLauncherItems,
@@ -44,6 +44,68 @@ describe("workspace launcher model", () => {
     expect(searchVaultNotes(notes, "[status:draft]")).toHaveLength(1);
     expect(searchVaultNotes(notes, "矩阵 -机油")).toHaveLength(1);
     expect(searchVaultNotes(notes, "润滑 OR 特征值")).toHaveLength(2);
+  });
+
+  it("computes incoming and outgoing links across the vault, ignoring self links and unresolved targets", () => {
+    const { notes } = buildVaultIndex([
+      { path: "A.md", content: "![[Group/B#Section]]" },
+      { path: "Group/B.md", content: "# B\n## Section" },
+      { path: "Group/C.md", content: "[[#Here]] [[C|self]] [here](./C.md#Here)" },
+      { path: "Group/D.md", content: "[[Missing]]" }
+    ]);
+    const paths = (query: string) => searchVaultNotes(notes, query).map(({ note }) => note.path).sort();
+    expect(paths("is:unreferenced")).toEqual(["A.md", "Group/C.md", "Group/D.md"]);
+    expect(paths("is:isolated")).toEqual(["Group/C.md", "Group/D.md"]);
+    expect(paths("is:unreferenced -is:isolated")).toEqual(["A.md"]);
+    expect(paths("path:Group -is:unreferenced")).toEqual(["Group/B.md"]);
+    expect(paths("is:isolated has:broken OR file:A")).toEqual(["A.md", "Group/D.md"]);
+    expect(paths("is:isolated -has:broken")).toEqual(["Group/C.md"]);
+  });
+
+  it("uses the actual broken link for the preview and jump, not examples, attachments or external links", () => {
+    const content = [
+      "\uFEFF---", 'summary: "[[Missing]]"', "tags: [work]", "---", "    [[Missing]]", "",
+      "> ~~~md", "> [[Missing]]", "> ~~~", "`[[Missing]]` <!-- [[Missing]] --> %% [[Missing]] %%",
+      "\\[[Missing]] [site](https://example.org/doc.md) ![[a.pdf]] ![[b.png|200]] ![](c.svg)",
+      "- [ ] Review", "See [[Missing#Details|next]]", "[doc](missing%20page.md)"
+    ].join("\r\n");
+    const note = parseNote({ path: "Plan.md", content });
+    expect(searchVaultNotes([note], "has:broken")).toMatchObject([
+      { line: 13, snippet: "See [[Missing#Details|next]]", matchCount: 2 }
+    ]);
+    expect(searchVaultNotes([note], 'has:broken tag:#work [summary] task-todo:Review'))
+      .toMatchObject([{ line: 12, snippet: "- [ ] Review" }]);
+    expect(searchVaultNotes([note], "HAS:BROKEN content:Review")).toMatchObject([{ line: 12, matchCount: 1 }]);
+    const examples = parseNote({ path: "Examples.md", content: content.split("See ")[0] });
+    expect(searchVaultNotes([examples], "has:broken")).toEqual([]);
+    expect(searchVaultNotes([examples], "is:isolated")).toHaveLength(1);
+  });
+
+  it("counts actual broken links without adding hits for matching filters", () => {
+    const { notes } = buildVaultIndex([{ path: "draft.md", content: "[[Missing]] [[Other]]" }]);
+    expect(searchVaultNotes(notes, "file:draft is:isolated has:broken")).toMatchObject([{ matchCount: 2, line: 1 }]);
+    expect(searchVaultNotes(notes, "is:unreferenced is:isolated")).toMatchObject([{ matchCount: 1 }]);
+  });
+
+  it("resolves siblings and explicit paths but never gives a backlink to an arbitrary namesake", () => {
+    const files = [
+      { path: "A/Topic.md", content: "# Common" },
+      { path: "B/Topic.md", content: "# Common" },
+      { path: "A/Index.md", content: "[[topic#Plan|local]]" },
+      { path: "Index.md", content: "[[Topic]] [[Common]]" }
+    ];
+    for (const notes of [files.map(parseNote), buildVaultIndex(files).notes]) {
+      expect(searchVaultNotes(notes, "has:broken")).toMatchObject([{ note: { path: "Index.md" }, matchCount: 2 }]);
+      expect(searchVaultNotes(notes, "file:Topic is:unreferenced")).toMatchObject([{ note: { path: "B/Topic.md" } }]);
+    }
+    const updated = buildVaultIndex([...files, { path: "C/Index.md", content: "[read](../B/Topic.md)" }]);
+    expect(searchVaultNotes(updated.notes, "file:Topic is:unreferenced")).toEqual([]);
+    expect(searchVaultNotes(updated.notes, "path:C/ has:broken")).toEqual([]);
+  });
+
+  it("keeps quoted operators and unknown fields searchable as literal text", () => {
+    const note = parseNote({ path: "Help.md", content: "has:broken is:isolated is:example" });
+    expect(searchVaultNotes([note], '"has:broken" "is:isolated" is:example -has:broken')).toHaveLength(1);
   });
 
   it("only promotes recent entries that actually match", () => {

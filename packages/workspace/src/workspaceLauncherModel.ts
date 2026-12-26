@@ -1,4 +1,7 @@
-import { articleProfileFromNote, ensureMarkdownPath, normalizePath, visitMarkdownLines, type ParsedNote } from "@knowledge-agent/core";
+import {
+  articleProfileFromNote, buildVaultIndex, ensureMarkdownPath, normalizePath, noteLinkSpans,
+  visitMarkdownLines, type NoteLinkSpan, type ParsedNote
+} from "@knowledge-agent/core";
 
 export type WorkspaceLauncherItemKind = "command" | "note" | "search" | "create";
 
@@ -147,15 +150,16 @@ export interface VaultSearchMatch {
 export function searchVaultNotes(notes: ParsedNote[], rawQuery: string): VaultSearchMatch[] {
   const query = rawQuery.trim();
   if (!query) return [];
-  const groups = tokenizeSearch(query);
+  const groups = splitSearchGroups(query).map((group) => group.map(parseSearchToken));
   if (groups.length === 0) return [];
+  const links = groups.some((group) => group.some((token) => token.linkFilter)) ? vaultLinks(notes) : undefined;
 
   return notes
     .map((note): VaultSearchMatch | null => {
       const body = note.content.replace(/^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?---[ \t]*(?:\r?\n|$)|^\uFEFF/, "");
       const fields = noteFields(note);
       fields.push({ field: "content", value: body });
-      const evaluations = groups.map((group) => evaluateSearchGroup(note, fields, body, group));
+      const evaluations = groups.map((group) => evaluateSearchGroup(note, fields, body, group, links));
       const best = evaluations
         .filter((evaluation) => evaluation !== null)
         .sort((left, right) => right.score - left.score)[0];
@@ -175,26 +179,45 @@ export function searchVaultNotes(notes: ParsedNote[], rawQuery: string): VaultSe
     .slice(0, 200);
 }
 
+const linkFilters = ["has:broken", "is:unreferenced", "is:isolated"] as const;
+type LinkFilter = typeof linkFilters[number];
+
+// A launcher toggle applies to the whole query, not just the last OR branch.
+export function launcherLinkFilters(query: string) {
+  const groups = splitSearchGroups(query);
+  return linkFilters.map((operator) => {
+    const active = groups.length > 0 && groups.every((group) =>
+      group.some((raw) => raw.toLowerCase() === operator));
+    const next = groups.map((group) => {
+      const rest = group.filter((raw) => raw.toLowerCase() !== operator && raw.toLowerCase() !== `-${operator}`);
+      if (!active) rest.push(operator);
+      return rest.join(" ");
+    });
+    return { operator, active, query: groups.length ? next.filter(Boolean).join(" OR ") : operator };
+  });
+}
+
 interface SearchToken {
   negative: boolean;
   field?: string;
+  linkFilter?: LinkFilter;
   value: string;
   regex?: RegExp;
   property?: { key: string; value?: string };
 }
 
-function tokenizeSearch(query: string): SearchToken[][] {
+function splitSearchGroups(query: string): string[][] {
   // Only a standalone OR separates groups. Slashes in paths are not regex delimiters.
   const rawTokens = query.match(/-?(?:[a-z-]+:)?(?:"(?:\\.|[^"\\])*"|\/(?:\\.|[^/\\])+\/[gimsuy]*|\[(?:"(?:\\.|[^"\\])*"|[^\]"])+\]|\S+)(?=\s|$)/gi) ?? [];
-  const groups: SearchToken[][] = [];
-  let group: SearchToken[] = [];
+  const groups: string[][] = [];
+  let group: string[] = [];
   for (const raw of rawTokens) {
     if (raw.toUpperCase() === "OR" && group.length) {
       groups.push(group);
       group = [];
       continue;
     }
-    group.push(parseSearchToken(raw));
+    group.push(raw);
   }
   if (group.length) groups.push(group);
   return groups;
@@ -203,6 +226,8 @@ function tokenizeSearch(query: string): SearchToken[][] {
 function parseSearchToken(raw: string): SearchToken {
   const negative = raw.startsWith("-");
   const token = negative ? raw.slice(1) : raw;
+  const linkFilter = linkFilters.find((operator) => operator === token.toLowerCase());
+  if (linkFilter) return { negative, value: token, linkFilter };
   if (token.startsWith("[") && token.endsWith("]")) {
     const [key, ...rest] = token.slice(1, -1).split(":");
     return {
@@ -236,17 +261,26 @@ interface TokenResult {
   lineIndex?: number;
 }
 
-function evaluateSearchGroup(note: ParsedNote, fields: SearchSource[], body: string, tokens: SearchToken[]) {
+function evaluateSearchGroup(
+  note: ParsedNote, fields: SearchSource[], body: string, tokens: SearchToken[], links?: ReturnType<typeof vaultLinks>
+) {
   let score = 0;
   let matchCount = 0;
   let evidence: TokenResult | undefined;
+  let linkMatch: TokenResult | undefined;
   let evidenceRank = 0;
   for (const token of tokens) {
-    const result = evaluateSearchToken(note, fields, body, token);
+    const result = token.linkFilter && links
+      ? matchLinks(note, body, token.linkFilter, links)
+      : evaluateSearchToken(note, fields, body, token);
     if (token.negative ? result.count > 0 : result.count === 0) {
       return null;
     }
     if (!token.negative) {
+      if (token.linkFilter) {
+        if (!linkMatch || token.linkFilter === "has:broken") linkMatch = result;
+        continue;
+      }
       score += result.score;
       matchCount += result.count;
       // Explicit content/task hits take precedence over incidental body hits, then metadata.
@@ -257,7 +291,15 @@ function evaluateSearchGroup(note: ParsedNote, fields: SearchSource[], body: str
       }
     }
   }
-  return { score, matchCount, evidence: evidence ?? { ...emptyTokenResult(), context: body } };
+  // Count the links when showing a broken link, otherwise keep the original text hit count.
+  if (linkMatch?.context && evidence?.lineIndex === undefined) {
+    return { score: score + linkMatch.score, matchCount: linkMatch.count, evidence: linkMatch };
+  }
+  return {
+    score,
+    matchCount: matchCount || linkMatch?.count || 0,
+    evidence: evidence ?? { ...emptyTokenResult(), context: body }
+  };
 }
 
 function evaluateSearchToken(note: ParsedNote, fields: SearchSource[], body: string, token: SearchToken): TokenResult {
@@ -300,6 +342,51 @@ function evaluateSearchToken(note: ParsedNote, fields: SearchSource[], body: str
   // Repetition breaks ties, but cannot move a body match above a stronger field.
   result.score += Math.min(20, result.count);
   return result;
+}
+
+function vaultLinks(notes: ParsedNote[]) {
+  const incoming = new Set<string>();
+  const outgoing = new Set<string>();
+  const broken = new Map<string, NoteLinkSpan[]>();
+  // The workspace passes indexed spans. Standalone parseNote callers need the same
+  // sibling, path and ambiguity rules before we can distinguish links from assets.
+  const sources = notes.filter((note) => note.links.length);
+  const indexed = sources.some((note) => note.links.some((link) => link.resolvedPath || "unresolved" in link));
+  const resolved = sources.length && !indexed ? buildVaultIndex(notes, { includeExcludedPaths: true }).notes : sources;
+  for (const note of resolved) {
+    for (const link of noteLinkSpans(note)) {
+      if (link.unresolved) {
+        const hits = broken.get(note.path) ?? [];
+        hits.push(link);
+        broken.set(note.path, hits);
+      } else if (link.resolvedPath && link.resolvedPath !== note.path) {
+        outgoing.add(note.path);
+        incoming.add(link.resolvedPath);
+      }
+    }
+  }
+  return { incoming, outgoing, broken };
+}
+
+function matchLinks(note: ParsedNote, body: string, filter: LinkFilter, links: ReturnType<typeof vaultLinks>): TokenResult {
+  if (filter !== "has:broken") {
+    const matches = !links.incoming.has(note.path) && (filter === "is:unreferenced" || !links.outgoing.has(note.path));
+    return { ...emptyTokenResult(), count: matches ? 1 : 0 };
+  }
+  const hits = links.broken.get(note.path);
+  if (!hits) return emptyTokenResult();
+  const { start, end } = hits[0];
+  const offset = start - (note.content.length - body.length);
+  const lineStart = body.lastIndexOf("\n", offset - 1) + 1;
+  const lineEnd = body.indexOf("\n", offset);
+  return {
+    score: fieldWeights.content + Math.min(20, hits.length),
+    count: hits.length,
+    context: body.slice(lineStart, lineEnd < 0 ? undefined : lineEnd),
+    needle: note.content.slice(start, end),
+    index: offset - lineStart,
+    lineIndex: body.slice(0, lineStart).split("\n").length - 1
+  };
 }
 
 interface TaskLine {

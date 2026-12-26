@@ -3,6 +3,7 @@
  */
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { LanguageProvider } from "@knowledge-agent/ui";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceLauncher } from "./WorkspaceLauncher";
 import type { WorkspaceLauncherItem } from "./workspaceLauncherModel";
@@ -15,6 +16,50 @@ const items: WorkspaceLauncherItem[] = [
 ];
 
 describe("WorkspaceLauncher", () => {
+  it("toggles link filters in each search branch while keeping quoted text and keyboard focus", () => {
+    const original = 'content:"has:broken OR draft" OR [status:"ready OR done"]';
+    function Search() {
+      const [query, setQuery] = useState(original);
+      return <WorkspaceLauncher items={[]} mode="search" onClose={vi.fn()} onQueryChange={setQuery}
+        onSelect={vi.fn()} open query={query} />;
+    }
+    render(<LanguageProvider initialLocale="zh-CN"><Search /></LanguageProvider>);
+
+    const input = screen.getByRole("textbox", { name: "全库搜索" }) as HTMLInputElement;
+    const broken = screen.getByRole("button", { name: "断链", pressed: false });
+    fireEvent.click(broken);
+    expect(input.value).toBe('content:"has:broken OR draft" has:broken OR [status:"ready OR done"] has:broken');
+    expect(document.activeElement).toBe(input);
+    expect(broken.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(broken);
+    expect(input.value).toBe(original);
+
+    fireEvent.change(input, { target: { value: "tag:#work -is:isolated" } });
+    fireEvent.click(screen.getByRole("button", { name: "孤立笔记", pressed: false }));
+    fireEvent.click(screen.getByRole("button", { name: "未被引用" }));
+    expect(input.value).toBe("tag:#work is:isolated is:unreferenced");
+    fireEvent.change(input, { target: { value: "IS:ISOLATED" } });
+    fireEvent.click(screen.getByRole("button", { name: "孤立笔记", pressed: true }));
+    expect(input.value).toBe("");
+  });
+
+  it("offers English link filters even before typing, only in vault search", () => {
+    const onQueryChange = vi.fn();
+    const launcher = (mode: "search" | "notes") => (
+      <LanguageProvider initialLocale="en">
+        <WorkspaceLauncher items={[]} mode={mode} onClose={vi.fn()} onQueryChange={onQueryChange}
+          onSelect={vi.fn()} open query="" />
+      </LanguageProvider>
+    );
+    const { rerender } = render(launcher("search"));
+    for (const [label, query] of [["Broken links", "has:broken"], ["Unreferenced", "is:unreferenced"], ["Isolated notes", "is:isolated"]]) {
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      expect(onQueryChange).toHaveBeenLastCalledWith(query);
+    }
+    rerender(launcher("notes"));
+    expect(screen.queryByRole("button", { name: "Broken links" })).toBeNull();
+  });
+
   it("supports keyboard selection and modifier semantics", () => {
     const onSelect = vi.fn();
 

@@ -1,7 +1,22 @@
 import { Command, FilePlus2, FileSearch2, FileText, LayoutTemplate, Search, X } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { useLocalization } from "@knowledge-agent/ui";
-import type { WorkspaceLauncherItem } from "./workspaceLauncherModel";
+import { launcherLinkFilters, type WorkspaceLauncherItem } from "./workspaceLauncherModel";
+
+const linkFilterLabels = {
+  "has:broken": {
+    "zh-CN": ["断链", "链接目标不存在或有多个同名候选"],
+    en: ["Broken links", "Links to missing or ambiguous notes"]
+  },
+  "is:unreferenced": {
+    "zh-CN": ["未被引用", "没有其他笔记链接到这篇笔记"],
+    en: ["Unreferenced", "No incoming links from other notes"]
+  },
+  "is:isolated": {
+    "zh-CN": ["孤立笔记", "与其他笔记之间没有有效的入链或出链"],
+    en: ["Isolated notes", "No resolved links to or from other notes"]
+  }
+};
 
 export type WorkspaceLauncherMode = "commands" | "notes" | "search" | "templates" | "headings" | "merge";
 
@@ -31,7 +46,7 @@ export function WorkspaceLauncher({
   onQueryChange,
   onSelect
 }: WorkspaceLauncherProps) {
-  const { t } = useLocalization();
+  const { t, locale } = useLocalization();
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -119,6 +134,34 @@ export function WorkspaceLauncher({
             <X size={15} />
           </button>
         </header>
+        {mode === "search" && (
+          <div
+            role="group"
+            aria-label={locale === "en" ? "Link filters" : "链接筛选"}
+            className="settings-segmented"
+            style={{ justifySelf: "start", flexWrap: "wrap", margin: "6px 10px 0" }}
+            onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}
+          >
+            {launcherLinkFilters(query).map(({ operator, active, query: nextQuery }) => {
+              const [label, description] = linkFilterLabels[operator][locale];
+              return (
+                <button
+                  key={operator}
+                  type="button"
+                  aria-pressed={active}
+                  className={active ? "active" : ""}
+                  title={`${description} (${operator})`}
+                  onClick={() => {
+                    onQueryChange(nextQuery);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <div aria-busy={pending} aria-label={t("结果")} className="workspace-launcher-results" id="launcher-options" role="listbox">
           {items.length === 0 ? (
             <div className="workspace-launcher-empty">
