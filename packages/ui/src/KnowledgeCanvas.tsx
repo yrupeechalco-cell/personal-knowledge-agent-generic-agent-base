@@ -1,4 +1,12 @@
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignHorizontalSpaceBetween,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalSpaceBetween,
   BoxSelect,
   FileText,
   Group,
@@ -115,6 +123,16 @@ const MAX_SCALE = 2.4;
 const HISTORY_LIMIT = 80;
 const CARD_MIN_WIDTH = 180;
 const CARD_MIN_HEIGHT = 120;
+const CARD_LAYOUTS = [
+  { axis: "x", mode: "start", Icon: AlignStartVertical, "zh-CN": "左对齐", en: "Align left" },
+  { axis: "x", mode: "center", Icon: AlignCenterVertical, "zh-CN": "水平居中", en: "Align horizontal centers" },
+  { axis: "x", mode: "end", Icon: AlignEndVertical, "zh-CN": "右对齐", en: "Align right" },
+  { axis: "y", mode: "start", Icon: AlignStartHorizontal, "zh-CN": "顶端对齐", en: "Align top" },
+  { axis: "y", mode: "center", Icon: AlignCenterHorizontal, "zh-CN": "垂直居中", en: "Align vertical centers" },
+  { axis: "y", mode: "end", Icon: AlignEndHorizontal, "zh-CN": "底端对齐", en: "Align bottom" },
+  { axis: "x", mode: "space", Icon: AlignHorizontalSpaceBetween, "zh-CN": "水平等间距分布", en: "Distribute horizontally" },
+  { axis: "y", mode: "space", Icon: AlignVerticalSpaceBetween, "zh-CN": "垂直等间距分布", en: "Distribute vertically" }
+] as const;
 const RELATIONSHIP_LABELS: Record<CanvasRelationship, string> = {
   relates: "相关",
   supports: "支持",
@@ -202,7 +220,7 @@ export function KnowledgeCanvas({
   onChange,
   onOpenNote
 }: KnowledgeCanvasProps) {
-  const { t } = useLocalization();
+  const { t, locale } = useLocalization();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const documentRef = useRef(document);
   const dragRef = useRef<DragState | null>(null);
@@ -367,6 +385,12 @@ export function KnowledgeCanvas({
     const selected = selectedCardIds.includes(cardId);
     let ids = selected ? selectedCardIds : [cardId];
     if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+        // Keep native text selection inside the active field, but don't let a new field collapse a multi-selection.
+        if (event.target === event.target.ownerDocument.activeElement) return;
+        event.preventDefault();
+        event.currentTarget.closest<HTMLElement>(".knowledge-canvas")?.focus({ preventScroll: true });
+      }
       ids = selected ? selectedCardIds.filter((id) => id !== cardId) : [...selectedCardIds, cardId];
     }
     resetSelection(ids);
@@ -433,6 +457,36 @@ export function KnowledgeCanvas({
       publish({ ...current, connections: [...current.connections, edge] }, "commit");
     }
     setSelectedConnectionId(id);
+  }
+
+  function arrangeSelection({ axis, mode }: typeof CARD_LAYOUTS[number]) {
+    if (readOnly || dragRef.current || panRef.current || selectedCards.length < (mode === "space" ? 3 : 2)) return;
+    const size = axis === "x" ? "width" : "height";
+    const start = Math.min(...selectedCards.map((card) => card[axis]));
+    const end = Math.max(...selectedCards.map((card) => card[axis] + card[size]));
+    const positions = new Map<string, number>();
+    if (mode === "space") {
+      const ordered = [...selectedCards].sort((a, b) => a[axis] - b[axis]);
+      const room = end - start - ordered.reduce((sum, card) => sum + card[size], 0);
+      // Keep the outer edges fixed unless doing so would force overlaps.
+      const gap = room < 0 ? 16 : room / (ordered.length - 1);
+      let cursor = start;
+      for (const card of ordered) {
+        positions.set(card.id, cursor);
+        cursor += card[size] + gap;
+      }
+    } else {
+      const anchor = { start: 0, center: 0.5, end: 1 }[mode];
+      for (const card of selectedCards) {
+        positions.set(card.id, start + (end - start - card[size]) * anchor);
+      }
+    }
+    const current = documentRef.current;
+    const cards = current.cards.map((card) => {
+      const value = positions.get(card.id);
+      return value === undefined || Math.abs(value - card[axis]) < 1e-7 ? card : { ...card, [axis]: value };
+    });
+    if (cards.some((card, i) => card !== current.cards[i])) publish({ ...current, cards }, "commit");
   }
 
   function groupSelection() {
@@ -643,6 +697,22 @@ export function KnowledgeCanvas({
             <Trash2 size={15} />
           </button>
         </div>
+        {!readOnly && selectedCards.length >= 2 && (
+          <div className="canvas-toolbar-group" style={{ flexWrap: "wrap" }}>
+            {CARD_LAYOUTS.map((layout) => (
+              <button
+                type="button"
+                key={layout.en}
+                title={layout[locale]}
+                aria-label={layout[locale]}
+                disabled={layout.mode === "space" && selectedCards.length < 3}
+                onClick={() => arrangeSelection(layout)}
+              >
+                <layout.Icon size={15} />
+              </button>
+            ))}
+          </div>
+        )}
         <div role="status" className={`canvas-save-state is-${saveState}`}>
           <span aria-hidden="true" />
           {status}

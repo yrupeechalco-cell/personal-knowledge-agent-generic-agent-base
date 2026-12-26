@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "./localization";
@@ -17,12 +17,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function renderCanvas(initial: KnowledgeCanvasDocument = createEmptyCanvasDocument("Research")) {
+function renderCanvas(initial: KnowledgeCanvasDocument = createEmptyCanvasDocument("Research"), locale: "zh-CN" | "en" = "zh-CN") {
   let latest = initial;
   function Harness() {
     const [document, setDocument] = useState(initial);
     return (
-      <LanguageProvider initialLocale="zh-CN">
+      <LanguageProvider initialLocale={locale}>
         <KnowledgeCanvas
           document={document}
           notes={[{ path: "Research/Claim.md", title: "Claim", content: "# Claim\n\nEvidence.", tags: ["evidence"] }]}
@@ -276,6 +276,129 @@ describe("canvas selection and connections", () => {
     fireEvent.pointerDown(screen.getByText("Custom reason"));
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "supports" } });
     expect(current().connections[0]).toMatchObject({ relationship: "supports", label: "Custom reason" });
+  });
+});
+
+describe("canvas multi-card layout", () => {
+  function layoutDocument() {
+    return normalizeCanvasDocument({
+      viewport: { x: 120, y: -50, scale: 2 },
+      cards: [
+        { id: "table", type: "table", x: 300, y: 180, width: 300, height: 250,
+          table: { columns: ["Source"], rows: [["Evidence"]] } },
+        { id: "first", type: "text", x: -40, y: -20, width: 200, height: 140, text: "Draft" },
+        { id: "last", type: "text", x: 800, y: 640, width: 240, height: 160 },
+        { id: "other", type: "text", x: -900, y: 1000 }
+      ],
+      connections: [{ id: "edge", sourceId: "first", targetId: "table", label: "Reason" }]
+    });
+  }
+
+  function selectThree() {
+    const [table, first, last] = screen.getAllByRole("article");
+    fireEvent.pointerDown(last);
+    fireEvent.pointerDown(table, { shiftKey: true });
+    fireEvent.pointerDown(first, { metaKey: true });
+  }
+
+  it.each([
+    ["左对齐", "x", [-40, -40, -40]],
+    ["水平居中", "x", [350, 400, 380]],
+    ["右对齐", "x", [740, 840, 800]],
+    ["顶端对齐", "y", [-20, -20, -20]],
+    ["垂直居中", "y", [265, 320, 310]],
+    ["底端对齐", "y", [550, 660, 640]],
+    ["水平等间距分布", "x", [330, -40, 800]],
+    ["垂直等间距分布", "y", [255, -20, 640]]
+  ] as const)("applies %s in canvas coordinates without changing other data or card order", (label, axis, positions) => {
+    const initial = layoutDocument();
+    const current = renderCanvas(initial);
+    selectThree();
+    fireEvent.click(screen.getByTitle(label));
+    expect(current()).toEqual({
+      ...initial,
+      updatedAt: expect.any(String),
+      cards: initial.cards.map((card, i) => ({ ...card, [axis]: positions[i] ?? card[axis] }))
+    });
+  });
+
+  it("keeps alignment, spacing and a zoomed multi-card drag as three separate undo/redo steps", () => {
+    const initial = layoutDocument();
+    const current = renderCanvas(initial);
+    selectThree();
+    fireEvent.click(screen.getByTitle("顶端对齐"));
+    const aligned = current();
+    fireEvent.click(screen.getByTitle("水平等间距分布"));
+    const spaced = current();
+    const header = screen.getAllByLabelText("卡片标题")[0].parentElement!;
+    header.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(header, { pointerId: 1, clientX: 20, clientY: 50 });
+    fireEvent.pointerMove(header, { pointerId: 1, clientX: 40, clientY: 40 });
+    fireEvent.pointerMove(header, { pointerId: 1, clientX: 80, clientY: 10 });
+    fireEvent.pointerUp(header, { pointerId: 1 });
+    const moved = current();
+    expect(moved.cards.map(({ x, y }) => [x, y])).toEqual([[360, -40], [-10, -40], [830, -40], [-900, 1000]]);
+    for (const snapshot of [spaced, aligned, initial]) {
+      fireEvent.click(screen.getByTitle("撤销"));
+      expect(current()).toEqual(snapshot);
+    }
+    expect(screen.getByTitle<HTMLButtonElement>("撤销").disabled).toBe(true);
+    for (const snapshot of [aligned, spaced, moved]) {
+      fireEvent.click(screen.getByTitle("重做"));
+      expect(current()).toEqual(snapshot);
+    }
+  });
+
+  it("spreads overlapping cards in stable order and leaves redo intact on a no-op", () => {
+    const initial = layoutDocument();
+    initial.cards.forEach((card) => { card.x = 0; });
+    const current = renderCanvas(initial);
+    selectThree();
+    fireEvent.click(screen.getByTitle("水平等间距分布"));
+    const spaced = current();
+    const [a, b, c] = spaced.cards;
+    expect(a.x).toBe(0);
+    expect(b.x - a.width).toBeGreaterThan(0);
+    expect(c.x - b.x - b.width).toBe(b.x - a.width);
+    fireEvent.click(screen.getByTitle("顶端对齐"));
+    const aligned = current();
+    fireEvent.click(screen.getByTitle("撤销"));
+    selectThree();
+    fireEvent.click(screen.getByTitle("水平等间距分布"));
+    expect(current()).toBe(spaced);
+    fireEvent.click(screen.getByTitle("重做"));
+    expect(current()).toBe(aligned);
+  });
+
+  it("keeps native selection in the active editor and toggles other cards through their fields", () => {
+    const current = renderCanvas(layoutDocument(), "en");
+    const draft = screen.getByDisplayValue("Draft");
+    const cell = screen.getByDisplayValue("Evidence");
+    act(() => draft.focus());
+    expect(fireEvent.pointerDown(draft, { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(draft);
+    expect(screen.queryByTitle("Align left")).toBeNull();
+    expect(fireEvent.pointerDown(cell, { ctrlKey: true })).toBe(false);
+    expect(document.activeElement).toBe(draft.closest(".knowledge-canvas"));
+    expect(screen.getByTitle<HTMLButtonElement>("Distribute horizontally").disabled).toBe(true);
+    fireEvent.click(screen.getByTitle("Align left"));
+    expect(current().cards[0].x).toBe(-40);
+    expect(fireEvent.pointerDown(draft, { shiftKey: true })).toBe(false);
+    expect(screen.queryByTitle("Align left")).toBeNull();
+    expect(fireEvent.pointerDown(cell)).toBe(true);
+    act(() => cell.focus());
+    fireEvent.change(cell, { target: { value: "Edited" } });
+    expect(current().cards[0].table?.rows).toEqual([["Edited"]]);
+  });
+
+  it("does not offer layout changes on a read-only canvas", () => {
+    const onChange = vi.fn();
+    render(<LanguageProvider initialLocale="zh-CN">
+      <KnowledgeCanvas document={layoutDocument()} notes={[]} readOnly onChange={onChange} onOpenNote={vi.fn()} />
+    </LanguageProvider>);
+    selectThree();
+    expect(screen.queryByTitle("左对齐")).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 
