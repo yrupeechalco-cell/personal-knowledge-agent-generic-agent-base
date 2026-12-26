@@ -1,4 +1,4 @@
-import { buildVaultIndex, type NoteFile } from "@knowledge-agent/core";
+import { buildVaultIndex, scanMarkdownLinks, type NoteFile } from "@knowledge-agent/core";
 import { describe, expect, it } from "vitest";
 import { builtInTools, NoteAgentKernel, OfflineModelProvider, type AgentContext } from ".";
 
@@ -144,6 +144,105 @@ describe("offline retrieval", () => {
     });
     expect(text).toContain("离线");
     expect(text).not.toMatch(/echo marker|已接收任务|我会/);
+  });
+});
+
+describe("offline note connections", () => {
+  const question = "[[A]] 和 [[B]] 有什么联系？";
+  const notes = [
+    { path: "A.md", content: "# 起点\n[[A]] [[绕路]]\n原始记录见 [[中转#观察|当天观测]]。" },
+    { path: "绕路.md", content: "[[中转]]" },
+    { path: "中转.md", content: "[[A]]" },
+    { path: "实验/B.md", content: "---\r\ntags: [记录]\r\n---\r\n# 结论\r\n\r\n依据 [对照](../中转.md#观察)。" }
+  ];
+
+  it("finds the shortest route through cycles and cites each actual source, even when walking backwards", async () => {
+    const { message, diffs, toolCalls } = await agent.run(question, context(notes, ""));
+    expect(message.content).toMatch(/^离线模式 · 最短.*2/);
+    expect(message.content).toContain("[[/A|起点]] → [[/中转|中转]] ← [[/实验/B|结论]]");
+    expect(message.content).toContain("[[/A|起点]] · 第 3 行: 原始记录见");
+    expect(message.content).toContain("[[/实验/B|结论]] · 第 6 行: 依据");
+    expect(message.content).not.toContain("绕路");
+    expect(scanMarkdownLinks(message.content).map((link) => link.raw)).toEqual([
+      "/A|起点", "/中转|中转", "/实验/B|结论", "/A|起点", "/实验/B|结论"
+    ]);
+    expect(toolCalls).toEqual(["build_graph"]);
+    expect(diffs).toEqual([]);
+  });
+
+  it.each([
+    "请问 [[B]] 与 [[中转]] 如何关联？", "[[实验/B.md]]和[[中转]]之间有什么关系",
+    "How are [[B]] and [[中转]] connected?", "How does [[结论]] relate to [[中转]]?",
+    "What's the relationship between [[/实验/b|alias]] and [[中转#观察]]?"
+  ])("answers a direct link in the selected locale: %s", async (input) => {
+    const { message } = await agent.run(input, { ...context(notes), locale: "en" });
+    expect(message.content).toMatch(/^Offline · Shortest.*1 link\b/);
+    expect(message.content).toContain("[[/实验/B|结论]] → [[/中转|中转]]");
+    expect(message.content).toContain("[[/实验/B|结论]] · Line 6:");
+  });
+
+  it("isolates the real source span from code examples and adjacent private links", async () => {
+    const ctx = context([
+      { path: "A.md", content: "" }, { path: "B.md", content: "" },
+      { path: "Hub.md", content: "`[[A]]`\n[[private/hidden]] 见 [[A]] [[secret|不可见]]\n另见 [[B]]" },
+      { path: "private/hidden.md", content: "" }
+    ]);
+    const { message } = await agent.run("How is [[A]] connected to [[B]]?", { ...ctx, locale: "en" });
+    expect(message.content).toContain("[[/A|A]] ← [[/Hub|Hub]] → [[/B|B]]");
+    expect(message.content).toContain("[[/Hub|Hub]] · Line 2: 见");
+    expect(message.content).toContain("[[/Hub|Hub]] · Line 3: 另见");
+    expect(message.content).not.toMatch(/hidden|private|secret|不可见/);
+  });
+
+  it("does not follow unresolved, excluded or case-colliding bridges or infer paths from prose and code", async () => {
+    const ctx = context([
+      { path: "A.md", content: "B #shared [[Missing]] [[private/hidden]] [[CLASH]] [[Twin]]\n~~~\n[[B]]\n~~~" },
+      { path: "B.md", content: "A #shared [[Missing]]" },
+      ...["private/hidden", "Clash", "clash", "X/Twin", "Y/Twin"].map((name) => ({
+        path: name + ".md", content: "[[B]] hidden marker"
+      }))
+    ]);
+    const { message } = await agent.run(question, ctx);
+    expect(message.content).toMatch(/未找到.*路径/);
+    expect(message.content).not.toMatch(/→|←|hidden|private|Twin|CLASH|shared|第 \d+ 行/);
+    expect((await agent.run("[[hidden]] 和 [[B]] 有什么联系", ctx)).message.content).not.toMatch(/hidden|private/);
+  });
+
+  it("requires a full path for duplicate filenames or titles, even in the current folder", async () => {
+    const ctx = context([
+      { path: "A.md", content: "# 重名\n[[B]]" }, { path: "X/A.md", content: "# 重名" },
+      { path: "B.md", content: "" }, { path: "private/A.md", content: "# 重名" }
+    ]);
+    for (const input of [question, "[[重名]] 和 [[B]] 如何关联？"]) {
+      const { message } = await agent.run(input, ctx);
+      expect(message.content).toMatch(/同名.*路径/);
+      expect(message.content).toContain("X/A");
+      expect(message.content).not.toMatch(/private|→|←|第 \d+ 行/);
+    }
+    expect((await agent.run("[[/A]] 和 [[B]] 如何关联", ctx)).message.content).toContain("[[/A|重名]] → [[/B|B]]");
+    expect((await agent.run("[[X/A]] 和 [[B]] 如何关联", ctx)).message.content).toMatch(/未找到.*路径/);
+    expect((await agent.run("[[B]] 和 [[b.md]] 如何关联", ctx)).message.content).toContain("同一篇");
+    expect((await agent.run("[[Missing]] 和 [[B]] 如何关联", ctx)).message.content).toMatch(/未找到.*笔记/);
+  });
+
+  it("leaves explicit searches, other questions, attachments and model routing alone", async () => {
+    const ctx = context(notes);
+    for (const input of ["/search " + question, "比较 [[A]] 和 [[B]]", "[[A]] 和 [[B]] 和 [[中转]] 有什么联系",
+      "Find notes about [[A]] and [[B]]", "How are [[A]] and [[B]] connected? Explain the theory."]) {
+      expect((await agent.run(input, ctx)).toolCalls).toEqual(["search_notes"]);
+    }
+    const attached = await agent.run(question, {
+      ...ctx, attachments: [{ id: "1", kind: "text", name: "sample.txt", content: "附件原文", size: 8 }]
+    });
+    expect(attached.message.content).toContain("离线模式只读");
+    expect(attached.toolCalls).toEqual([]);
+    const online = new NoteAgentKernel({ provider: {
+      name: "stub", async generate() { return "model"; },
+      async generateTurn({ messages }) { return { content: messages.at(-1)!.content, toolCalls: [] }; }
+    } });
+    expect((await online.run(question, ctx)).message.content).toBe(question);
+    const simple = new NoteAgentKernel({ provider: { name: "stub", async generate() { return "model"; } } });
+    expect((await simple.run(question, ctx)).message.content).toBe("model");
   });
 });
 

@@ -1,6 +1,6 @@
 import {
-  articleProfileFromNote, getNote, isMarkdownFile, normalizeTagKey, safetyDecisionForPath, setNoteTags,
-  type NoteGraph, type ParsedNote, type VaultIndex
+  articleProfileFromNote, ensureMarkdownPath, getNote, isMarkdownFile, normalizeTagKey, noteLinkSpans,
+  pathStem, safetyDecisionForPath, setNoteTags, type NoteGraph, type ParsedLinkEdge, type ParsedNote, type VaultIndex
 } from "@knowledge-agent/core";
 import type { AgentContext, AgentTool } from "./types";
 
@@ -74,6 +74,116 @@ export function graphOverview(raw: string, { index, currentPath, locale }: Agent
   }
   if (result.length === 1) result.push(zh ? "没有可展示的链接。" : "No visible links.");
   return result.join("\n");
+}
+
+function connectionQuery(input: string): string[] | undefined {
+  if (!input.includes("[[") || input.startsWith("/")) return;
+  const refs: string[] = [];
+  // Match the whole question without treating words inside titles or aliases as intent.
+  const question = input.replace(COURTESY, "").replace(/\[\[([^[\]\r\n]+)\]\]/g, (_, ref: string) => {
+    refs.push(ref.split(/[#|]/, 1)[0].trim());
+    return "@";
+  }).replace(/[。？！?!.]+$/, "").trim().replace(/\s+/g, " ");
+  if (refs.length !== 2 || !refs.every(Boolean)) return;
+  if (/^@[和与跟、]@(?:之间)?(?:有什么|有何|有哪些|有没有|有|如何|怎么|是如何|是怎么|的)(?:联系|关联|关系|连接|链接|最短路径)(?:起来)?(?:的|吗|呢|是什么)?$/.test(question.replaceAll(" ", ""))
+    || /^(?:how )?are @ and @ (?:connected|related|linked)(?: to each other)?$/i.test(question)
+    || /^(?:how )?is @ (?:connected|related|linked) (?:to|with) @$/i.test(question)
+    || /^how does @ (?:connect|relate|link) (?:to|with) @$/i.test(question)
+    || /^how do @ and @ (?:connect|relate|link)(?: to each other)?$/i.test(question)
+    || /^what (?:connects|links) @ (?:and|to) @$/i.test(question)
+    || /^what(?: is|['’]s) the (?:connection|relationship|link|shortest path) between @ and @$/i.test(question)) return refs;
+}
+
+// Traverse both directions, but retain the indexed edge so a backlink never reverses its source.
+function shortestPath(index: VaultIndex, readable: Map<string, ParsedNote | undefined>, from: string, to: string) {
+  const queue = [from];
+  const previous = new Map<string, ParsedLinkEdge | undefined>([[from, undefined]]);
+  for (const path of queue) {
+    if (path === to) break;
+    for (const edge of [...(index.outlinks.get(path) ?? []), ...(index.backlinks.get(path) ?? [])]) {
+      const next = edge.source === path ? edge.target : edge.source;
+      if (!edge.resolved || previous.has(next) || !readable.get(next.toLowerCase())) continue;
+      previous.set(next, edge);
+      queue.push(next);
+    }
+  }
+  const steps: ParsedLinkEdge[] = [];
+  for (let path = to; path !== from;) {
+    const edge = previous.get(path);
+    if (!edge) return;
+    steps.push(edge);
+    path = edge.source === path ? edge.target : edge.source;
+  }
+  return steps.reverse();
+}
+
+function linkEvidence(source: ParsedNote, target: string) {
+  const spans = noteLinkSpans(source);
+  const i = spans.findIndex((link) => link.resolvedPath === target);
+  if (i < 0) return;
+  const { start, end } = spans[i];
+  const before = source.content.slice(0, start);
+  const number = 1 + (before.match(/\r\n?|\n/g)?.length ?? 0);
+  // Neighboring links may point to excluded notes. Quote just this link and its local prose.
+  const left = Math.max(before.lastIndexOf("\n") + 1, before.lastIndexOf("\r") + 1, spans[i - 1]?.end ?? 0);
+  const line = source.content.slice(left, spans[i + 1]?.start).split(/\r\n?|\n/, 1)[0];
+  const text = snippet(line, start - left, end - start).replace(/\]\(/g, "]\u200b(");
+  return { number, text };
+}
+
+export function offlineLinkAnswer(input: string, { index, locale }: AgentContext): string | undefined {
+  const refs = connectionQuery(input);
+  if (!refs) return;
+  const zh = locale !== "en";
+  const notes = index.notes.filter((note) => safePath(note.path));
+  const readable = new Map<string, ParsedNote | undefined>();
+  for (const note of notes) {
+    const key = note.path.toLowerCase();
+    readable.set(key, readable.has(key) ? undefined : note);
+  }
+
+  const endpoints: ParsedNote[] = [];
+  for (const ref of refs) {
+    const key = ensureMarkdownPath(ref).toLowerCase();
+    const stem = pathStem(key);
+    const exact = /[/\\]/.test(ref);
+    const matches = notes.filter((note) => exact ? note.path.toLowerCase() === key
+      : pathStem(note.path) === stem || (!isMarkdownFile(ref) && note.title.toLowerCase() === stem));
+    if (!matches.length) return zh ? "未找到指定的可读笔记，请检查笔记路径。" : "Note not found. Check the note paths.";
+    if (matches.length > 1 && !exact) {
+      const paths = matches.slice(0, MAX_RESULTS).map((note) => "/" + plainText(note.path));
+      return (zh ? "有同名笔记，请用完整路径指定：" : "Ambiguous note. Specify a full path: ") + paths.join(zh ? "、" : ", ");
+    }
+    if (!readable.get(matches[0].path.toLowerCase())) {
+      return zh ? "存在忽略大小写后同名的路径，无法唯一定位笔记。" : "Ambiguous note path ignoring case.";
+    }
+    endpoints.push(matches[0]);
+  }
+  const [from, to] = endpoints;
+  if (from === to) return zh ? "两个名称指向同一篇笔记。" : "Both references point to the same note.";
+  const steps = shortestPath(index, readable, from.path, to.path);
+  const missing = zh ? "在可读笔记中未找到连接这两篇笔记的路径。" : "No link path found in readable notes.";
+  if (!steps) return missing;
+
+  let path = from.path;
+  let route = citation(from, index);
+  const sources: string[] = [];
+  for (const edge of steps) {
+    const forward = path === edge.source;
+    path = forward ? edge.target : edge.source;
+    route += (forward ? " → " : " ← ") + citation(getNote(index, path)!, index);
+    const source = getNote(index, edge.source)!;
+    const hit = linkEvidence(source, edge.target);
+    if (!hit) return missing;
+    sources.push(quotedLine(source, index, hit, zh));
+  }
+  const heading = zh ? `最短路径（${steps.length} 条链接）` : `Shortest path (${steps.length} link${steps.length === 1 ? "" : "s"})`;
+  return [heading, route, ...sources].join("\n");
+}
+
+function quotedLine(note: ParsedNote, index: VaultIndex, hit: { number: number; text: string }, zh: boolean) {
+  const location = zh ? `第 ${hit.number} 行` : `Line ${hit.number}`;
+  return `- ${citation(note, index)} · ${location}: ${hit.text}`;
 }
 
 type Field = "author" | "tag" | "body";
@@ -173,8 +283,7 @@ export const offlineSearchTool: AgentTool = {
       if (!safePath(note.path)) continue;
       const hit = evidence(note, pattern, field, term);
       if (!hit) continue;
-      const location = zh ? `第 ${hit.number} 行` : `Line ${hit.number}`;
-      results.push(`- ${citation(note, index)} · ${location}: ${hit.text}`);
+      results.push(quotedLine(note, index, hit, zh));
       if (results.length === MAX_RESULTS) break;
     }
     if (!results.length) return zh ? "在可检索的本地资料中未找到匹配原文。" : "No matches in the available local notes.";

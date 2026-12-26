@@ -2,7 +2,7 @@ import { buildSafetyManifest, getNote } from "@knowledge-agent/core";
 import { permissionRank } from "./permissions";
 import { offlineAttachmentAnswer } from "./offlineAttachments";
 import { organizeCurrentNote, proposeMoc } from "./offlineProposals";
-import { graphOverview, offlineSearchTool, offlineShortcut } from "./offlineRetrieval";
+import { graphOverview, offlineLinkAnswer, offlineSearchTool, offlineShortcut } from "./offlineRetrieval";
 import { OfflineModelProvider } from "./provider";
 import { builtInTools } from "./tools";
 import type {
@@ -60,8 +60,9 @@ export class NoteAgentKernel {
         ? "当前笔记没有可安全应用的整理改动。" : "当前笔记不存在，无法整理。";
       if (diff) diffs.push(diff);
     } else if (offline) {
-      toolCalls.push(offlineSearchTool.name);
-      content = await offlineSearchTool.run(normalized, context);
+      const connection = offlineLinkAnswer(normalized, context);
+      toolCalls.push(connection === undefined ? offlineSearchTool.name : "build_graph");
+      content = connection ?? await offlineSearchTool.run(normalized, context);
     } else if (this.provider.generateTurn) {
       content = await this.runToolLoop(normalized, context, toolCalls);
     } else {
